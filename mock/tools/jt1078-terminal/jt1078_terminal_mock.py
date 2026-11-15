@@ -514,6 +514,11 @@ class Jt1078TerminalMock:
         if result == 0:
             self.registered = True
             log.info("✅ 注册成功")
+            auth_code = frame["body"][3:]
+            if auth_code:
+                self._send(0x0102, auth_code)
+            else:
+                log.warning("注册应答未包含鉴权码")
         else:
             log.warning("注册失败 result=%d", result)
 

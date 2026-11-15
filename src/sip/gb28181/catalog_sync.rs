@@ -176,6 +176,24 @@ impl CatalogSyncManager {
         tracing::info!("Catalog sync started: device={} sn={}", device_id, sn);
     }
 
+    /// Start an automatic query without replacing an in-flight manual query.
+    pub fn try_start_automatic(&self, device_id: &str, sn: u32) -> bool {
+        use dashmap::mapref::entry::Entry;
+        match self.sessions.entry(device_id.to_string()) {
+            Entry::Vacant(entry) => {
+                entry.insert(CatalogSyncSession::new(device_id.to_string(), sn));
+                true
+            }
+            Entry::Occupied(mut entry) => {
+                if matches!(entry.get().state, SyncState::Waiting | SyncState::Receiving) {
+                    return false;
+                }
+                entry.insert(CatalogSyncSession::new(device_id.to_string(), sn));
+                true
+            }
+        }
+    }
+
     /// 活跃查询存在时，拒绝上一代查询的响应；无查询会话的订阅推送仍可落库。
     pub fn is_stale_packet(&self, device_id: &str, xml: &str) -> bool {
         let Some(session) = self.sessions.get(device_id) else {
@@ -301,6 +319,13 @@ impl CatalogSyncManager {
         }
     }
 
+    pub fn finalize_partial_for_sn(&self, device_id: &str, sn: u32, timeout_secs: u64) -> bool {
+        match self.sessions.get_mut(device_id) {
+            Some(mut s) if s.sn == sn => s.value_mut().finalize_partial(timeout_secs),
+            _ => false,
+        }
+    }
+
     /// 获取同步会话状态
     pub fn get_session(&self, device_id: &str) -> Option<CatalogSyncSession> {
         self.sessions.get(device_id).map(|r| r.value().clone())
@@ -395,6 +420,18 @@ mod tests {
         assert!(sess.error.unwrap().contains("声明 9 个目录条目、实收 1 个"));
         // 不存在的设备不做任何事
         assert!(!mgr.finalize_partial("nope", 8));
+    }
+
+    #[tokio::test]
+    async fn automatic_query_does_not_replace_active_sync() {
+        let pool = crate::test_support::sqlite_pool_with_schema().await;
+        let mgr = CatalogSyncManager::new(pool);
+        assert!(mgr.try_start_automatic("dev", 11));
+        assert!(!mgr.try_start_automatic("dev", 12));
+        assert_eq!(mgr.get_session("dev").unwrap().sn, 11);
+        mgr.start_sync("dev", 13);
+        assert!(!mgr.try_start_automatic("dev", 14));
+        assert_eq!(mgr.get_session("dev").unwrap().sn, 13);
     }
 
     #[cfg(test)]

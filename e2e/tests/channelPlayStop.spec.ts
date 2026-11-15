@@ -288,3 +288,24 @@ test('关闭活动流失败后切换通道，先重试停止原通道', async ({
     `start:${CHANNEL}`, `stop:${CHANNEL}`, `stop:${CHANNEL}`, `start:${other}`
   ])
 })
+
+test('手动抓图使用后端已注册的 GET 路径', async ({ page }) => {
+  await page.route('**/common/channel/list*', route => route.fulfill({ json: {
+    code: 0, msg: '成功', data: { total: 1, list: [{ id: 991, deviceId: DEVICE, channelId: CHANNEL, name: '抓图回归通道', status: 'ON' }] }
+  } }))
+  await page.route(`**/play/start/${DEVICE}/${CHANNEL}`, route => route.fulfill({ json: {
+    code: 0, msg: '成功', data: { app: 'rtp', stream: 'snapshot-test', playUrl: 'rtsp://127.0.0.1/test' }
+  } }))
+  let method = ''
+  await page.route(`**/device/query/snap/${DEVICE}/${CHANNEL}`, route => {
+    method = route.request().method()
+    return route.fulfill({ json: { code: 0, msg: '成功', data: { version: 1 } } })
+  })
+  await page.route('**/play/snapshot/list*', route => route.fulfill({ json: { code: 0, msg: '成功', data: { [`${DEVICE}_${CHANNEL}`]: '/test.jpg' } } }))
+  await page.goto('/#/channel', { waitUntil: 'domcontentloaded' })
+  await page.getByRole('row', { name: /抓图回归通道/ }).getByRole('button', { name: '播放' }).click()
+  const dialog = page.getByRole('dialog', { name: /抓图回归通道/ })
+  await expect(dialog).toBeVisible()
+  await dialog.getByRole('button', { name: '抓图' }).click()
+  await expect.poll(() => method).toBe('GET')
+})

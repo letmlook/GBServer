@@ -55,8 +55,8 @@ export function stopPlay(deviceId: string, channelId: string) {
  */
 export function captureSnap(deviceId: string, channelId: string) {
   return request<ApiResult<{ deviceId: string; channelId: string; version: number }>>({
-    method: 'post',
-    url: `/play/snap/${deviceId}/${channelId}`
+    method: 'get',
+    url: `/device/query/snap/${deviceId}/${channelId}`
   })
 }
 

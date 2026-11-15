@@ -2135,6 +2135,18 @@ impl SipServer {
         let method = req.method;
         match method {
             SipMethod::Register => {
+                let device_id = req
+                    .header("from")
+                    .and_then(|v| Self::extract_device_id(v))
+                    .or_else(|| req.header("to").and_then(|v| Self::extract_device_id(v)));
+                let previously_registered = if let Some(id) = device_id.as_deref() {
+                    device_manager
+                        .authenticated_registration(id)
+                        .await
+                        .is_some()
+                } else {
+                    false
+                };
                 Self::handle_register(
                     req,
                     addr,
@@ -2147,7 +2159,28 @@ impl SipServer {
                     pending_request_manager,
                     sqlite_max_devices,
                 )
-                .await
+                .await?;
+                if let Some(id) = device_id {
+                    if !previously_registered
+                        && device_manager
+                            .authenticated_registration(&id)
+                            .await
+                            .is_some()
+                    {
+                        let sn = next_sip_command_sn();
+                        if catalog_sync_manager.try_start_automatic(&id, sn) {
+                            spawn_catalog_query_after_register(
+                                config.clone(),
+                                device_manager.clone(),
+                                socket.clone(),
+                                id,
+                                sn,
+                                catalog_sync_manager.clone(),
+                            );
+                        }
+                    }
+                }
+                Ok(())
             }
             SipMethod::Message => {
                 Self::handle_message(
@@ -9469,6 +9502,101 @@ fn spawn_device_info_query_after_register(
     });
 }
 
+fn spawn_catalog_query_after_register(
+    config: Arc<SipConfig>,
+    device_manager: Arc<DeviceManager>,
+    socket: Arc<UdpSocket>,
+    device_id: String,
+    sn: u32,
+    catalog_sync_manager: Arc<CatalogSyncManager>,
+) {
+    tokio::spawn(async move {
+        let timeout_manager = catalog_sync_manager.clone();
+        let timeout_device = device_id.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(9)).await;
+            timeout_manager.finalize_partial_for_sn(&timeout_device, sn, 8);
+        });
+        let device_addr = match device_manager.get_address(&device_id).await {
+            Some(a) => a,
+            None => {
+                tracing::debug!(
+                    "注册后自动 Catalog 查询：设备地址已不可用 device={}",
+                    device_id
+                );
+                return;
+            }
+        };
+
+        let body = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<Query>
+<CmdType>Catalog</CmdType>
+<SN>{}</SN>
+<DeviceID>{}</DeviceID>
+</Query>"#,
+            sn, device_id
+        );
+
+        let call_id = format!(
+            "msg_{}_{}",
+            device_id,
+            chrono::Utc::now().timestamp_millis()
+        );
+        let branch = generate_branch();
+        let cseq = cseq_header(1, "MESSAGE");
+        let via = format!(
+            "SIP/2.0/UDP {}:{};branch={};rport",
+            config.ip, config.port, branch
+        );
+        let from_tag = generate_tag();
+        let from = format!(
+            "<sip:{}@{}:{}>;tag={}",
+            config.device_id, config.ip, config.port, from_tag
+        );
+        let to = format!(
+            "<sip:{}@{}:{}>",
+            device_id,
+            device_addr.ip(),
+            device_addr.port()
+        );
+        let contact = format!("<sip:{}@{}:{}>", config.device_id, config.ip, config.port);
+        let content_length = body.len().to_string();
+        let headers: Vec<(&str, &str)> = vec![
+            ("Via", &via),
+            ("From", &from),
+            ("To", &to),
+            ("Call-ID", &call_id),
+            ("CSeq", &cseq),
+            ("Contact", &contact),
+            ("Max-Forwards", "70"),
+            ("Content-Type", "Application/MANSCDP+xml"),
+            ("Content-Length", &content_length),
+        ];
+        let uri = format!(
+            "sip:{}@{}:{}",
+            device_id,
+            device_addr.ip(),
+            device_addr.port()
+        );
+        let message =
+            Parser::generate_request_from_method(SipMethod::Message, &uri, &headers, Some(&body));
+
+        match crate::sip::transport::tcp::send_sip_out(&socket, device_addr, &message).await {
+            Ok(_) => tracing::info!(
+                "注册后自动 Catalog 查询已下发 device={} sn={}",
+                device_id,
+                sn
+            ),
+            Err(e) => tracing::warn!(
+                "注册后自动 Catalog 查询下发失败 device={}: {}",
+                device_id,
+                e
+            ),
+        }
+    });
+}
+
 async fn send_subscribe_internal(
     device_id: &str,
     event: &str,
@@ -9659,6 +9787,36 @@ pub fn build_upstream_device_status_response(sn: &str, local_device_id: &str, no
 #[cfg(test)]
 mod dialog_tag_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn automatic_catalog_query_uses_registered_device_and_session_sn() {
+        let pool = crate::test_support::sqlite_pool_with_schema().await;
+        let manager = Arc::new(CatalogSyncManager::new(pool));
+        let devices = Arc::new(DeviceManager::new());
+        let peer = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let sender = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        devices
+            .register("catalog-test", peer.local_addr().unwrap())
+            .await;
+        assert!(manager.try_start_automatic("catalog-test", 12345));
+        spawn_catalog_query_after_register(
+            Arc::new(SipConfig::default()),
+            devices,
+            sender,
+            "catalog-test".into(),
+            12345,
+            manager.clone(),
+        );
+        let mut buf = [0; 4096];
+        let (size, _) = tokio::time::timeout(Duration::from_secs(2), peer.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let message = std::str::from_utf8(&buf[..size]).unwrap();
+        assert!(message.contains("<CmdType>Catalog</CmdType>"));
+        assert!(message.contains("<SN>12345</SN>"));
+        assert_eq!(manager.get_session("catalog-test").unwrap().sn, 12345);
+    }
 
     #[tokio::test]
     async fn register_response_rejects_wrong_tcp_generation() {
