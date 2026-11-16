@@ -2290,12 +2290,37 @@ impl SipServer {
         }
     }
 
+    /// Populate source-address parameters on only the top Via.
+    fn response_with_peer_via(response: &str, peer: SocketAddr) -> String {
+        let Some((head, body)) = response.split_once("\r\n\r\n") else {
+            return response.to_owned();
+        };
+        let mut lines: Vec<&str> = head.split("\r\n").collect();
+        for index in 1..lines.len() {
+            let Some((name, value)) = lines[index].split_once(':') else {
+                continue;
+            };
+            if !name.trim().eq_ignore_ascii_case("via") && !name.trim().eq_ignore_ascii_case("v") {
+                continue;
+            }
+            let updated = crate::sip::core::header::response_via_for_peer(value.trim(), peer);
+            if updated == value.trim() {
+                return response.to_owned();
+            }
+            let line = format!("{}: {}", name, updated);
+            lines[index] = &line;
+            return format!("{}\r\n\r\n{}", lines.join("\r\n"), body);
+        }
+        response.to_owned()
+    }
+
     async fn send_register_response(
         socket: &Arc<UdpSocket>,
         addr: SocketAddr,
         ingress: RegistrationIngress,
         response: &str,
     ) -> Result<()> {
+        let response = Self::response_with_peer_via(response, addr);
         match ingress {
             RegistrationIngress::Udp => {
                 socket.send_to(response.as_bytes(), addr).await?;
@@ -2307,7 +2332,7 @@ impl SipServer {
                     .map(|entry| entry.value().clone())
                     .ok_or_else(|| anyhow::anyhow!("REGISTER TCP connection unavailable"))?;
                 if manager
-                    .send_to_generation(&addr, generation, response)
+                    .send_to_generation(&addr, generation, &response)
                     .await?
                 {
                     Ok(())
@@ -5643,6 +5668,7 @@ impl SipServer {
         addr: SocketAddr,
         response: &str,
     ) -> Result<()> {
+        let response = Self::response_with_peer_via(response, addr);
         // RFC 3261 §18.2.2: 请求经 TCP 到达时，响应经同一 TCP 连接返回；
         // 无 TCP 路由（或 TCP 发送失败）时回落 UDP。
         {
@@ -5650,7 +5676,7 @@ impl SipServer {
             if let Some(route) = routes.get(&addr) {
                 let mgr = route.value().clone();
                 drop(route);
-                match mgr.send_to(&addr, response).await {
+                match mgr.send_to(&addr, &response).await {
                     Ok(true) => return Ok(()),
                     Ok(false) => {
                         // 连接已不在此管理器里（例如刚被清理），走 UDP
@@ -10053,7 +10079,7 @@ mod dialog_tag_tests {
     async fn options_response_preserves_all_request_vias() {
         let platform = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let proxy = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let raw = b"OPTIONS sip:server@example SIP/2.0\r\nv: SIP/2.0/UDP proxy:5060;branch=z9hG4bKproxy\r\nVia: SIP/2.0/UDP device:5060;branch=z9hG4bKdevice\r\nFrom: <sip:device@example>;tag=1\r\nTo: <sip:server@example>\r\nCall-ID: via-chain\r\nCSeq: 1 OPTIONS\r\nContent-Length: 0\r\n\r\n";
+        let raw = b"OPTIONS sip:server@example SIP/2.0\r\nv: SIP/2.0/UDP proxy:5060;branch=z9hG4bKproxy;rport\r\nVia: SIP/2.0/UDP device:5060;branch=z9hG4bKdevice\r\nFrom: <sip:device@example>;tag=1\r\nTo: <sip:server@example>\r\nCall-ID: via-chain\r\nCSeq: 1 OPTIONS\r\nContent-Length: 0\r\n\r\n";
         let SipMessage::Request(request) = Parser::parse(raw).unwrap() else {
             panic!("expected request");
         };
@@ -10073,7 +10099,7 @@ mod dialog_tag_tests {
         let SipMessage::Response(response) = Parser::parse(&buf[..n]).unwrap() else {
             panic!("expected response");
         };
-        assert_eq!(response.header("via").map(String::as_str), Some("SIP/2.0/UDP proxy:5060;branch=z9hG4bKproxy, SIP/2.0/UDP device:5060;branch=z9hG4bKdevice"));
+        assert_eq!(response.header("via").map(String::as_str), Some(format!("SIP/2.0/UDP proxy:5060;branch=z9hG4bKproxy;rport={};received=127.0.0.1, SIP/2.0/UDP device:5060;branch=z9hG4bKdevice", proxy.local_addr().unwrap().port()).as_str()));
     }
 
     #[tokio::test]

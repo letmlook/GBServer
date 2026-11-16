@@ -70,6 +70,8 @@ Via 分支提取只读取最上层，忽略引号内容中的分隔符，并拒�
 
 结构化 Via 解析支持空格或制表符、方括号 IPv6、端口、带引号的参数和无值 `rport`；序列化可往返这些字段。非法端口和重复参数不会被当成有效结构。模拟器联调包含制表符分隔的 TCP Via，并核对平台存储的信令方式；未覆盖所有厂商的 Via 扩展参数。
 
+发送 SIP 应答时，按 [RFC 3261 18.2.1](https://www.rfc-editor.org/rfc/rfc3261.html#section-18.2.1) 和 [RFC 3581 4](https://www.rfc-editor.org/rfc/rfc3581.html#section-4) 为最上层 Via 补充实际来源 `received`，并填充请求的空 `rport`；后续 Via 不改写。当前 UDP 应答仍始终发往报文来源端口，未按无 `rport` 请求完整实现 sent-by/maddr 的响应目的地选择；TCP 应答沿既有连接路径处理。
+
 本机 TCP-ACTIVE 重连期间，媒体断开后 ZLM 报告流注销，平台在设备重连前发送原会话 BYE；重连后的停止请求返回 `No matching invite session`，表示当次没有 BYE 可发送。联调脚本必须区分此结果与其他错误，并继续检查 RTP 清理和重新播放；日志证明平台尝试发送 BYE，不证明断线设备已收到。
 
 | # | 类别 | 事项 | 标记 |

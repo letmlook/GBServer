@@ -222,6 +222,59 @@ fn top_via_fields(via: &str) -> Option<Vec<&str>> {
     Some(fields)
 }
 
+/// Add received and fill a requested rport while leaving lower Via hops intact.
+pub(crate) fn response_via_for_peer(via: &str, peer: std::net::SocketAddr) -> String {
+    let Some(parsed) = ViaHeader::parse(via) else {
+        return via.to_owned();
+    };
+    let Some(fields) = top_via_fields(via) else {
+        return via.to_owned();
+    };
+    let mut rports = 0;
+    let mut empty_rport = false;
+    let mut received = 0;
+    for field in fields.iter().skip(1) {
+        let (name, value) = match field.trim().split_once('=') {
+            Some((name, value)) => (name.trim(), Some(value.trim())),
+            None => (field.trim(), None),
+        };
+        if name.eq_ignore_ascii_case("rport") {
+            rports += 1;
+            empty_rport = value.is_none();
+        } else if name.eq_ignore_ascii_case("received") {
+            received += 1;
+        }
+    }
+    let need_received = empty_rport
+        || parsed
+            .host
+            .parse::<std::net::IpAddr>()
+            .map_or(true, |host| host != peer.ip());
+    if rports > 1 || received > 1 || !need_received {
+        return via.to_owned();
+    }
+    let top_len = fields.iter().map(|field| field.len()).sum::<usize>() + fields.len() - 1;
+    let mut top = fields[0].to_string();
+    for field in fields.iter().skip(1) {
+        let name = field
+            .trim()
+            .split_once('=')
+            .map_or(field.trim(), |(name, _)| name.trim());
+        if name.eq_ignore_ascii_case("received") {
+            continue;
+        }
+        top.push(';');
+        if name.eq_ignore_ascii_case("rport") && empty_rport {
+            top.push_str(&format!("rport={}", peer.port()));
+        } else {
+            top.push_str(field);
+        }
+    }
+    top.push_str(&format!(";received={}", peer.ip()));
+    top.push_str(&via[top_len..]);
+    top
+}
+
 /// Extract the branch of the topmost Via, ignoring delimiters in quoted values.
 pub(crate) fn top_via_branch(via: &str) -> Option<&str> {
     let fields = top_via_fields(via)?;
@@ -774,6 +827,37 @@ mod tests {
         assert!(top.branch().is_none());
         assert!(top.params.contains_key("rport"));
         assert_eq!(top.port, 5060);
+    }
+
+    #[test]
+    fn rport_response_uses_actual_peer_without_changing_lower_vias() {
+        let peer: std::net::SocketAddr = "192.0.2.44:43210".parse().unwrap();
+        let via = "SIP/2.0/UDP private:5060;note=\"a,b;c\";branch=z9hG4bK1;RPORT;received=198.51.100.1, SIP/2.0/UDP lower:5060;branch=z9hG4bK2;rport";
+        let actual = response_via_for_peer(via, peer);
+        assert_eq!(actual, "SIP/2.0/UDP private:5060;note=\"a,b;c\";branch=z9hG4bK1;rport=43210;received=192.0.2.44, SIP/2.0/UDP lower:5060;branch=z9hG4bK2;rport");
+        assert_eq!(
+            response_via_for_peer("SIP/2.0/UDP host;branch=z9hG4bK1", peer),
+            "SIP/2.0/UDP host;branch=z9hG4bK1;received=192.0.2.44"
+        );
+        assert_eq!(
+            response_via_for_peer("SIP/2.0/UDP host;rport;rport", peer),
+            "SIP/2.0/UDP host;rport;rport"
+        );
+        assert_eq!(
+            response_via_for_peer("SIP/2.0/UDP host;rport=3000", peer),
+            "SIP/2.0/UDP host;rport=3000;received=192.0.2.44"
+        );
+        assert_eq!(
+            response_via_for_peer("SIP/2.0/UDP 192.0.2.44:5060;branch=z9hG4bK1", peer),
+            "SIP/2.0/UDP 192.0.2.44:5060;branch=z9hG4bK1"
+        );
+        assert_eq!(
+            response_via_for_peer(
+                "SIP/2.0/TCP [::1];branch=z9hG4bK1;rport",
+                "[::1]:5061".parse().unwrap()
+            ),
+            "SIP/2.0/TCP [::1];branch=z9hG4bK1;rport=5061;received=::1"
+        );
     }
 
     #[test]
