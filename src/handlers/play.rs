@@ -362,8 +362,8 @@ pub async fn play_start(
         // 此前一律按失败返回，导致"第一个看的人正常、第二个看的人报错"。
         //
         // 只有活动 SIP 会话和 RTP 信息同时存在才可复用。查不到媒体但会话
-        // 仍存在时保持原服务；查询出错不能推断流不存在。无对应会话时才在
-        // 本进程的直播操作锁内清理残留并重建。
+        // 仍存在时保持原服务；查询出错不能推断流不存在。单节点模式且无
+        // 对应会话时才在本进程的直播操作锁内清理残留并重建。
         let rtp_server = match zlm_client.open_rtp_server(&rtp_req).await {
             Ok(s) => s,
             Err(e) => {
@@ -418,6 +418,17 @@ pub async fn play_start(
                             ));
                         }
                         Ok(_) => {
+                            // The local session map and the in-process lock cannot
+                            // establish ownership in a multi-node deployment. The
+                            // shared store also returns an empty list on failure.
+                            if !state.config.cluster.single_node_mode {
+                                tracing::warn!(
+                                    "无法确认集群 RTP 流的所有权，保留 stream={stream_id}"
+                                );
+                                return Json(ApiResult::error(
+                                    "无法确认集群媒体服务归属，请检查其他节点",
+                                ));
+                            }
                             tracing::warn!("RTP 流 {stream_id} 无对应直播会话，清理残留后重新点播");
                             if let Err(error) = zlm_client.close_rtp_server(&stream_id).await {
                                 tracing::warn!("清理残留 RTP 失败 stream={stream_id}: {error}");
@@ -1256,6 +1267,27 @@ mod live_audio_tests {
         sip.invite_session_manager()
             .update_status("call", InviteSessionStatus::Terminated)
             .await;
+        std::sync::Arc::make_mut(&mut state.config)
+            .cluster
+            .single_node_mode = false;
+        let result = super::play_start(
+            axum::extract::State(state.clone()),
+            axum::extract::Path(("device".into(), "channel".into())),
+        )
+        .await
+        .0;
+        assert_ne!(
+            result.code, 0,
+            "unknown cluster ownership must not be reused"
+        );
+        assert_eq!(
+            closes.load(Ordering::SeqCst),
+            0,
+            "another node may own the RTP server"
+        );
+        std::sync::Arc::make_mut(&mut state.config)
+            .cluster
+            .single_node_mode = true;
         let result = super::play_start(
             axum::extract::State(state),
             axum::extract::Path(("device".into(), "channel".into())),
