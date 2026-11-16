@@ -361,11 +361,9 @@ pub async fn play_start(
         // 播放地址返回即可（多观看者/页面重进都靠这条路径）。
         // 此前一律按失败返回，导致"第一个看的人正常、第二个看的人报错"。
         //
-        // 退化处理：ZLM 偶尔会进入"流登记在册但 RTP info 查不到"的不一致状态
-        // （常见于上一次 BYE 还没真正回收、或并发的两条 openRtpServer）。
-        // 此时 `get_rtp_info` 拿不到 info → 先 `closeRtpServer` 清掉残留登记
-        // 再 `openRtpServer` 重建。仅靠重试 openRtpServer 是没用的：ZLM 看到
-        // 内部有同名 stream 仍然直接 -300。
+        // 只有活动 SIP 会话和 RTP 信息同时存在才可复用。查不到媒体但会话
+        // 仍存在时保持原服务；查询出错不能推断流不存在。无对应会话时才在
+        // 本进程的直播操作锁内清理残留并重建。
         let rtp_server = match zlm_client.open_rtp_server(&rtp_req).await {
             Ok(s) => s,
             Err(e) => {
@@ -373,8 +371,21 @@ pub async fn play_start(
                 let already_exists =
                     msg.contains("-300") || msg.to_lowercase().contains("already exist");
                 if already_exists {
+                    let owner = sip_server
+                        .invite_session_manager()
+                        .get_latest_by_device_channel_type(
+                            &device_id,
+                            &channel_id,
+                            crate::sip::gb28181::invite_session::StreamType::Play,
+                        )
+                        .await
+                        .filter(|session| {
+                            session.zlm_stream_id.as_deref() == Some(stream_id.as_str())
+                        });
                     match zlm_client.get_rtp_info(&stream_id).await {
-                        Ok(Some(info)) => {
+                        Ok(Some(info))
+                            if owner.as_ref().is_some_and(|session| session.is_active()) =>
+                        {
                             tracing::info!(
                                 "流 {stream_id} 已存在（local_port={} peer={}:{}），复用现有流",
                                 info.local_port,
@@ -401,13 +412,17 @@ pub async fn play_start(
                                 .await,
                             ));
                         }
-                        Ok(None) => {
-                            tracing::warn!(
-                                "openRtpServer 报流已存在但 getRtpInfo 查不到 {stream_id}，先 closeRtpServer 清残留再 open"
-                            );
-                            // 先关掉残留的 stream_id 登记 —— 不关直接重开
-                            // openRtpServer 仍会拿到 -300。
-                            let _ = zlm_client.close_rtp_server(&stream_id).await;
+                        Ok(_) if owner.is_some() => {
+                            return Json(ApiResult::error(
+                                "直播会话存在，但媒体状态尚未就绪，请稍后重试",
+                            ));
+                        }
+                        Ok(_) => {
+                            tracing::warn!("RTP 流 {stream_id} 无对应直播会话，清理残留后重新点播");
+                            if let Err(error) = zlm_client.close_rtp_server(&stream_id).await {
+                                tracing::warn!("清理残留 RTP 失败 stream={stream_id}: {error}");
+                                return Json(ApiResult::error("无法清理残留媒体服务，请稍后重试"));
+                            }
                             match zlm_client.open_rtp_server(&rtp_req).await {
                                 Ok(s2) => s2,
                                 Err(e2) => {
@@ -423,20 +438,7 @@ pub async fn play_start(
                         }
                         Err(qe) => {
                             tracing::warn!("查询已存在流的 RTP 信息失败 {stream_id}: {qe}");
-                            // info 接口本身失败不代表流不存在 —— 关掉残留再开。
-                            let _ = zlm_client.close_rtp_server(&stream_id).await;
-                            match zlm_client.open_rtp_server(&rtp_req).await {
-                                Ok(s2) => s2,
-                                Err(e2) => {
-                                    tracing::error!(
-                                        "{}",
-                                        media_server_open_error(zlm_client, &stream_id, &e2)
-                                    );
-                                    return Json(ApiResult::error(media_server_open_error(
-                                        zlm_client, &stream_id, &e2,
-                                    )));
-                                }
-                            }
+                            return Json(ApiResult::error("无法确认已有媒体服务状态，请稍后重试"));
                         }
                     }
                 } else {
@@ -525,9 +527,15 @@ pub async fn play_start(
                 .connect_rtp_server(&stream_id, &dst, device_port, None)
                 .await;
             let connection = if first_attempt.is_err() {
-                if let Some(fallback) = device.ip.as_deref().filter(|ip| !ip.is_empty() && *ip != dst) {
+                if let Some(fallback) = device
+                    .ip
+                    .as_deref()
+                    .filter(|ip| !ip.is_empty() && *ip != dst)
+                {
                     tracing::warn!(%dst, %fallback, "SDP 媒体地址连接失败，尝试设备信令地址");
-                    zlm_client.connect_rtp_server(&stream_id, fallback, device_port, None).await
+                    zlm_client
+                        .connect_rtp_server(&stream_id, fallback, device_port, None)
+                        .await
                 } else {
                     first_attempt
                 }
@@ -1125,6 +1133,147 @@ mod passive_media_tests {
 
 #[cfg(test)]
 mod live_audio_tests {
+    #[tokio::test]
+    async fn existing_rtp_requires_matching_dialog_and_query_failures_do_not_close_it() {
+        use crate::sip::gb28181::invite_session::{InviteSession, InviteSessionStatus, StreamType};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let query_state = Arc::new(AtomicUsize::new(0));
+        let closes = Arc::new(AtomicUsize::new(0));
+        let query_flag = query_state.clone();
+        let close_count = closes.clone();
+        let router = axum::Router::new()
+            .route(
+                "/index/api/openRtpServer",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({"code":-300,"msg":"This stream already exists"}))
+                }),
+            )
+            .route(
+                "/index/api/getRtpInfo",
+                axum::routing::get(move || {
+                    let flag = query_flag.clone();
+                    async move {
+                        if flag.load(Ordering::SeqCst) == 0 {
+                            (
+                                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                                axum::Json(serde_json::json!({})),
+                            )
+                        } else if flag.load(Ordering::SeqCst) == 1 {
+                            (
+                                axum::http::StatusCode::OK,
+                                axum::Json(serde_json::json!({"code":0,"exist":false})),
+                            )
+                        } else {
+                            (
+                                axum::http::StatusCode::OK,
+                                axum::Json(
+                                    serde_json::json!({"code":0,"exist":true,"local_port":30000}),
+                                ),
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/index/api/closeRtpServer",
+                axum::routing::get(move || {
+                    let count = close_count.clone();
+                    async move {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        axum::Json(serde_json::json!({"code":0,"hit":1}))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let web = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let mut state = crate::test_support::app_state().await;
+        let crate::db::Pool::Sqlite(pool) = &state.pool else {
+            panic!("expected SQLite")
+        };
+        sqlx::query("INSERT INTO gb_device (device_id,on_line) VALUES ('device',1)")
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO gb_device_channel (device_id,gb_device_id,name,create_time,update_time,data_type,data_device_id) VALUES ('device','channel','camera','2026','2026',0,0)").execute(pool).await.unwrap();
+        let sip = Arc::new(crate::sip::SipServer::new(
+            crate::config::SipConfig::default(),
+            state.pool.clone(),
+            None,
+        ));
+        let mut session = InviteSession::new(
+            "call",
+            "device",
+            "channel",
+            StreamType::Play,
+            "127.0.0.1:5060".parse().unwrap(),
+        );
+        session.set_zlm_stream("device_channel", "rtp");
+        session.status = InviteSessionStatus::Active;
+        sip.invite_session_manager().create(session).await;
+        state.sip_server = Some(sip.clone());
+        state.zlm_client = Some(Arc::new(crate::zlm::ZlmClient::new(
+            "127.0.0.1",
+            port,
+            "secret",
+        )));
+        let result = super::play_start(
+            axum::extract::State(state.clone()),
+            axum::extract::Path(("device".into(), "channel".into())),
+        )
+        .await
+        .0;
+        assert_ne!(result.code, 0);
+        assert_eq!(
+            closes.load(Ordering::SeqCst),
+            0,
+            "query failure must preserve active RTP"
+        );
+        query_state.store(1, Ordering::SeqCst);
+        let result = super::play_start(
+            axum::extract::State(state.clone()),
+            axum::extract::Path(("device".into(), "channel".into())),
+        )
+        .await
+        .0;
+        assert_ne!(
+            result.code, 0,
+            "active dialog without media must not be replaced"
+        );
+        assert_eq!(closes.load(Ordering::SeqCst), 0);
+        query_state.store(2, Ordering::SeqCst);
+        let result = super::play_start(
+            axum::extract::State(state.clone()),
+            axum::extract::Path(("device".into(), "channel".into())),
+        )
+        .await
+        .0;
+        assert_eq!(result.code, 0, "active dialog with RTP should be reused");
+        assert_eq!(closes.load(Ordering::SeqCst), 0);
+        sip.invite_session_manager()
+            .update_status("call", InviteSessionStatus::Terminated)
+            .await;
+        let result = super::play_start(
+            axum::extract::State(state),
+            axum::extract::Path(("device".into(), "channel".into())),
+        )
+        .await
+        .0;
+        assert_ne!(
+            result.code, 0,
+            "stale RTP must not be reported as a live session"
+        );
+        assert_eq!(
+            closes.load(Ordering::SeqCst),
+            1,
+            "stale RTP should be cleaned before opening again"
+        );
+        web.abort();
+    }
+
     #[test]
     fn ready_zlm_audio_track_overrides_catalog_flag() {
         let tracks: Vec<crate::zlm::TrackInfo> = serde_json::from_value(serde_json::json!([

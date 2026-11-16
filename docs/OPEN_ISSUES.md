@@ -51,6 +51,8 @@
 
 本机隔离联调 `gbdevice/scripts/smoke_local_tcp.py --skip-build --idle-cleanup` 在 HLS 开启且显式配置 `GBSERVER__ZLM__IDLE_HLS_IS_RECORDING=false` 时，验证真实无人观看回调、BYE、编码器和 RTP 服务退出及重播解码。`--idle-protect-hls` 验证默认策略保留活动 HLS。配置默认 `true`；设为 `false` 会把所有 HLS 视为临时播放输出，包括通过外部 ZLM API 启动的 HLS，可能使其被无人观看回收；MP4 录像仍受保护。真实 ZLM 的 `getMediaInfo` 可返回带流身份的顶层字段而没有 `online`，已按实测兼容。
 
+重复点播时，仅有同流标识的活动直播对话且 ZLM 确认 RTP 存在才复用；查询失败或活动对话暂未收到 RTP 时返回错误并保留原服务。没有本进程直播会话的残留端口在下次点播时先尝试关闭，再重新建流；这不替代关闭失败后的后台重试，也不能证明跨进程所有权。
+
 直播停止 API 已返回 ZLM 清理请求状态，直播页面和通道播放弹窗会提示未确认；
 真实设备上的停止与媒体清理仍需验收。
 

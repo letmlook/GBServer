@@ -671,8 +671,26 @@ impl ZlmClient {
             ("secret", self.secret.clone()),
             ("stream_id", stream_id.to_string()),
         ];
-        let raw: serde_json::Value = self.request("/index/api/getRtpInfo", &params).await?;
-        Ok(parse_rtp_info(stream_id, &raw))
+        // Some ZLM versions close the pooled HTTP connection after reporting
+        // a duplicate RTP server. This is a read-only query, so one retry is
+        // safe; never use this retry for mutating ZLM requests.
+        let raw: serde_json::Value = match self.request("/index/api/getRtpInfo", &params).await {
+            Ok(raw) => raw,
+            Err(_) => self.request("/index/api/getRtpInfo", &params).await?,
+        };
+        let code = raw
+            .get("code")
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| anyhow!("getRtpInfo returned no valid code"))?;
+        if code != 0 {
+            return Err(anyhow!("getRtpInfo failed: code={}", code));
+        }
+        if raw.get("exist").and_then(|v| v.as_bool()) == Some(false) {
+            return Ok(None);
+        }
+        parse_rtp_info(stream_id, &raw)
+            .map(Some)
+            .ok_or_else(|| anyhow!("getRtpInfo returned no valid RTP status"))
     }
 
     pub async fn list_rtp_servers(&self) -> Result<Vec<RtpServerInfo>> {
@@ -1532,6 +1550,54 @@ impl ZlmClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn rtp_info_retries_a_closed_http_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let web = tokio::spawn(async move {
+            for attempt in 0..2 {
+                let (mut conn, _) = listener.accept().await.unwrap();
+                let mut request = [0u8; 4096];
+                let n = conn.read(&mut request).await.unwrap();
+                assert!(std::str::from_utf8(&request[..n])
+                    .unwrap()
+                    .starts_with("GET /index/api/getRtpInfo?"));
+                if attempt == 1 {
+                    let body = r#"{"code":0,"exist":true,"local_port":30000}"#;
+                    let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                    conn.write_all(response.as_bytes()).await.unwrap();
+                }
+            }
+        });
+        let info = ZlmClient::new("127.0.0.1", port, "secret")
+            .get_rtp_info("stream")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(info.local_port, 30000);
+        web.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rtp_info_rejects_business_error_without_exposing_secret() {
+        let router = axum::Router::new().route(
+            "/index/api/getRtpInfo",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({"code":-100,"exist":false,"msg":"private-secret"}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let web = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let error = ZlmClient::new("127.0.0.1", port, "private-secret")
+            .get_rtp_info("stream")
+            .await
+            .unwrap_err();
+        assert!(!error.to_string().contains("private-secret"));
+        web.abort();
+    }
 
     #[tokio::test]
     async fn media_info_reads_flat_zlm_response() {
