@@ -5984,9 +5984,31 @@ f=v/1/96/1/2/1/1/0
             })
             .collect();
         let tcp_message = Parser::generate_request_from_method(method, &uri, &tcp_headers, body);
-        let sent_over_tcp = self
-            .send_request_to_variants(device_addr, &message, &tcp_message)
-            .await?;
+        let sent_over_tcp = {
+            let socket = self.socket.read().await;
+            let socket = socket
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("Socket not initialized"))?;
+            crate::sip::transport::tcp::send_sip_out_with_route_hook(
+                socket,
+                device_addr,
+                &message,
+                &tcp_message,
+                |route| {
+                    if let Some(sn) = catalog_sn {
+                        if !self
+                            .catalog_sync_manager
+                            .bind_query_transaction(device_id, sn, &call_id, &branch, route.peer)
+                        {
+                            anyhow::bail!("设备目录查询会话已结束");
+                        }
+                    }
+                    Ok(())
+                },
+            )
+            .await?
+            .over_tcp
+        };
 
         // 登记客户端事务：未收到响应时由事务层按 RFC 3261 §17 指数退避重传。
         //
@@ -9810,11 +9832,19 @@ fn spawn_catalog_query_after_register(
             &tcp_headers,
             Some(&body),
         );
-        match crate::sip::transport::tcp::send_sip_out_with_variants(
+        match crate::sip::transport::tcp::send_sip_out_with_route_hook(
             &socket,
             device_addr,
             &message,
             &tcp_message,
+            |route| {
+                if !catalog_sync_manager
+                    .bind_query_transaction(&device_id, sn, &call_id, &branch, route.peer)
+                {
+                    anyhow::bail!("设备目录查询会话已结束");
+                }
+                Ok(())
+            },
         )
         .await
         {
@@ -10157,6 +10187,92 @@ mod dialog_tag_tests {
         let branch = SipServer::get_branch(request.header("via").unwrap()).unwrap();
         assert!(manager.reject_query_response(call_id, "1 MESSAGE", &branch, peer.local_addr().unwrap(), 501));
         assert_eq!(manager.get_session("catalog-test").unwrap().state, crate::sip::gb28181::catalog_sync::SyncState::Failed);
+    }
+
+    #[tokio::test]
+    async fn automatic_catalog_rejection_matches_reconnected_tcp_peer() {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
+        let client = tokio::net::TcpSocket::new_v6().unwrap();
+        client.bind("[::1]:0".parse().unwrap()).unwrap();
+        let mut device = client
+            .connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (connection, peer) = listener.accept().await.unwrap();
+        let old_peer = SocketAddr::new(
+            peer.ip(),
+            if peer.port() == 1 { 2 } else { peer.port() - 1 },
+        );
+        let routes = crate::sip::transport::tcp::tcp_response_routes();
+        let tcp = crate::sip::transport::tcp::TcpConnectionManager::new();
+        tcp.add_connection(peer, connection.into_split().1).await;
+        routes.insert(peer, tcp);
+        let pool = crate::test_support::sqlite_pool_with_schema().await;
+        let manager = Arc::new(CatalogSyncManager::new(pool));
+        let devices = Arc::new(DeviceManager::new());
+        devices.register("reconnected", old_peer).await;
+        assert!(manager.try_start_automatic("reconnected", 42));
+        spawn_catalog_query_after_register(
+            Arc::new(SipConfig::default()),
+            devices,
+            Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()),
+            "reconnected".into(),
+            42,
+            manager.clone(),
+        );
+        let mut buf = [0; 4096];
+        let size = tokio::time::timeout(Duration::from_secs(2), device.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let SipMessage::Request(request) = Parser::parse(&buf[..size]).unwrap() else {
+            panic!("expected request");
+        };
+        let call_id = request.header("call-id").unwrap();
+        let branch = SipServer::get_branch(request.header("via").unwrap()).unwrap();
+        assert!(!manager.reject_query_response(call_id, "1 MESSAGE", &branch, old_peer, 501));
+        assert!(manager.reject_query_response(call_id, "1 MESSAGE", &branch, peer, 501));
+
+        let server = SipServer::new(
+            SipConfig::default(),
+            crate::test_support::sqlite_pool_with_schema().await,
+            None,
+        );
+        server
+            .set_test_udp_socket(UdpSocket::bind("127.0.0.1:0").await.unwrap())
+            .await;
+        server.device_manager.register("manual", old_peer).await;
+        assert!(server
+            .catalog_sync_manager
+            .try_start_automatic("manual", 43));
+        server
+            .send_message_to_device_inner(
+                "manual",
+                SipMethod::Message,
+                Some("<Query/>"),
+                None,
+                Some(43),
+            )
+            .await
+            .unwrap();
+        let size = tokio::time::timeout(Duration::from_secs(2), device.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let SipMessage::Request(request) = Parser::parse(&buf[..size]).unwrap() else {
+            panic!("expected request");
+        };
+        let call_id = request.header("call-id").unwrap();
+        let branch = SipServer::get_branch(request.header("via").unwrap()).unwrap();
+        assert!(server.catalog_sync_manager.reject_query_response(
+            call_id,
+            "1 MESSAGE",
+            &branch,
+            peer,
+            501
+        ));
+        routes.remove(&peer);
     }
 
     #[tokio::test]

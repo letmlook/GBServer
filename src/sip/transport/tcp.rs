@@ -416,12 +416,24 @@ pub async fn send_sip_out_with_variants(
     udp_message: &str,
     tcp_message: &str,
 ) -> anyhow::Result<SentSipRoute> {
+    send_sip_out_with_route_hook(udp, addr, udp_message, tcp_message, |_| Ok(())).await
+}
+
+/// Bind transaction state before writing, including on transport fallback.
+pub(crate) async fn send_sip_out_with_route_hook(
+    udp: &tokio::net::UdpSocket,
+    addr: std::net::SocketAddr,
+    udp_message: &str,
+    tcp_message: &str,
+    mut before_send: impl FnMut(SentSipRoute) -> anyhow::Result<()>,
+) -> anyhow::Result<SentSipRoute> {
     // 精确地址命中优先
     let exact = {
         let routes = tcp_response_routes();
         routes.get(&addr).map(|r| r.value().clone())
     };
     if let Some(mgr) = exact {
+        before_send(SentSipRoute { over_tcp: true, peer: addr })?;
         match mgr.send_to(&addr, tcp_message).await {
             Ok(true) => {
                 tracing::debug!("SIP request sent over TCP to {}", addr);
@@ -470,6 +482,7 @@ pub async fn send_sip_out_with_variants(
         }
     };
     if let Some((mgr, tcp_addr)) = by_ip {
+        before_send(SentSipRoute { over_tcp: true, peer: tcp_addr })?;
         match mgr.send_to(&tcp_addr, tcp_message).await {
             Ok(true) => {
                 tracing::debug!("SIP request sent over TCP to {} (按 IP 匹配)", tcp_addr);
@@ -485,6 +498,7 @@ pub async fn send_sip_out_with_variants(
         }
     }
 
+    before_send(SentSipRoute { over_tcp: false, peer: addr })?;
     udp.send_to(udp_message.as_bytes(), addr).await?;
     Ok(SentSipRoute {
         over_tcp: false,

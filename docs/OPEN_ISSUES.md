@@ -58,6 +58,8 @@
 
 TCP SIP：实时 INVITE、成功应答的 ACK、会话 BYE、通用设备查询 MESSAGE、注册后 DeviceInfo/Catalog 查询以及延迟探针根据最终发送路由选择 TCP/UDP Via；带 Contact 的 TCP 请求标明 TCP 端口与传输，TCP 发送失败回退 UDP 时使用 UDP 报文。Mac 隔离环境经 TCP 信令中继校验 MESSAGE、INVITE、ACK、BYE 请求头，并在 UDP、TCP-ACTIVE、TCP-PASSIVE 媒体下解码。其他独立构造的 SIP 请求、对讲、回放、级联及迟到应答处理路径仍需逐项核对传输头，不能据此声称全部 SIP TCP 报文已对齐。
 
+目录查询的 SIP 错误响应按实际发送的 TCP 连接或 UDP 目标校验来源；TCP 重连后使用唯一同 IP 连接时，在写入前绑定新端口，回退 UDP 时重新绑定 UDP 目标。单元测试覆盖自动及手动查询经重连 TCP 路由的响应匹配；同 IP 多连接的路由限制仍按传输层既有策略处理。
+
 | # | 类别 | 事项 | 标记 |
 |---|---|---|---|
 | A1 | 功能端点 | 中亿视图（SY）定制模块 10 条端点已补齐为 23 条 `/api/sy/*`，全部可路由且受鉴权保护 | ✅ |
