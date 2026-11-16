@@ -130,10 +130,6 @@ impl StreamReconnectManager {
             return None;
         }
 
-        if self.entries.contains_key(stream_id) {
-            return None;
-        }
-
         let (device_id, channel_id) = Self::parse_stream_id(stream_id)?;
 
         let entry = ReconnectEntry {
@@ -148,8 +144,13 @@ impl StreamReconnectManager {
             created_at: Utc::now(),
         };
 
-        self.entries.insert(stream_id.to_string(), entry.clone());
-        Some(entry)
+        match self.entries.entry(stream_id.to_string()) {
+            dashmap::mapref::entry::Entry::Vacant(slot) => {
+                slot.insert(entry.clone());
+                Some(entry)
+            }
+            dashmap::mapref::entry::Entry::Occupied(_) => None,
+        }
     }
 
     pub fn increment_retry(&self, stream_id: &str) -> Option<ReconnectState> {
@@ -345,6 +346,34 @@ mod tests {
         assert_eq!(e.device_id, "device1");
         assert_eq!(e.channel_id, "channel1");
         assert_eq!(e.state, ReconnectState::Reconnecting);
+    }
+
+    #[test]
+    fn concurrent_missing_stream_registers_only_one_reconnect() {
+        use std::sync::{Arc, Barrier};
+        const THREADS: usize = 32;
+        for _ in 0..30 {
+            let manager = Arc::new(StreamReconnectManager::new(true, 3, 5));
+            let barrier = Arc::new(Barrier::new(THREADS));
+            let threads: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    let manager = manager.clone();
+                    let barrier = barrier.clone();
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        manager
+                            .on_stream_not_found("rtp", "device_channel")
+                            .is_some()
+                    })
+                })
+                .collect();
+            let started = threads
+                .into_iter()
+                .map(|thread| thread.join().unwrap())
+                .filter(|started| *started)
+                .count();
+            assert_eq!(started, 1, "duplicate reconnects were started");
+        }
     }
 
     #[test]

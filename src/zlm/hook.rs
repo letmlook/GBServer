@@ -2441,6 +2441,40 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn automatic_live_start_waits_for_existing_stream_operation() {
+        let state = crate::test_support::app_state().await;
+        let mut sip = crate::sip::SipServer::new(
+            crate::config::SipConfig::default(),
+            state.pool.clone(),
+            None,
+        );
+        sip.set_zlm_client(Some(std::sync::Arc::new(crate::zlm::ZlmClient::new(
+            "127.0.0.1",
+            9,
+            "secret",
+        ))));
+        sip.device_manager()
+            .register("device", "127.0.0.1:5060".parse().unwrap())
+            .await;
+        let guard = sip.live_stream_lock("device_channel").lock().await;
+        let start = sip.start_live_stream("device", "channel", 1);
+        tokio::pin!(start);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(150), &mut start)
+                .await
+                .is_err(),
+            "automatic start bypassed live operation lock"
+        );
+        drop(guard);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(3), start)
+                .await
+                .is_ok(),
+            "automatic start did not resume"
+        );
+    }
+
+    #[tokio::test]
     async fn on_demand_reconnect_requires_primary_default_rtp_stream() {
         let mut state = crate::test_support::app_state().await;
         let config = crate::config::SipConfig {

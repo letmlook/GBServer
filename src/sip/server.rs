@@ -8099,14 +8099,16 @@ f=v/1/96/1/2/1/1/0
             .clone()
             .ok_or_else(|| anyhow::anyhow!("ZLM client not configured"))?;
 
+        let stream_id = format!("{}_{}", device_id, channel_id);
+        // Share the same per-stream guard as manual play/stop and cleanup.
+        // Concurrent reconnects must not close or replace each other's RTP server.
+        let _live_guard = self.live_stream_lock(&stream_id).lock().await;
         let device = self
             .device_manager
             .get(device_id)
             .await
             .ok_or_else(|| anyhow::anyhow!("Device {} not registered", device_id))?;
         let is_tcp = device.transport == crate::sip::gb28181::device::TransportMode::TCP;
-
-        let stream_id = format!("{}_{}", device_id, channel_id);
         let ssrc = build_play_ssrc(device_id);
 
         // 该通道的流**已经在 ZLM 上**（上一次点播还没结束、或另一个观看者刚拉起）
