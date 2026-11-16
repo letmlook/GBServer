@@ -7554,7 +7554,7 @@ f=v/1/96/1/2/1/1/0
             chrono::Utc::now().timestamp_millis()
         );
         self.send_play_invite_and_wait_with_call_id(
-            device_id, channel_id, media_port, ssrc, call_id, media_mode,
+            device_id, channel_id, media_port, ssrc, call_id, media_mode, None,
         )
         .await
     }
@@ -7567,6 +7567,7 @@ f=v/1/96/1/2/1/1/0
         ssrc: Option<&str>,
         call_id: String,
         media_mode: &str,
+        zlm_stream_id: Option<&str>,
     ) -> Result<(String, SipResponse)> {
         let device_addr = self
             .device_manager
@@ -7656,6 +7657,14 @@ f=v/1/96/1/2/1/1/0
             None,
         )
         .await;
+
+        // Bind the exact live session before sending the INVITE, so an RTP
+        // timeout hook can locate it without confusing playback/downloads.
+        if let Some(stream_id) = zlm_stream_id {
+            self.invite_session_manager
+                .set_zlm_stream_by_call_id(&call_id, stream_id, "rtp")
+                .await;
+        }
 
         let uri = format!(
             "sip:{}@{}:{}",
@@ -7759,6 +7768,7 @@ f=v/1/96/1/2/1/1/0
                 ssrc,
                 call_id.clone(),
                 media_mode,
+                Some(zlm_stream_id),
             )
             .await
         {
@@ -10959,6 +10969,56 @@ mod dialog_tag_tests {
         mgr.update_status("play_dev_ch", InviteSessionStatus::Terminated)
             .await;
         assert!(mgr.get_by_device_channel("dev", "ch").await.is_none());
+    }
+
+    /// 播放中途才知道 ZLM 流名，要能回填（BYE 时用它关收流端口）。
+    #[tokio::test]
+    async fn live_invite_is_bound_to_zlm_stream_before_send() {
+        let state = crate::test_support::app_state().await;
+        let remote = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server = Arc::new(SipServer::new(
+            SipConfig::default(),
+            state.pool.clone(),
+            None,
+        ));
+        *server.socket.write().await =
+            Some(Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()));
+        server
+            .device_manager
+            .register("device", remote.local_addr().unwrap())
+            .await;
+        let worker = server.clone();
+        let task = tokio::spawn(async move {
+            worker
+                .send_play_invite_and_wait_media(
+                    "device",
+                    "channel",
+                    30001,
+                    "device_channel",
+                    None,
+                    10,
+                    "UDP",
+                )
+                .await
+        });
+        let mut buf = [0u8; 4096];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), remote.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let call_id = std::str::from_utf8(&buf[..n])
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("Call-ID: "))
+            .unwrap()
+            .trim();
+        let session = server
+            .invite_session_manager
+            .get_by_zlm_stream_id("device_channel")
+            .await
+            .expect("live session must be discoverable by ZLM stream before the device replies");
+        assert_eq!(session.call_id, call_id);
+        task.abort();
     }
 
     /// 播放中途才知道 ZLM 流名，要能回填（BYE 时用它关收流端口）。

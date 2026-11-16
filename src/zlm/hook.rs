@@ -1735,12 +1735,17 @@ pub(crate) async fn handle_webhook_inner(
                 // Clean up InviteSession associated with this stream
                 if let Some(ref sip_server) = state.sip_server {
                     let sip = sip_server.as_ref();
-                    if let Ok(call_id) = sip.send_session_bye_by_stream_id(&data.stream_id).await {
-                        tracing::info!(
+                    match sip.send_session_bye_by_stream_id(&data.stream_id).await {
+                        Ok(call_id) => tracing::info!(
                             "Sent BYE for timed-out RTP session stream={} call_id={}",
                             data.stream_id,
                             call_id
-                        );
+                        ),
+                        Err(error) => tracing::warn!(
+                            "Failed to send BYE for timed-out RTP session stream={}: {}",
+                            data.stream_id,
+                            error
+                        ),
                     }
                 }
             }
