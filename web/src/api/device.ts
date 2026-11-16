@@ -181,6 +181,7 @@ export interface ChannelLiveQueryData {
   firmware?: string | null
   online?: string | null
   status?: string | null
+  device_time?: string | null
 }
 
 export interface DeviceLiveQueryResult {
