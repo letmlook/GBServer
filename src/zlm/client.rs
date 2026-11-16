@@ -268,10 +268,23 @@ impl ZlmClient {
                 && info.vhost == vhost)
                 .then_some(info));
         }
+        let identity = [
+            ("schema", schema),
+            ("vhost", vhost),
+            ("app", app),
+            ("stream", stream),
+        ];
         match resp.get("online").and_then(|v| v.as_bool()) {
             Some(false) => return Ok(None),
             Some(true) => {}
-            None => return Err(anyhow!("getMediaInfo returned no online status")),
+            None if identity.iter().all(|(key, expected)| {
+                resp.get(*key).and_then(|v| v.as_str()) == Some(*expected)
+            }) => {}
+            None => {
+                return Err(anyhow!(
+                    "getMediaInfo returned no verifiable stream identity"
+                ))
+            }
         }
         if resp.get("readerCount").and_then(|v| v.as_u64()).is_none()
             || resp
@@ -284,12 +297,13 @@ impl ZlmClient {
         let object = resp
             .as_object_mut()
             .ok_or_else(|| anyhow!("invalid getMediaInfo response"))?;
-        for (key, value) in [
-            ("schema", schema),
-            ("vhost", vhost),
-            ("app", app),
-            ("stream", stream),
-        ] {
+        for (key, value) in identity {
+            if object
+                .get(key)
+                .is_some_and(|existing| existing.as_str() != Some(value))
+            {
+                return Err(anyhow!("getMediaInfo returned mismatched stream identity"));
+            }
             object.insert(key.to_owned(), value.into());
         }
         Ok(Some(serde_json::from_value(resp)?))
@@ -1518,7 +1532,7 @@ mod tests {
     #[tokio::test]
     async fn media_info_reads_flat_zlm_response() {
         let router = axum::Router::new().route("/index/api/getMediaInfo", axum::routing::get(|| async {
-            axum::Json(serde_json::json!({"code": 0, "online": true, "readerCount": 2, "totalReaderCount": 3}))
+            axum::Json(serde_json::json!({"code": 0, "schema": "rtsp", "vhost": "__defaultVhost__", "app": "rtp", "stream": "stream", "readerCount": 2, "totalReaderCount": 3}))
         }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
