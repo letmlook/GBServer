@@ -622,7 +622,7 @@ fn apply_absolute_stream_count(
 /// Capture the original dialog before scheduling the ZLM check: unregister events
 /// carry no generation identifier and can arrive after a replacement stream starts.
 async fn schedule_live_media_loss_check(state: &AppState, data: &StreamChangedData) {
-    if data.register || data.app != "rtp" {
+    if data.register || data.app != "rtp" || data.vhost != "__defaultVhost__" {
         return;
     }
     schedule_live_rtp_loss_check(state, &data.stream, data.media_server_id.as_deref()).await;
@@ -772,7 +772,7 @@ async fn sync_stream_changed(state: &AppState, data: &StreamChangedData) {
 
     // Phase 3.1: 当 RTP 流注册时，通知 media_waiter_manager
     // 让 play_start 等媒体到达的 handler 收到 MediaReady 后返回。
-    if data.register && data.app == "rtp" {
+    if data.register && data.app == "rtp" && data.vhost == "__defaultVhost__" {
         if let Some(ref sip_server) = state.sip_server {
             let sip = sip_server.as_ref();
             let resolved = sip
@@ -1799,17 +1799,19 @@ pub(crate) async fn handle_webhook_inner(
             if let Some(data) = serde_json::from_value::<StreamChangedData>(event.clone()).ok() {
                 tracing::info!("Stream started: app={} stream={}", data.app, data.stream);
                 // 通知 media waiter（通过 call_id 或 stream_id）
-                if let Some(ref sip_server) = state.sip_server {
-                    let sip = sip_server.as_ref();
-                    let resolved = sip
-                        .notify_media_ready_by_stream(&data.stream, &data.app)
-                        .await;
-                    if resolved {
-                        tracing::info!(
-                            "MediaWaiter resolved for stream={}/{}",
-                            data.app,
-                            data.stream
-                        );
+                if data.register && data.app == "rtp" && data.vhost == "__defaultVhost__" {
+                    if let Some(ref sip_server) = state.sip_server {
+                        let sip = sip_server.as_ref();
+                        let resolved = sip
+                            .notify_media_ready_by_stream(&data.stream, &data.app)
+                            .await;
+                        if resolved {
+                            tracing::info!(
+                                "MediaWaiter resolved for stream={}/{}",
+                                data.app,
+                                data.stream
+                            );
+                        }
                     }
                 }
                 // 广播 WebSocket 事件
@@ -2800,12 +2802,31 @@ mod tests {
         state.zlm_clients.insert("primary".into(), zlm);
         state.sip_server = Some(sip);
 
+        let foreign = StreamChangedData {
+            schema: "rtsp".into(),
+            app: "rtp".into(),
+            stream: "dev_ch".into(),
+            vhost: "other".into(),
+            register: false,
+            media_server_id: Some("primary".into()),
+        };
+        schedule_live_media_loss_check(&state, &foreign).await;
+        let mut buf = [0u8; 2048];
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(800),
+                receiver.recv(&mut buf)
+            )
+            .await
+            .is_err(),
+            "foreign vhost stopped live dialog"
+        );
+
         schedule_live_rtp_loss_check(&state, "dev_ch", Some("primary")).await;
         manager
             .update_status("old", InviteSessionStatus::Terminated)
             .await;
         manager.create(make_session("new")).await;
-        let mut buf = [0u8; 2048];
         assert!(tokio::time::timeout(
             std::time::Duration::from_millis(800),
             receiver.recv(&mut buf)
@@ -2924,6 +2945,26 @@ mod tests {
             Err(tokio::sync::oneshot::error::TryRecvError::Empty)
         ));
         assert_eq!(waiter.active_count(), 1);
+
+        for (hook, app, vhost, registered) in [
+            ("on_stream_started", "rtp", "other", true),
+            ("on_stream_started", "other", "__defaultVhost__", true),
+            ("on_stream_started", "rtp", "__defaultVhost__", false),
+            ("on_stream_changed", "rtp", "other", true),
+        ] {
+            let event = serde_json::json!({
+                "hook_name": hook, "schema": "rtsp", "app": app,
+                "stream": "device_channel", "vhost": vhost, "regist": registered
+            });
+            let _ = handle_webhook_inner(&state, event, None).await;
+            assert!(
+                matches!(
+                    rx.try_recv(),
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                ),
+                "wrong stream identity or state woke waiter: {hook} {app} {vhost} {registered}"
+            );
+        }
 
         let arrived = serde_json::json!({
             "hook_name": "on_stream_started",
