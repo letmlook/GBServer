@@ -695,8 +695,6 @@ pub struct SipServer {
     device_manager: Arc<DeviceManager>,
     session_manager: Arc<SessionManager>,
     invite_session_manager: Arc<InviteSessionManager>,
-    /// Bounded lock stripes coordinate live stream startup, stop, and idle cleanup.
-    live_stream_locks: [Mutex<()>; 256],
     /// 保证并发回放控制按预留的 CSeq 顺序发出。
     playback_control_send_lock: Mutex<()>,
     talk_manager: Arc<TalkManager>,
@@ -834,7 +832,6 @@ impl SipServer {
             device_manager: Arc::new(DeviceManager::new()),
             session_manager: Arc::new(SessionManager::new()),
             invite_session_manager: Arc::new(InviteSessionManager::new()),
-            live_stream_locks: std::array::from_fn(|_| Mutex::new(())),
             playback_control_send_lock: Mutex::new(()),
             talk_manager: Arc::new(TalkManager::new()),
             broadcast_manager: Arc::new(BroadcastManager::new()),
@@ -906,10 +903,7 @@ impl SipServer {
     }
 
     pub(crate) fn live_stream_lock(&self, stream_id: &str) -> &Mutex<()> {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        stream_id.hash(&mut hasher);
-        &self.live_stream_locks[(hasher.finish() as usize) % self.live_stream_locks.len()]
+        self.invite_session_manager.live_stream_lock(stream_id)
     }
 
     pub fn send_rtp_manager(&self) -> Arc<SendRtpManager> {
@@ -3935,18 +3929,53 @@ impl SipServer {
         let via = req.response_via();
         let cseq = req.header("cseq").cloned().unwrap_or_default();
 
-        if let Some(mut session) = invite_session_manager.get(&call_id).await {
-            if let Some(ref zlm) = zlm_client {
-                if let Some(ref stream_id) = session.zlm_stream_id {
-                    if let Err(e) = zlm.close_rtp_server(stream_id).await {
-                        tracing::error!("Failed to close ZLM stream: {}", e);
-                    } else {
-                        tracing::info!("ZLM stream closed: {}", stream_id);
+        let invite_session = invite_session_manager.get(&call_id).await;
+        let known_invite = invite_session.is_some();
+        if let Some(mut session) = invite_session {
+            if session.stream_type == StreamType::Play {
+                if let Some(stream_id) = session.zlm_stream_id.clone() {
+                    let _guard = invite_session_manager
+                        .live_stream_lock(&stream_id)
+                        .lock()
+                        .await;
+                    let current = invite_session_manager.get(&call_id).await;
+                    let owner = invite_session_manager
+                        .get_by_zlm_stream_id(&stream_id)
+                        .await;
+                    if current
+                        .as_ref()
+                        .is_some_and(|s| s.status != InviteSessionStatus::Terminated)
+                        && owner.as_ref().is_some_and(|s| s.call_id == call_id)
+                    {
+                        if let Some(zlm) = zlm_client.as_ref() {
+                            if let Err(e) = zlm.close_rtp_server(&stream_id).await {
+                                tracing::error!("Failed to close ZLM stream: {}", e);
+                            } else {
+                                tracing::info!("ZLM stream closed: {}", stream_id);
+                            }
+                        }
+                    }
+                    if let Some(mut current) = current {
+                        current.status = InviteSessionStatus::Terminated;
+                        invite_session_manager.update(&current).await;
+                    }
+                } else {
+                    session.status = InviteSessionStatus::Terminated;
+                    invite_session_manager.update(&session).await;
+                }
+            } else {
+                if let Some(ref zlm) = zlm_client {
+                    if let Some(ref stream_id) = session.zlm_stream_id {
+                        if let Err(e) = zlm.close_rtp_server(stream_id).await {
+                            tracing::error!("Failed to close ZLM stream: {}", e);
+                        } else {
+                            tracing::info!("ZLM stream closed: {}", stream_id);
+                        }
                     }
                 }
+                session.status = InviteSessionStatus::Terminated;
+                invite_session_manager.update(&session).await;
             }
-            session.status = InviteSessionStatus::Terminated;
-            invite_session_manager.update(&session).await;
         }
 
         if let Some(mut session) = talk_manager.get(&call_id).await {
@@ -4005,7 +4034,7 @@ impl SipServer {
             // 不一致 —— 只按 call_id 查会漏掉，导致"上级已经挂断，平台还在
             // 往它推流"。这里按 BYE 的 Request-URI 取通道兜底关闭。
             let c = Self::extract_channel_id(&req.uri);
-            if c.is_empty() {
+            if known_invite || c.is_empty() {
                 None
             } else {
                 Some(c)
@@ -10251,6 +10280,167 @@ pub fn build_upstream_device_status_response(sn: &str, local_device_id: &str, no
 #[cfg(test)]
 mod dialog_tag_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn late_device_bye_does_not_close_replacement_live_stream() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let closes = Arc::new(AtomicUsize::new(0));
+        let count = closes.clone();
+        let router = axum::Router::new().route(
+            "/index/api/closeRtpServer",
+            axum::routing::get(move || {
+                let count = count.clone();
+                async move {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(serde_json::json!({"code":0,"hit":1}))
+                }
+            }),
+        );
+        let web_socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let web_port = web_socket.local_addr().unwrap().port();
+        let web = tokio::spawn(async move { axum::serve(web_socket, router).await.unwrap() });
+        let state = crate::test_support::app_state().await;
+        let mut server = SipServer::new(SipConfig::default(), state.pool.clone(), None);
+        server.set_zlm_client(Some(Arc::new(crate::zlm::ZlmClient::new(
+            "127.0.0.1",
+            web_port,
+            "secret",
+        ))));
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut old = InviteSession::new(
+            "old",
+            "device",
+            "channel",
+            StreamType::Play,
+            peer.local_addr().unwrap(),
+        );
+        old.set_zlm_stream("device_channel", "rtp");
+        old.status = InviteSessionStatus::Terminated;
+        server.invite_session_manager.create(old).await;
+        let mut new = InviteSession::new(
+            "new",
+            "device",
+            "channel",
+            StreamType::Play,
+            peer.local_addr().unwrap(),
+        );
+        new.set_zlm_stream("device_channel", "rtp");
+        new.status = InviteSessionStatus::Active;
+        server.invite_session_manager.create(new).await;
+        let raw = format!("BYE sip:channel@127.0.0.1 SIP/2.0\r\nVia: SIP/2.0/UDP {};branch=z9hG4bKlate;rport\r\nFrom: <sip:device@localhost>;tag=remote\r\nTo: <sip:platform@localhost>;tag=local\r\nCall-ID: old\r\nCSeq: 2 BYE\r\nContent-Length: 0\r\n\r\n", peer.local_addr().unwrap());
+        let SipMessage::Request(req) = Parser::parse(raw.as_bytes()).unwrap() else {
+            panic!("expected request")
+        };
+        SipServer::handle_bye(
+            req,
+            &server.session_manager,
+            &server.invite_session_manager,
+            &server.talk_manager,
+            &server.zlm_client,
+            &socket,
+            peer.local_addr().unwrap(),
+            &server.send_rtp_manager,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            closes.load(Ordering::SeqCst),
+            0,
+            "old BYE closed replacement RTP"
+        );
+        assert_eq!(
+            server
+                .invite_session_manager
+                .get("new")
+                .await
+                .unwrap()
+                .status,
+            InviteSessionStatus::Active
+        );
+        web.abort();
+    }
+
+    #[tokio::test]
+    async fn device_bye_waits_for_live_replacement_and_rechecks_owner() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let closes = Arc::new(AtomicUsize::new(0));
+        let count = closes.clone();
+        let router = axum::Router::new().route(
+            "/index/api/closeRtpServer",
+            axum::routing::get(move || {
+                let count = count.clone();
+                async move {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(serde_json::json!({"code":0,"hit":1}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let web = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let state = crate::test_support::app_state().await;
+        let mut server = SipServer::new(SipConfig::default(), state.pool.clone(), None);
+        server.set_zlm_client(Some(Arc::new(crate::zlm::ZlmClient::new(
+            "127.0.0.1",
+            port,
+            "secret",
+        ))));
+        let server = Arc::new(server);
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = peer.local_addr().unwrap();
+        let mut old = InviteSession::new("old", "device", "channel", StreamType::Play, addr);
+        old.set_zlm_stream("device_channel", "rtp");
+        old.status = InviteSessionStatus::Active;
+        server.invite_session_manager.create(old).await;
+        let guard = server.live_stream_lock("device_channel").lock().await;
+        let raw = format!("BYE sip:channel@127.0.0.1 SIP/2.0\r\nVia: SIP/2.0/UDP {addr};branch=z9hG4bKrace;rport\r\nFrom: <sip:device@localhost>;tag=remote\r\nTo: <sip:platform@localhost>;tag=local\r\nCall-ID: old\r\nCSeq: 2 BYE\r\nContent-Length: 0\r\n\r\n");
+        let SipMessage::Request(req) = Parser::parse(raw.as_bytes()).unwrap() else {
+            panic!("expected request")
+        };
+        let worker = server.clone();
+        let task = tokio::spawn(async move {
+            SipServer::handle_bye(
+                req,
+                &worker.session_manager,
+                &worker.invite_session_manager,
+                &worker.talk_manager,
+                &worker.zlm_client,
+                &socket,
+                addr,
+                &worker.send_rtp_manager,
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!task.is_finished(), "BYE bypassed the live stream lock");
+        server
+            .invite_session_manager
+            .update_status("old", InviteSessionStatus::Terminated)
+            .await;
+        let mut new = InviteSession::new("new", "device", "channel", StreamType::Play, addr);
+        new.set_zlm_stream("device_channel", "rtp");
+        new.status = InviteSessionStatus::Active;
+        server.invite_session_manager.create(new).await;
+        drop(guard);
+        task.await.unwrap().unwrap();
+        assert_eq!(
+            closes.load(Ordering::SeqCst),
+            0,
+            "old BYE closed replacement RTP"
+        );
+        assert_eq!(
+            server
+                .invite_session_manager
+                .get("new")
+                .await
+                .unwrap()
+                .status,
+            InviteSessionStatus::Active
+        );
+        web.abort();
+    }
 
     #[test]
     fn udp_response_destination_rejects_untrusted_or_unsupported_routes() {

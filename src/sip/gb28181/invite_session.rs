@@ -357,6 +357,7 @@ impl crate::state::StreamState for InviteSession {
 
 pub struct InviteSessionManager {
     sessions: Arc<RwLock<HashMap<String, InviteSession>>>,
+    live_stream_locks: [tokio::sync::Mutex<()>; 256],
     leases: std::sync::Mutex<HashMap<String, super::ssrc::SsrcLease>>,
     /// E1: 可选 StateStore，让活跃会话在多节点之间共享
     state_store: Option<Arc<crate::state_store::StateStore>>,
@@ -366,9 +367,17 @@ impl InviteSessionManager {
     pub fn new() -> Self {
         Self {
             sessions: Arc::new(RwLock::new(HashMap::new())),
+            live_stream_locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
             leases: std::sync::Mutex::new(HashMap::new()),
             state_store: None,
         }
+    }
+
+    pub(crate) fn live_stream_lock(&self, stream_id: &str) -> &tokio::sync::Mutex<()> {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        stream_id.hash(&mut hasher);
+        &self.live_stream_locks[(hasher.finish() as usize) % self.live_stream_locks.len()]
     }
 
     /// E1: 注入 StateStore
