@@ -124,6 +124,7 @@ impl DeviceCommander {
         match result {
             QueryResult::DeviceStatus(status) => DeviceStatusResult::Ok(DeviceStatusData {
                 online: status.online,
+                encode: status.encode,
                 status: status.status,
                 device_time: status.device_time,
                 encode_channel_count: status.encode_channel_count,
@@ -376,6 +377,7 @@ pub struct DeviceInfoData {
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct DeviceStatusData {
     pub online: Option<String>,
+    pub encode: Option<String>,
     pub status: Option<String>,
     pub device_time: Option<String>,
     pub encode_channel_count: Option<i32>,

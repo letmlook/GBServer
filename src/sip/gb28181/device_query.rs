@@ -14,6 +14,7 @@ pub struct DeviceInfoResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeviceStatusResponse {
     pub online: Option<String>,
+    pub encode: Option<String>,
     pub status: Option<String>,
     pub device_time: Option<String>,
     pub encode_channel_count: Option<i32>,
@@ -106,6 +107,7 @@ impl DeviceQueryManager {
 
         DeviceStatusResponse {
             online: fields.get("Online").cloned(),
+            encode: fields.get("Encode").cloned(),
             status: fields.get("Status").cloned(),
             device_time: fields.get("DeviceTime").cloned(),
             encode_channel_count: fields
@@ -160,11 +162,13 @@ mod tests {
 <CmdType>DeviceStatus</CmdType>
 <Online>ONLINE</Online>
 <Status>OK</Status>
+<Encode>ON</Encode>
 <DeviceTime>2024-01-01T00:00:00</DeviceTime>
 <EncodeChannel>4</EncodeChannel>
 </Response>"#;
         let status = DeviceQueryManager::parse_device_status(xml);
         assert_eq!(status.online.as_deref(), Some("ONLINE"));
+        assert_eq!(status.encode.as_deref(), Some("ON"));
         assert_eq!(status.encode_channel_count, Some(4));
     }
 }

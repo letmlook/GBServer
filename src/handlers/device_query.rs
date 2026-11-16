@@ -240,6 +240,7 @@ pub async fn device_status(
     }
     let status = DeviceStatusResponse {
         online: Some("OFF".to_string()),
+        encode: None,
         status: Some("OFFLINE".to_string()),
         device_time: None,
         encode_channel_count: None,
