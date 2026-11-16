@@ -4100,7 +4100,7 @@ impl SipServer {
         _pool: &Pool,
         socket: &Arc<UdpSocket>,
     ) -> Result<()> {
-        let via = req.header("via").cloned().unwrap_or_default();
+        let via = req.response_via();
         let from = req.header("from").cloned().unwrap_or_default();
         let to = req.header("to").cloned().unwrap_or_default();
         let call_id = req.header("call-id").cloned().unwrap_or_default();
@@ -4145,7 +4145,7 @@ impl SipServer {
         _pool: &Pool,
         socket: &Arc<UdpSocket>,
     ) -> Result<()> {
-        let via = req.header("via").cloned().unwrap_or_default();
+        let via = req.response_via();
         let from = req.header("from").cloned().unwrap_or_default();
         let to = req.header("to").cloned().unwrap_or_default();
         let call_id = req.header("call-id").cloned().unwrap_or_default();
@@ -4222,7 +4222,7 @@ impl SipServer {
         _session_manager: &Arc<SessionManager>,
         socket: &Arc<UdpSocket>,
     ) -> Result<()> {
-        let via = req.header("via").cloned().unwrap_or_default();
+        let via = req.response_via();
         let from = req.header("from").cloned().unwrap_or_default();
         let to = req.header("to").cloned().unwrap_or_default();
         let call_id = req.header("call-id").cloned().unwrap_or_default();
@@ -4254,7 +4254,7 @@ impl SipServer {
         _session_manager: &Arc<SessionManager>,
         socket: &Arc<UdpSocket>,
     ) -> Result<()> {
-        let via = req.header("via").cloned().unwrap_or_default();
+        let via = req.response_via();
         let from = req.header("from").cloned().unwrap_or_default();
         let to = req.header("to").cloned().unwrap_or_default();
         let call_id = req.header("call-id").cloned().unwrap_or_default();
@@ -4303,6 +4303,7 @@ impl SipServer {
         socket: &Arc<UdpSocket>,
     ) -> Result<()> {
         let via = req.header("via").cloned().unwrap_or_default();
+        let response_via = req.response_via();
         let from = req.header("from").cloned().unwrap_or_default();
         let to = req.header("to").cloned().unwrap_or_default();
         let call_id = req.header("call-id").cloned().unwrap_or_default();
@@ -4322,7 +4323,7 @@ impl SipServer {
             200,
             "OK",
             &[
-                ("Via", &via),
+                ("Via", &response_via),
                 ("From", &from),
                 (
                     "To",
@@ -4401,7 +4402,7 @@ impl SipServer {
         socket: &Arc<UdpSocket>,
         catalog_sync_manager: &Arc<CatalogSyncManager>,
     ) -> Result<()> {
-        let via = req.header("via").cloned().unwrap_or_default();
+        let via = req.response_via();
         let from = req.header("from").cloned().unwrap_or_default();
         let to = req.header("to").cloned().unwrap_or_default();
         let call_id = req.header("call-id").cloned().unwrap_or_default();
@@ -4533,7 +4534,7 @@ impl SipServer {
         config: &Arc<SipConfig>,
         socket: &Arc<UdpSocket>,
     ) -> Result<()> {
-        let via = req.header("via").cloned().unwrap_or_default();
+        let via = req.response_via();
         let from = req.header("from").cloned().unwrap_or_default();
         let to = req.header("to").cloned().unwrap_or_default();
         let call_id = req.header("call-id").cloned().unwrap_or_default();
@@ -10240,6 +10241,94 @@ mod dialog_tag_tests {
             assert_eq!(via.matches("branch=").count(), 2);
             assert!(via.contains("SIP/2.0/UDP device:5060;branch=z9hG4bKdevice"));
             assert!(via.contains(&format!("rport={}", peer.local_addr().unwrap().port())));
+        }
+    }
+
+    #[tokio::test]
+    async fn other_request_responses_preserve_via_chain() {
+        let state = crate::test_support::app_state().await;
+        let platform = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let config = Arc::new(SipConfig::default());
+        let sessions = Arc::new(SessionManager::new());
+        for method in [
+            "INFO",
+            "PRACK",
+            "UPDATE",
+            "SUBSCRIBE",
+            "NOTIFY",
+            "REFER",
+            "CANCEL",
+        ] {
+            let raw = format!("{method} sip:server@example SIP/2.0\r\nVia: SIP/2.0/UDP proxy:5060;branch=z9hG4bKproxy;rport\r\nVia: SIP/2.0/UDP device:5060;branch=z9hG4bKdevice\r\nFrom: <sip:device@example>;tag=1\r\nTo: <sip:server@example>\r\nCall-ID: via-{method}\r\nCSeq: 1 {method}\r\nExpires: 0\r\nContent-Length: 0\r\n\r\n");
+            let SipMessage::Request(req) = Parser::parse(raw.as_bytes()).unwrap() else {
+                panic!("expected request")
+            };
+            let addr = peer.local_addr().unwrap();
+            match method {
+                "INFO" => SipServer::handle_info(req, addr, &config, &state.pool, &platform).await,
+                "PRACK" => SipServer::handle_prack(req, addr, &config, &sessions, &platform).await,
+                "UPDATE" => {
+                    SipServer::handle_update(req, addr, &config, &sessions, &platform).await
+                }
+                "SUBSCRIBE" => {
+                    SipServer::handle_subscribe(
+                        req,
+                        addr,
+                        &config,
+                        &Arc::new(DeviceManager::new()),
+                        &Arc::new(CatalogSubscriptionManager::new()),
+                        &state.pool,
+                        &platform,
+                    )
+                    .await
+                }
+                "NOTIFY" => {
+                    SipServer::handle_notify(
+                        req,
+                        addr,
+                        &config,
+                        &state.pool,
+                        &platform,
+                        &Arc::new(CatalogSyncManager::new(state.pool.clone())),
+                    )
+                    .await
+                }
+                "REFER" => SipServer::handle_refer(req, addr, &config, &platform).await,
+                "CANCEL" => {
+                    SipServer::handle_cancel(
+                        req,
+                        addr,
+                        &config,
+                        &sessions,
+                        &Arc::new(InviteSessionManager::new()),
+                        &Arc::new(TalkManager::new()),
+                        &None,
+                        &state.pool,
+                        &platform,
+                    )
+                    .await
+                }
+                _ => unreachable!(),
+            }
+            .unwrap();
+            let mut buf = [0; 4096];
+            let (n, _) = tokio::time::timeout(Duration::from_secs(2), peer.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            let SipMessage::Response(response) = Parser::parse(&buf[..n]).unwrap() else {
+                panic!("expected response")
+            };
+            let via = response.header("via").unwrap();
+            assert!(
+                via.contains("SIP/2.0/UDP device:5060;branch=z9hG4bKdevice"),
+                "{method}: {via}"
+            );
+            assert!(
+                via.contains(&format!("rport={}", addr.port())),
+                "{method}: {via}"
+            );
         }
     }
 
