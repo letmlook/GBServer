@@ -219,6 +219,7 @@
           <el-descriptions-item label="固件">{{ channelInfo?.firmware ?? '—' }}</el-descriptions-item>
           <el-descriptions-item label="在线状态">{{ channelStatus?.online ?? '—' }}</el-descriptions-item>
           <el-descriptions-item label="工作状态">{{ channelStatus?.status ?? '—' }}</el-descriptions-item>
+          <el-descriptions-item v-if="channelStatus?.reason" label="故障原因">{{ channelStatus.reason }}</el-descriptions-item>
           <el-descriptions-item label="编码状态">{{ channelStatus?.encode ?? '—' }}</el-descriptions-item>
           <el-descriptions-item label="设备时间">{{ channelStatus?.device_time ?? '—' }}</el-descriptions-item>
         </el-descriptions>

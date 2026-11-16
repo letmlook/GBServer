@@ -126,6 +126,7 @@ impl DeviceCommander {
                 online: status.online,
                 encode: status.encode,
                 status: status.status,
+                reason: status.reason,
                 device_time: status.device_time,
                 encode_channel_count: status.encode_channel_count,
                 decode_channel_count: status.decode_channel_count,
@@ -376,6 +377,7 @@ pub struct DeviceInfoData {
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct DeviceStatusData {
+    pub reason: Option<String>,
     pub online: Option<String>,
     pub encode: Option<String>,
     pub status: Option<String>,

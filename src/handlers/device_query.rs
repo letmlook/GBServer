@@ -242,6 +242,7 @@ pub async fn device_status(
         online: Some("OFF".to_string()),
         encode: None,
         status: Some("OFFLINE".to_string()),
+        reason: None,
         device_time: None,
         encode_channel_count: None,
         decode_channel_count: None,
