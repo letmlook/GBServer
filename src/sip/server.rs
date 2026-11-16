@@ -2692,6 +2692,10 @@ impl SipServer {
         }
 
         let to_tag = generate_tag();
+        // GB/T 28181-2022 §9.10.3 specifies unzoned XML time in Beijing time.
+        let date = (chrono::Utc::now() + chrono::Duration::hours(8))
+            .format("%Y-%m-%dT%H:%M:%S%.3f")
+            .to_string();
         let response = Parser::generate_response(
             200,
             "OK",
@@ -2715,6 +2719,7 @@ impl SipServer {
                     ),
                 ),
                 ("Expires", &expires.to_string()),
+                ("Date", &date),
             ],
             None,
         );
@@ -11272,6 +11277,14 @@ mod dialog_tag_tests {
                 let text = std::str::from_utf8(&buf[..n]).unwrap();
                 if text.starts_with("SIP/2.0") {
                     assert!(text.starts_with("SIP/2.0 200"));
+                    let SipMessage::Response(response) = Parser::parse(&buf[..n]).unwrap() else {
+                        panic!("expected REGISTER response");
+                    };
+                    let date = response.header("date").expect("missing REGISTER Date");
+                    let parsed = chrono::NaiveDateTime::parse_from_str(date, "%Y-%m-%dT%H:%M:%S%.3f")
+                        .expect("invalid GB28181 REGISTER Date");
+                    let beijing_now = chrono::Utc::now().naive_utc() + chrono::Duration::hours(8);
+                    assert!((beijing_now - parsed).num_seconds().abs() < 5);
                     break;
                 }
             }
