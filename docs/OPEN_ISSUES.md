@@ -47,6 +47,8 @@
 
 隔离 Mac GBServer/ZLM 联调已验证 UDP、TCP-ACTIVE、TCP-PASSIVE：仅终止设备编码器、保持 SIP 在线时，平台发出 BYE，RTP 服务释放，重播可解码。直播流注销和 RTP 超时回调仅在主节点匹配且查证 RTP 服务已消失后，按原 Call-ID 原子认领会话；TCP-PASSIVE 发 INVITE 前也会绑定流标识。自动化测试覆盖未知节点、旧会话结束后新会话建立、RTP 服务仍在及重复回调。重现入口：相邻 GBDevice 的 `python3 scripts/smoke_local_tcp.py --skip-build --media-loss --media-loss-mode TCP-ACTIVE`（可将模式改为 TCP-PASSIVE，省略模式使用 UDP）。仍需补充多节点、迟到回调和同名流快速重建的真实环境压力测试；回放等非直播 RTP 超时路径尚未实现相同的节点与代际隔离。X99 未部署本轮修改。
 
+无人观看回调已要求精确匹配节点，并在媒体信息或录像状态不可确认时保持流；兼容 ZLM 顶层媒体信息，分别查询 HLS 与 MP4 录像状态。其按流名发送 BYE 和关闭端口仍存在旧回调与同名新会话的竞态，需在生命周期协调后补齐代际隔离及真实 ZLM 回归，不能将本轮节点校验视为彻底解决。
+
 直播停止 API 已返回 ZLM 清理请求状态，直播页面和通道播放弹窗会提示未确认；
 真实设备上的停止与媒体清理仍需验收。
 

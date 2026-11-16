@@ -976,10 +976,16 @@ async fn decide_idle_stream(state: &AppState, data: &StreamNoneReaderData) -> Id
         return IdleStreamDecision::keep("非国标流（推流/拉流代理），交由用户停止");
     };
 
-    let zlm = state.get_zlm_client(data.media_server_id.as_deref());
+    let Some(client) = data
+        .media_server_id
+        .as_deref()
+        .and_then(|id| state.zlm_clients.get(id))
+    else {
+        return IdleStreamDecision::keep("无法确定媒体节点，保持直播");
+    };
 
     // 2. ZLM 侧真实 reader 数
-    if let Some(ref client) = zlm {
+    {
         match client
             .get_media_info(&data.schema, "__defaultVhost__", &data.app, &data.stream)
             .await
@@ -990,7 +996,8 @@ async fn decide_idle_stream(state: &AppState, data: &StreamNoneReaderData) -> Id
                     info.reader_count, info.total_reader_count
                 ));
             }
-            Ok(_) => {}
+            Ok(None) => return IdleStreamDecision::keep("媒体流不存在或状态不可确认"),
+            Ok(Some(_)) => {}
             Err(e) => {
                 // 查不到观看者数量时**不能**当成"没人看"：关流会发 BYE 停掉
                 // 设备推流，是破坏性动作。无法确认就保持 —— 宁可让 ZLM
@@ -1097,7 +1104,11 @@ async fn close_idle_stream(
         );
     }
 
-    if let Some(client) = state.get_zlm_client(data.media_server_id.as_deref()) {
+    if let Some(client) = data
+        .media_server_id
+        .as_deref()
+        .and_then(|id| state.zlm_clients.get(id))
+    {
         // 先按 hook 载荷里的 stream 关（这是权威流名），
         // 再按会话记录的 stream_id 兜底（二者在规范流名上一致）。
         if let Err(e) = client.close_rtp_server(&data.stream).await {
@@ -2298,6 +2309,61 @@ mod abl_payload_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn idle_stream_checks_real_viewer_and_recording_responses() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let has_reader = std::sync::Arc::new(AtomicBool::new(true));
+        let reader = has_reader.clone();
+        let router = axum::Router::new()
+            .route("/index/api/getMediaInfo", axum::routing::get(move || {
+                let reader = reader.clone();
+                async move {
+                    let n = u8::from(reader.load(Ordering::SeqCst));
+                    axum::Json(serde_json::json!({"code":0,"online":true,"readerCount":n,"totalReaderCount":n}))
+                }
+            }))
+            .route("/index/api/isRecording", axum::routing::get(|| async {
+                axum::Json(serde_json::json!({"code":0,"status":false}))
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let web = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let mut state = crate::test_support::app_state().await;
+        state.zlm_clients.insert(
+            "primary".into(),
+            std::sync::Arc::new(crate::zlm::ZlmClient::new("127.0.0.1", port, "secret")),
+        );
+        let data = StreamNoneReaderData {
+            schema: "rtsp".into(),
+            app: "rtp".into(),
+            stream: "34020000001320000001_34020000001310000001".into(),
+            vhost: None,
+            media_server_id: Some("primary".into()),
+        };
+        assert!(!decide_idle_stream(&state, &data).await.close);
+        has_reader.store(false, Ordering::SeqCst);
+        assert!(decide_idle_stream(&state, &data).await.close);
+        web.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn idle_stream_requires_a_known_media_node() {
+        let mut state = crate::test_support::app_state().await;
+        let mut data = StreamNoneReaderData {
+            schema: "rtsp".into(),
+            app: "rtp".into(),
+            stream: "34020000001320000001_34020000001310000001".into(),
+            vhost: None,
+            media_server_id: None,
+        };
+        assert!(!decide_idle_stream(&state, &data).await.close);
+        let client = std::sync::Arc::new(crate::zlm::ZlmClient::new("127.0.0.1", 9, "secret"));
+        state.zlm_client = Some(client.clone());
+        state.zlm_clients.insert("primary".into(), client);
+        data.media_server_id = Some("unknown".into());
+        assert!(!decide_idle_stream(&state, &data).await.close);
+    }
 
     #[tokio::test]
     async fn live_loss_callbacks_preserve_replacement_and_send_one_bye() {

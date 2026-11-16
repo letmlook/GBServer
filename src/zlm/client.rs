@@ -244,10 +244,55 @@ impl ZlmClient {
             ("stream", stream.to_string()),
         ];
 
-        let resp: ApiResponse<MediaInfo> = self.request("/index/api/getMediaInfo", &params).await?;
-        Ok(resp
-            .data
-            .filter(|d| d.schema == schema && d.app == app && d.stream == stream))
+        let mut resp: serde_json::Value = self.request("/index/api/getMediaInfo", &params).await?;
+        let code = resp
+            .get("code")
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| anyhow!("getMediaInfo returned no valid code"))?;
+        if code != 0 {
+            return Err(anyhow!("getMediaInfo failed: code={}", code));
+        }
+        if let Some(data) = resp.get("data").filter(|v| !v.is_null()) {
+            if data.get("readerCount").and_then(|v| v.as_u64()).is_none()
+                || data
+                    .get("totalReaderCount")
+                    .and_then(|v| v.as_u64())
+                    .is_none()
+            {
+                return Err(anyhow!("getMediaInfo returned no reader counts"));
+            }
+            let info: MediaInfo = serde_json::from_value(data.clone())?;
+            return Ok((info.schema == schema
+                && info.app == app
+                && info.stream == stream
+                && info.vhost == vhost)
+                .then_some(info));
+        }
+        match resp.get("online").and_then(|v| v.as_bool()) {
+            Some(false) => return Ok(None),
+            Some(true) => {}
+            None => return Err(anyhow!("getMediaInfo returned no online status")),
+        }
+        if resp.get("readerCount").and_then(|v| v.as_u64()).is_none()
+            || resp
+                .get("totalReaderCount")
+                .and_then(|v| v.as_u64())
+                .is_none()
+        {
+            return Err(anyhow!("getMediaInfo returned no reader counts"));
+        }
+        let object = resp
+            .as_object_mut()
+            .ok_or_else(|| anyhow!("invalid getMediaInfo response"))?;
+        for (key, value) in [
+            ("schema", schema),
+            ("vhost", vhost),
+            ("app", app),
+            ("stream", stream),
+        ] {
+            object.insert(key.to_owned(), value.into());
+        }
+        Ok(Some(serde_json::from_value(resp)?))
     }
 
     /// 该流当前是否真的有某个 schema 的源（rtsp/rtmp/hls/ts/fmp4…）。
@@ -677,14 +722,50 @@ impl ZlmClient {
     }
 
     pub async fn is_recording(&self, vhost: &str, app: &str, stream: &str) -> Result<bool> {
+        for recording_type in ["0", "1"] {
+            if self
+                .is_recording_type(vhost, app, stream, recording_type)
+                .await?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    async fn is_recording_type(
+        &self,
+        vhost: &str,
+        app: &str,
+        stream: &str,
+        recording_type: &str,
+    ) -> Result<bool> {
         let params = vec![
             ("secret", self.secret.clone()),
+            ("type", recording_type.to_string()),
             ("vhost", vhost.to_string()),
             ("app", app.to_string()),
             ("stream", stream.to_string()),
         ];
 
         let resp: serde_json::Value = self.request("/index/api/isRecording", &params).await?;
+        let code = resp
+            .get("code")
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| anyhow!("isRecording returned no valid code"))?;
+        if code != 0 {
+            return Err(anyhow!("isRecording failed: code={}", code));
+        }
+        if !["exist", "status"].iter().any(|key| {
+            resp.get(*key).and_then(|v| v.as_bool()).is_some()
+                || resp
+                    .get("data")
+                    .and_then(|v| v.get(*key))
+                    .and_then(|v| v.as_bool())
+                    .is_some()
+        }) {
+            return Err(anyhow!("isRecording returned no recording status"));
+        }
         Ok(exist_flag(&resp))
     }
 
@@ -1435,9 +1516,97 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn media_info_reads_flat_zlm_response() {
+        let router = axum::Router::new().route("/index/api/getMediaInfo", axum::routing::get(|| async {
+            axum::Json(serde_json::json!({"code": 0, "online": true, "readerCount": 2, "totalReaderCount": 3}))
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = ZlmClient::new("127.0.0.1", port, "secret");
+        let info = client
+            .get_media_info("rtsp", "__defaultVhost__", "rtp", "stream")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((info.reader_count, info.total_reader_count), (2, 3));
+        assert_eq!(
+            (info.schema.as_str(), info.stream.as_str()),
+            ("rtsp", "stream")
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn recording_check_queries_hls_and_mp4() {
+        let types = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = types.clone();
+        let router = axum::Router::new().route(
+            "/index/api/isRecording",
+            axum::routing::get(
+                move |axum::extract::Query(query): axum::extract::Query<
+                    std::collections::HashMap<String, String>,
+                >| {
+                    let seen = seen.clone();
+                    async move {
+                        let value = query.get("type").cloned().unwrap_or_default();
+                        seen.lock().unwrap().push(value.clone());
+                        axum::Json(serde_json::json!({"code": 0, "status": value == "1"}))
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = ZlmClient::new("127.0.0.1", port, "secret");
+        assert!(client
+            .is_recording("__defaultVhost__", "rtp", "stream")
+            .await
+            .unwrap());
+        assert_eq!(*types.lock().unwrap(), vec!["0", "1"]);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn idle_checks_reject_zlm_error_responses() {
+        let router = axum::Router::new()
+            .route(
+                "/index/api/getMediaInfo",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({"code": -100, "msg": "private-secret"}))
+                }),
+            )
+            .route(
+                "/index/api/isRecording",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({"code": -100, "msg": "private-secret"}))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = ZlmClient::new("127.0.0.1", port, "private-secret");
+        let media_error = client
+            .get_media_info("rtsp", "__defaultVhost__", "rtp", "stream")
+            .await
+            .unwrap_err();
+        let record_error = client
+            .is_recording("__defaultVhost__", "rtp", "stream")
+            .await
+            .unwrap_err();
+        assert!(!media_error.to_string().contains("private-secret"));
+        assert!(!record_error.to_string().contains("private-secret"));
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn list_rtp_servers_rejects_unreliable_results() {
         for (body, success) in [
-            (serde_json::json!({"code": -100, "msg": "private-zlm-secret"}), false),
+            (
+                serde_json::json!({"code": -100, "msg": "private-zlm-secret"}),
+                false,
+            ),
             (serde_json::json!({"code": 0}), true),
         ] {
             let router = axum::Router::new().route(
@@ -1451,11 +1620,15 @@ mod tests {
             let port = listener.local_addr().unwrap().port();
             let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
             let result = ZlmClient::new("127.0.0.1", port, "private-zlm-secret")
-                .list_rtp_servers().await;
+                .list_rtp_servers()
+                .await;
             if success {
                 assert!(result.unwrap().is_empty());
             } else {
-                assert!(!result.unwrap_err().to_string().contains("private-zlm-secret"));
+                assert!(!result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("private-zlm-secret"));
             }
             server.abort();
         }
