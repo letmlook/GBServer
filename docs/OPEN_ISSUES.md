@@ -64,7 +64,7 @@ TCP 重连的同 IP 路由候选按已登记的连接地址计数，而不是重
 
 TCP SIP 分帧按 [RFC 3261 7.4.2 和 7.5](https://www.rfc-editor.org/rfc/rfc3261.html#section-7.4.2) 要求使用字节长度并忽略报文前的 CRLF；缺失、重复或非法 Content-Length 会使连接处理报错，避免正文被当成下一条消息。支持紧凑 `l` 及长度头折行；测试覆盖 GB2312 正文、粘包、分片和真实 socket。
 
-请求与响应解析器展开 SIP 头部续行，并在字段读取时识别紧凑名称；多个 Via 取最上方一项，响应的原始头顺序仍保留，折行 Content-Type 也参与 GBK/GB18030 解码。自动测试覆盖注册事务字段、路由头顺序和折行编码声明；请求结构目前不保留所有重复头，代理多跳转发仍需单独核对。
+请求与响应解析器展开 SIP 头部续行，并在字段读取时识别紧凑名称；多个 Via 的事务读取取最上方一项，原始头顺序仍保留，折行 Content-Type 也参与 GBK/GB18030 解码。按 [RFC 3261 8.2.6.2](https://www.rfc-editor.org/rfc/rfc3261.html#section-8.2.6.2)，REGISTER、MESSAGE、BYE、OPTIONS 及通用错误应答返回完整有序的 Via 链，注册重传指纹也包含该链；请求重新序列化保留 Via 链。其他请求类型及 Via 的 received/rport、多代理路由仍需单独核对，不能据此宣称完整代理互通。
 
 本机 TCP-ACTIVE 重连期间，媒体断开后 ZLM 报告流注销，平台在设备重连前发送原会话 BYE；重连后的停止请求返回 `No matching invite session`，表示当次没有 BYE 可发送。联调脚本必须区分此结果与其他错误，并继续检查 RTP 清理和重新播放；日志证明平台尝试发送 BYE，不证明断线设备已收到。
 

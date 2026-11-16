@@ -47,6 +47,8 @@ pub struct SipRequest {
     pub uri: String,
     pub version: String,
     pub headers: HashMap<String, String>,
+    /// Parsed headers in wire order, including repeated field names.
+    pub ordered_headers: Vec<(String, String)>,
     pub body: Option<String>,
 }
 
@@ -57,6 +59,7 @@ impl SipRequest {
             uri,
             version: "SIP/2.0".to_string(),
             headers: HashMap::new(),
+            ordered_headers: Vec::new(),
             body: None,
         }
     }
@@ -80,7 +83,31 @@ impl SipRequest {
 
     pub fn set_header(&mut self, name: &str, value: &str) {
         let name = name.to_ascii_lowercase();
-        self.headers.insert(canonical_header_name(&name).to_string(), value.to_string());
+        let name = canonical_header_name(&name);
+        self.ordered_headers
+            .retain(|(existing, _)| canonical_header_name(existing) != name);
+        self.ordered_headers
+            .push((name.to_string(), value.to_string()));
+        self.headers.insert(name.to_string(), value.to_string());
+    }
+
+    /// Preserve the complete Via chain in a response while `header("via")`
+    /// remains the topmost hop for transaction and transport decisions.
+    pub fn response_via(&self) -> String {
+        let Some(top) = self.header("via") else {
+            return String::new();
+        };
+        let values: Vec<&str> = self
+            .ordered_headers
+            .iter()
+            .filter(|(name, _)| canonical_header_name(name) == "via")
+            .map(|(_, value)| value.as_str())
+            .collect();
+        if values.first().copied() == Some(top.as_str()) {
+            values.join(", ")
+        } else {
+            top.clone()
+        }
     }
 }
 
@@ -112,13 +139,17 @@ impl fmt::Display for SipRequest {
             if name.eq_ignore_ascii_case("content-length") {
                 continue;
             }
+            if name.eq_ignore_ascii_case("via") {
+                write!(f, "{}: {}\r\n", name, self.response_via())?;
+                continue;
+            }
             write!(f, "{}: {}\r\n", name, value)?;
         }
         if let Some(body) = &self.body {
             write!(f, "Content-Length: {}\r\n\r\n", body.len())?;
             write!(f, "{}", body)?;
         } else {
-            write!(f, "\r\n")?;
+            write!(f, "Content-Length: 0\r\n\r\n")?;
         }
         Ok(())
     }
@@ -127,7 +158,10 @@ impl fmt::Display for SipRequest {
 impl SipRequest {
     pub fn remove_header(&mut self, name: &str) -> Option<String> {
         let name = name.to_ascii_lowercase();
-        self.headers.remove(canonical_header_name(&name))
+        let name = canonical_header_name(&name);
+        self.ordered_headers
+            .retain(|(existing, _)| canonical_header_name(existing) != name);
+        self.headers.remove(name)
     }
 
     pub fn from(&self) -> Option<NameAddr> {
@@ -303,7 +337,7 @@ impl fmt::Display for SipResponse {
             write!(f, "Content-Length: {}\r\n\r\n", body.len())?;
             write!(f, "{}", body)?;
         } else {
-            write!(f, "\r\n")?;
+            write!(f, "Content-Length: 0\r\n\r\n")?;
         }
         Ok(())
     }
@@ -410,6 +444,26 @@ impl Status {
 mod wire_format_tests {
     use super::*;
     use crate::sip::core::parser::Parser;
+
+    #[test]
+    fn serialization_preserves_via_chain_and_empty_body_length() {
+        let raw = b"OPTIONS sip:server@example SIP/2.0\r\nv: SIP/2.0/TCP proxy;branch=z9hG4bK1\r\nVia: SIP/2.0/TCP device;branch=z9hG4bK2\r\nl: 0\r\n\r\n";
+        let SipMessage::Request(mut request) = Parser::parse(raw).unwrap() else {
+            panic!("expected request");
+        };
+        let wire = request.to_string();
+        assert!(wire.contains(
+            "via: SIP/2.0/TCP proxy;branch=z9hG4bK1, SIP/2.0/TCP device;branch=z9hG4bK2\r\n"
+        ));
+        assert!(wire.ends_with("Content-Length: 0\r\n\r\n"));
+        request.set_header("v", "SIP/2.0/TCP new;branch=z9hG4bK3");
+        assert_eq!(request.response_via(), "SIP/2.0/TCP new;branch=z9hG4bK3");
+        request.remove_header("via");
+        assert_eq!(request.response_via(), "");
+        assert!(SipResponse::new(200)
+            .to_string()
+            .ends_with("Content-Length: 0\r\n\r\n"));
+    }
 
     /// SIP 起始行/头字段之间必须是 **CRLF**（RFC 3261 §7）。
     ///

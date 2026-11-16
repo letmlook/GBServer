@@ -219,6 +219,7 @@ impl Parser {
             uri,
             version,
             headers: Self::header_map(&ordered_headers),
+            ordered_headers,
             body,
         })
     }

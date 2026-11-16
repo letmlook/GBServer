@@ -2374,7 +2374,7 @@ impl SipServer {
         let _ = sqlite_max_devices;
         let from = req.header("from").cloned().unwrap_or_default();
         let to = req.header("to").cloned().unwrap_or_default();
-        let via = req.header("via").cloned().unwrap_or_default();
+        let via = req.response_via();
         let call_id = req.header("call-id").cloned().unwrap_or_default();
         let cseq = req.header("cseq").cloned().unwrap_or_default();
 
@@ -2453,7 +2453,7 @@ impl SipServer {
         // attacker-controlled separators cannot make distinct requests equal.
         let mut ordered_headers: Vec<_> = req.headers.iter().collect();
         ordered_headers.sort_by(|a, b| a.0.cmp(b.0));
-        let total_len = req.uri.len()
+        let total_len = req.uri.len() + via.len()
             + req.body.as_ref().map_or(0, String::len)
             + ordered_headers
                 .iter()
@@ -2468,6 +2468,7 @@ impl SipServer {
                         .flat_map(|(key, value)| [key.as_str(), value.as_str()]),
                 )
                 .chain(req.body.as_deref())
+                .chain(std::iter::once(via.as_str()))
             {
                 fingerprint.push_str(&format!("{}:{}", field.len(), field));
             }
@@ -2683,7 +2684,7 @@ impl SipServer {
     ) -> Result<()> {
         let from = req.header("from").cloned().unwrap_or_default();
         let to = req.header("to").cloned().unwrap_or_default();
-        let via = req.header("via").cloned().unwrap_or_default();
+        let via = req.response_via();
         let call_id = req.header("call-id").cloned().unwrap_or_default();
         let cseq = req.header("cseq").cloned().unwrap_or_default();
         let _content_type = req.header("content-type").cloned().unwrap_or_default();
@@ -3868,7 +3869,7 @@ impl SipServer {
         let call_id = req.call_id().cloned().unwrap_or_default();
         let from = req.header("from").cloned().unwrap_or_default();
         let to = req.header("to").cloned().unwrap_or_default();
-        let via = req.header("via").cloned().unwrap_or_default();
+        let via = req.response_via();
         let cseq = req.header("cseq").cloned().unwrap_or_default();
 
         if let Some(mut session) = invite_session_manager.get(&call_id).await {
@@ -4007,7 +4008,7 @@ impl SipServer {
         config: &Arc<SipConfig>,
         socket: &Arc<UdpSocket>,
     ) -> Result<()> {
-        let via = req.header("via").cloned().unwrap_or_default();
+        let via = req.response_via();
         let from = req.header("from").cloned().unwrap_or_default();
         let to = req.header("to").cloned().unwrap_or_default();
         let call_id = req.header("call-id").cloned().unwrap_or_default();
@@ -4509,7 +4510,7 @@ impl SipServer {
         addr: SocketAddr,
         socket: &Arc<UdpSocket>,
     ) -> Result<()> {
-        let via = req.header("via").cloned().unwrap_or_default();
+        let via = req.response_via();
         let from = req.header("from").cloned().unwrap_or_default();
         let to = req.header("to").cloned().unwrap_or_default();
         let call_id = req.header("call-id").cloned().unwrap_or_default();
@@ -10053,6 +10054,33 @@ mod dialog_tag_tests {
     use super::*;
 
     #[tokio::test]
+    async fn options_response_preserves_all_request_vias() {
+        let platform = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let proxy = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let raw = b"OPTIONS sip:server@example SIP/2.0\r\nv: SIP/2.0/UDP proxy:5060;branch=z9hG4bKproxy\r\nVia: SIP/2.0/UDP device:5060;branch=z9hG4bKdevice\r\nFrom: <sip:device@example>;tag=1\r\nTo: <sip:server@example>\r\nCall-ID: via-chain\r\nCSeq: 1 OPTIONS\r\nContent-Length: 0\r\n\r\n";
+        let SipMessage::Request(request) = Parser::parse(raw).unwrap() else {
+            panic!("expected request");
+        };
+        SipServer::handle_options(
+            request,
+            proxy.local_addr().unwrap(),
+            &Arc::new(SipConfig::default()),
+            &platform,
+        )
+        .await
+        .unwrap();
+        let mut buf = [0; 4096];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), proxy.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let SipMessage::Response(response) = Parser::parse(&buf[..n]).unwrap() else {
+            panic!("expected response");
+        };
+        assert_eq!(response.header("via").map(String::as_str), Some("SIP/2.0/UDP proxy:5060;branch=z9hG4bKproxy, SIP/2.0/UDP device:5060;branch=z9hG4bKdevice"));
+    }
+
+    #[tokio::test]
     async fn live_invite_via_and_contact_match_tcp_signaling_route() {
         use tokio::io::AsyncReadExt;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -10446,6 +10474,7 @@ mod dialog_tag_tests {
         let ha2 = format!("{:x}", Md5::digest(format!("REGISTER:{}", uri)));
         let digest = format!("{:x}", Md5::digest(format!("{}:{}:{}", ha1, nonce, ha2)));
         let raw = format!("REGISTER {uri} SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bKtest\r\nFrom: <sip:{device_id}@example.test>;tag=x\r\nTo: <sip:{device_id}@example.test>\r\nCall-ID: fake-nonce-test\r\nCSeq: 1 REGISTER\r\nAuthorization: Digest username=\"{device_id}\", realm=\"{}\", nonce=\"{nonce}\", uri=\"{uri}\", response=\"{digest}\"\r\nExpires: 3600\r\nContent-Length: 0\r\n\r\n", config.realm);
+        let raw = raw.replacen("From:", "Via: SIP/2.0/UDP device:5060;branch=z9hG4bKdevice\r\nFrom:", 1);
         let request = Parser::parse_request(&raw).unwrap();
         SipServer::handle_register(
             request,
@@ -10469,6 +10498,8 @@ mod dialog_tag_tests {
         assert!(std::str::from_utf8(&buf[..n])
             .unwrap()
             .starts_with("SIP/2.0 401"));
+        let SipMessage::Response(challenge) = Parser::parse(&buf[..n]).unwrap() else { panic!("expected response"); };
+        assert_eq!(challenge.header("via").map(String::as_str), Some("SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bKtest, SIP/2.0/UDP device:5060;branch=z9hG4bKdevice"));
         assert!(manager.get(device_id).await.is_none());
     }
 
@@ -12312,6 +12343,7 @@ mod cascade_pull_tests {
             uri: uri.to_string(),
             version: "SIP/2.0".to_string(),
             headers: std::collections::HashMap::new(),
+            ordered_headers: Vec::new(),
             body: None,
         };
         if let Some(s) = subject {
