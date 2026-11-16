@@ -246,6 +246,7 @@ pub(crate) fn response_via_for_peer(via: &str, peer: std::net::SocketAddr) -> St
         }
     }
     let need_received = empty_rport
+        || received > 0
         || parsed
             .host
             .parse::<std::net::IpAddr>()
@@ -832,6 +833,13 @@ mod tests {
     #[test]
     fn rport_response_uses_actual_peer_without_changing_lower_vias() {
         let peer: std::net::SocketAddr = "192.0.2.44:43210".parse().unwrap();
+        assert_eq!(
+            response_via_for_peer(
+                "SIP/2.0/UDP 192.0.2.44:5060;received=198.51.100.9;rport=4000",
+                peer
+            ),
+            "SIP/2.0/UDP 192.0.2.44:5060;rport=4000;received=192.0.2.44"
+        );
         let via = "SIP/2.0/UDP private:5060;note=\"a,b;c\";branch=z9hG4bK1;RPORT;received=198.51.100.1, SIP/2.0/UDP lower:5060;branch=z9hG4bK2;rport";
         let actual = response_via_for_peer(via, peer);
         assert_eq!(actual, "SIP/2.0/UDP private:5060;note=\"a,b;c\";branch=z9hG4bK1;rport=43210;received=192.0.2.44, SIP/2.0/UDP lower:5060;branch=z9hG4bK2;rport");

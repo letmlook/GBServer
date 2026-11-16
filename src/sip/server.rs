@@ -2068,6 +2068,9 @@ impl SipServer {
         let msg = Parser::parse(data)?;
         match msg {
             SipMessage::Request(req) => {
+                if ingress == RegistrationIngress::Udp && req.method != SipMethod::Ack {
+                    Self::validate_udp_response_route(&req, addr)?;
+                }
                 Self::handle_request(
                     req,
                     addr,
@@ -2292,6 +2295,9 @@ impl SipServer {
 
     /// Populate source-address parameters on only the top Via.
     fn response_with_peer_via(response: &str, peer: SocketAddr) -> String {
+        if !response.starts_with("SIP/2.0 ") {
+            return response.to_owned();
+        }
         let Some((head, body)) = response.split_once("\r\n\r\n") else {
             return response.to_owned();
         };
@@ -2314,6 +2320,60 @@ impl SipServer {
         response.to_owned()
     }
 
+    /// Select a UDP response port from the sanitized top Via.  The destination
+    /// IP is always the actual peer; never trust an incoming received value.
+    fn udp_response_destination(response: &str, peer: SocketAddr) -> Result<SocketAddr> {
+        if !response.starts_with("SIP/2.0 ") {
+            return Ok(peer);
+        }
+        let Some((head, _)) = response.split_once("\r\n\r\n") else {
+            return Ok(peer);
+        };
+        let via = head
+            .split("\r\n")
+            .skip(1)
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| {
+                name.trim().eq_ignore_ascii_case("via") || name.trim().eq_ignore_ascii_case("v")
+            })
+            .map(|(_, value)| value.trim());
+        let Some(via) = via else {
+            return Ok(peer);
+        };
+        let via = crate::sip::core::header::ViaHeader::parse(via)
+            .ok_or_else(|| anyhow::anyhow!("invalid response Via"))?;
+        if !via.transport.eq_ignore_ascii_case("UDP") {
+            return Ok(peer);
+        }
+        if via.params.contains_key("maddr") {
+            anyhow::bail!("UDP Via maddr response routing is not supported");
+        }
+        let port = if let (Some(received), Some(rport)) =
+            (via.params.get("received"), via.params.get("rport"))
+        {
+            if received.parse::<std::net::IpAddr>().ok() != Some(peer.ip()) {
+                anyhow::bail!("response Via received does not match peer");
+            }
+            let port: u16 = rport
+                .parse()
+                .map_err(|_| anyhow::anyhow!("invalid response Via rport"))?;
+            if port == 0 {
+                anyhow::bail!("invalid response Via rport");
+            }
+            port
+        } else {
+            via.port
+        };
+        Ok(SocketAddr::new(peer.ip(), port))
+    }
+
+    /// Reject unsupported UDP response routes before handlers mutate state.
+    fn validate_udp_response_route(request: &SipRequest, peer: SocketAddr) -> Result<()> {
+        let response = format!("SIP/2.0 200 OK\r\nVia: {}\r\n\r\n", request.response_via());
+        let response = Self::response_with_peer_via(&response, peer);
+        Self::udp_response_destination(&response, peer).map(|_| ())
+    }
+
     async fn send_register_response(
         socket: &Arc<UdpSocket>,
         addr: SocketAddr,
@@ -2323,7 +2383,8 @@ impl SipServer {
         let response = Self::response_with_peer_via(response, addr);
         match ingress {
             RegistrationIngress::Udp => {
-                socket.send_to(response.as_bytes(), addr).await?;
+                let destination = Self::udp_response_destination(&response, addr)?;
+                socket.send_to(response.as_bytes(), destination).await?;
                 Ok(())
             }
             RegistrationIngress::Tcp(generation) => {
@@ -3129,6 +3190,7 @@ impl SipServer {
         let from = req.header("from").cloned().unwrap_or_default();
         let to = req.header("to").cloned().unwrap_or_default();
         let via = req.header("via").cloned().unwrap_or_default();
+        let response_via = req.response_via();
         let call_id = req.header("call-id").cloned().unwrap_or_default();
         let cseq = req.header("cseq").cloned().unwrap_or_default();
         let _content_type = req.header("content-type").cloned().unwrap_or_default();
@@ -3219,7 +3281,7 @@ impl SipServer {
                     &from_device,
                     &from,
                     &to,
-                    &via,
+                    &response_via,
                     &call_id,
                     &cseq,
                 )
@@ -3239,16 +3301,12 @@ impl SipServer {
             .await;
 
         let tag = generate_tag();
-        let branch = Self::get_branch(&via).unwrap_or_else(|| generate_branch());
 
         let response = Parser::generate_response(
             100,
             "Trying",
             &[
-                (
-                    "Via",
-                    &format!("{};rport={};branch={}", via, addr.port(), branch),
-                ),
+                ("Via", &response_via),
                 ("From", &from),
                 (
                     "To",
@@ -3267,10 +3325,7 @@ impl SipServer {
             180,
             "Ringing",
             &[
-                (
-                    "Via",
-                    &format!("{};rport={};branch={}", via, addr.port(), branch),
-                ),
+                ("Via", &response_via),
                 ("From", &from),
                 (
                     "To",
@@ -3357,10 +3412,7 @@ impl SipServer {
             200,
             "OK",
             &[
-                (
-                    "Via",
-                    &format!("{};rport={};branch={}", via, addr.port(), branch),
-                ),
+                ("Via", &response_via),
                 ("From", &from),
                 (
                     "To",
@@ -3567,7 +3619,6 @@ impl SipServer {
         };
 
         let tag = generate_tag();
-        let branch = Self::get_branch(via).unwrap_or_else(|| generate_branch());
         let to_tagged = format!("{};tag={}", to.trim_end_matches('>').trim(), tag);
         let contact = format!("<sip:{}@{}:{}>", config.device_id, config.ip, config.port);
 
@@ -3577,10 +3628,7 @@ impl SipServer {
                 code,
                 reason,
                 &[
-                    (
-                        "Via",
-                        &format!("{};rport={};branch={}", via, addr.port(), branch),
-                    ),
+                    ("Via", via),
                     ("From", from),
                     ("To", &to_tagged),
                     ("Call-ID", call_id),
@@ -3628,10 +3676,7 @@ impl SipServer {
             200,
             "OK",
             &[
-                (
-                    "Via",
-                    &format!("{};rport={};branch={}", via, addr.port(), branch),
-                ),
+                ("Via", via),
                 ("From", from),
                 ("To", &to_tagged),
                 ("Call-ID", call_id),
@@ -3704,7 +3749,7 @@ impl SipServer {
     ) -> Result<()> {
         let from = req.header("from").cloned().unwrap_or_default();
         let to = req.header("to").cloned().unwrap_or_default();
-        let via = req.header("via").cloned().unwrap_or_default();
+        let via = req.response_via();
         let call_id = req.header("call-id").cloned().unwrap_or_default();
         let cseq = req.header("cseq").cloned().unwrap_or_default();
 
@@ -3719,16 +3764,12 @@ impl SipServer {
         );
 
         let tag = generate_tag();
-        let branch = Self::get_branch(&via).unwrap_or_else(|| generate_branch());
 
         let response = Parser::generate_response(
             100,
             "Trying",
             &[
-                (
-                    "Via",
-                    &format!("{};rport={};branch={}", via, addr.port(), branch),
-                ),
+                ("Via", &via),
                 ("From", &from),
                 (
                     "To",
@@ -3829,10 +3870,7 @@ impl SipServer {
             200,
             "OK",
             &[
-                (
-                    "Via",
-                    &format!("{};rport={};branch={}", via, addr.port(), branch),
-                ),
+                ("Via", &via),
                 ("From", &from),
                 (
                     "To",
@@ -5691,7 +5729,8 @@ impl SipServer {
                 }
             }
         }
-        socket.send_to(response.as_bytes(), addr).await?;
+        let destination = Self::udp_response_destination(&response, addr)?;
+        socket.send_to(response.as_bytes(), destination).await?;
         Ok(())
     }
 
@@ -10075,6 +10114,135 @@ pub fn build_upstream_device_status_response(sn: &str, local_device_id: &str, no
 mod dialog_tag_tests {
     use super::*;
 
+    #[test]
+    fn udp_response_destination_rejects_untrusted_or_unsupported_routes() {
+        let peer: SocketAddr = "192.0.2.1:40000".parse().unwrap();
+        let response =
+            |via: &str| format!("SIP/2.0 200 OK\r\nVia: {via}\r\nContent-Length: 0\r\n\r\n");
+        assert_eq!(
+            SipServer::udp_response_destination(
+                &response("SIP/2.0/UDP 192.0.2.1;branch=z9hG4bK1"),
+                peer
+            )
+            .unwrap(),
+            "192.0.2.1:5060".parse().unwrap()
+        );
+        assert!(SipServer::udp_response_destination(
+            &response("SIP/2.0/UDP 192.0.2.1;received=198.51.100.2;rport=5000"),
+            peer
+        )
+        .is_err());
+        assert!(SipServer::udp_response_destination(
+            &response("SIP/2.0/UDP 192.0.2.1;maddr=239.1.2.3"),
+            peer
+        )
+        .is_err());
+        let request =
+            "NOTIFY sip:x SIP/2.0\r\nVia: SIP/2.0/UDP host;rport\r\nContent-Length: 0\r\n\r\n";
+        assert_eq!(SipServer::response_with_peer_via(request, peer), request);
+        let unsupported = Parser::parse_request("MESSAGE sip:s SIP/2.0\r\nVia: SIP/2.0/UDP 192.0.2.1;maddr=239.1.2.3\r\nContent-Length: 0\r\n\r\n").unwrap();
+        assert!(SipServer::validate_udp_response_route(&unsupported, peer).is_err());
+    }
+
+    #[tokio::test]
+    async fn udp_response_without_rport_uses_via_sent_by_port() {
+        let platform = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let source = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sent_by = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let response = format!("SIP/2.0 200 OK\r\nVia: SIP/2.0/UDP 127.0.0.1:{};branch=z9hG4bKtest\r\nContent-Length: 0\r\n\r\n", sent_by.local_addr().unwrap().port());
+        SipServer::send_response(&platform, source.local_addr().unwrap(), &response)
+            .await
+            .unwrap();
+        let mut buf = [0; 1024];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), sent_by.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(buf[..n].starts_with(b"SIP/2.0 200"));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), source.recv_from(&mut buf))
+                .await
+                .is_err()
+        );
+        SipServer::send_register_response(
+            &platform,
+            source.local_addr().unwrap(),
+            RegistrationIngress::Udp,
+            &response,
+        )
+        .await
+        .unwrap();
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), sent_by.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(buf[..n].starts_with(b"SIP/2.0 200"));
+    }
+
+    #[tokio::test]
+    async fn udp_response_with_rport_uses_source_port() {
+        let platform = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let source = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sent_by = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let response = format!("SIP/2.0 200 OK\r\nVia: SIP/2.0/UDP 127.0.0.1:{};branch=z9hG4bKtest;rport\r\nContent-Length: 0\r\n\r\n", sent_by.local_addr().unwrap().port());
+        SipServer::send_register_response(
+            &platform,
+            source.local_addr().unwrap(),
+            RegistrationIngress::Udp,
+            &response,
+        )
+        .await
+        .unwrap();
+        let mut buf = [0; 1024];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), source.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(std::str::from_utf8(&buf[..n]).unwrap().contains(&format!(
+            ";rport={};received=127.0.0.1",
+            source.local_addr().unwrap().port()
+        )));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), sent_by.recv_from(&mut buf))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn talk_invite_responses_preserve_via_chain() {
+        let platform = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let raw = b"INVITE sip:34020000001320000001@example SIP/2.0\r\nVia: SIP/2.0/UDP proxy:5060;branch=z9hG4bKproxy;rport\r\nVia: SIP/2.0/UDP device:5060;branch=z9hG4bKdevice\r\nFrom: <sip:34020000001320000002@example>;tag=1\r\nTo: <sip:34020000001320000001@example>\r\nCall-ID: talk-via-chain\r\nCSeq: 1 INVITE\r\nContent-Length: 0\r\n\r\n";
+        let SipMessage::Request(request) = Parser::parse(raw).unwrap() else {
+            panic!("expected request");
+        };
+        SipServer::handle_talk_invite(
+            request,
+            peer.local_addr().unwrap(),
+            &Arc::new(SipConfig::default()),
+            &Arc::new(SessionManager::new()),
+            &Arc::new(TalkManager::new()),
+            &None,
+            &platform,
+        )
+        .await
+        .unwrap();
+        let mut buf = [0; 4096];
+        for status in [100, 200] {
+            let (n, _) = tokio::time::timeout(Duration::from_secs(2), peer.recv_from(&mut buf))
+                .await.unwrap().unwrap();
+            let SipMessage::Response(response) = Parser::parse(&buf[..n]).unwrap() else {
+                panic!("expected response");
+            };
+            assert_eq!(response.status_code.code(), status);
+            let via = response.header("via").unwrap();
+            assert_eq!(via.matches("branch=").count(), 2);
+            assert!(via.contains("SIP/2.0/UDP device:5060;branch=z9hG4bKdevice"));
+            assert!(via.contains(&format!("rport={}", peer.local_addr().unwrap().port())));
+        }
+    }
+
     #[tokio::test]
     async fn options_response_preserves_all_request_vias() {
         let platform = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
@@ -10534,7 +10702,7 @@ mod dialog_tag_tests {
         );
         let ha2 = format!("{:x}", Md5::digest(format!("REGISTER:{}", uri)));
         let digest = format!("{:x}", Md5::digest(format!("{}:{}:{}", ha1, nonce, ha2)));
-        let raw = format!("REGISTER {uri} SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bKtest\r\nFrom: <sip:{device_id}@example.test>;tag=x\r\nTo: <sip:{device_id}@example.test>\r\nCall-ID: fake-nonce-test\r\nCSeq: 1 REGISTER\r\nAuthorization: Digest username=\"{device_id}\", realm=\"{}\", nonce=\"{nonce}\", uri=\"{uri}\", response=\"{digest}\"\r\nExpires: 3600\r\nContent-Length: 0\r\n\r\n", config.realm);
+        let raw = format!("REGISTER {uri} SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bKtest;rport\r\nFrom: <sip:{device_id}@example.test>;tag=x\r\nTo: <sip:{device_id}@example.test>\r\nCall-ID: fake-nonce-test\r\nCSeq: 1 REGISTER\r\nAuthorization: Digest username=\"{device_id}\", realm=\"{}\", nonce=\"{nonce}\", uri=\"{uri}\", response=\"{digest}\"\r\nExpires: 3600\r\nContent-Length: 0\r\n\r\n", config.realm);
         let raw = raw.replacen("From:", "Via: SIP/2.0/UDP device:5060;branch=z9hG4bKdevice\r\nFrom:", 1);
         let request = Parser::parse_request(&raw).unwrap();
         SipServer::handle_register(
@@ -10560,7 +10728,7 @@ mod dialog_tag_tests {
             .unwrap()
             .starts_with("SIP/2.0 401"));
         let SipMessage::Response(challenge) = Parser::parse(&buf[..n]).unwrap() else { panic!("expected response"); };
-        assert_eq!(challenge.header("via").map(String::as_str), Some("SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bKtest, SIP/2.0/UDP device:5060;branch=z9hG4bKdevice"));
+        assert_eq!(challenge.header("via").map(String::as_str), Some(format!("SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bKtest;rport={};received=127.0.0.1, SIP/2.0/UDP device:5060;branch=z9hG4bKdevice", addr.port()).as_str()));
         assert!(manager.get(device_id).await.is_none());
     }
 
@@ -10576,7 +10744,7 @@ mod dialog_tag_tests {
         let addr = device.local_addr().unwrap();
         let device_id = "34020000001320000001";
         let uri = "sip:platform@127.0.0.1:5060";
-        let base = format!("REGISTER {uri} SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bKtest\r\nFrom: <sip:{device_id}@example.test>;tag=x\r\nTo: <sip:{device_id}@example.test>\r\nCall-ID: nonce-flow-test\r\nCSeq: 1 REGISTER\r\nExpires: 3600\r\nContent-Length: 0\r\n\r\n");
+        let base = format!("REGISTER {uri} SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bKtest;rport\r\nFrom: <sip:{device_id}@example.test>;tag=x\r\nTo: <sip:{device_id}@example.test>\r\nCall-ID: nonce-flow-test\r\nCSeq: 1 REGISTER\r\nExpires: 3600\r\nContent-Length: 0\r\n\r\n");
         SipServer::handle_register(
             Parser::parse_request(&base).unwrap(),
             addr,
