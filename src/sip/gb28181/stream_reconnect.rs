@@ -122,7 +122,7 @@ impl StreamReconnectManager {
     }
 
     pub fn on_stream_not_found(&self, app: &str, stream_id: &str) -> Option<ReconnectEntry> {
-        if !self.enabled || self.is_suppressed(stream_id) {
+        if !self.enabled || app != "rtp" || self.is_suppressed(stream_id) {
             return None;
         }
 
@@ -335,6 +335,10 @@ mod tests {
     #[test]
     fn test_on_stream_not_found() {
         let manager = StreamReconnectManager::new(true, 3, 5);
+        assert!(manager
+            .on_stream_not_found("other", "device1_channel1")
+            .is_none());
+        assert!(manager.get_reconnectable().is_empty());
         let entry = manager.on_stream_not_found("rtp", "device1_channel1");
         assert!(entry.is_some());
         let e = entry.unwrap();

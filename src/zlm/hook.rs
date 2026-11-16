@@ -86,6 +86,8 @@ pub struct StreamNotFoundData {
     pub app: String,
     pub stream: String,
     pub vhost: String,
+    #[serde(default, alias = "mediaServerId")]
+    pub media_server_id: Option<String>,
     pub ssrc: Option<String>,
 }
 
@@ -1369,6 +1371,15 @@ pub(crate) async fn handle_webhook_inner(
                     data.stream
                 );
 
+                // Only the primary ZLM's default RTP namespace is used by
+                // GB live sessions. Other streams can share the same name.
+                if data.app != "rtp"
+                    || data.vhost != "__defaultVhost__"
+                    || !is_primary_media_node(state, data.media_server_id.as_deref())
+                {
+                    return Json(hook_ok_response());
+                }
+
                 if let Some(ref sip_server) = state.sip_server {
                     let sip = sip_server.as_ref();
                     let reconnect_mgr = sip.stream_reconnect_manager();
@@ -2428,6 +2439,39 @@ mod abl_payload_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn on_demand_reconnect_requires_primary_default_rtp_stream() {
+        let mut state = crate::test_support::app_state().await;
+        let config = crate::config::SipConfig {
+            stream_reconnect: Some(crate::config::StreamReconnectConfig::default()),
+            ..Default::default()
+        };
+        let sip = std::sync::Arc::new(crate::sip::SipServer::new(config, state.pool.clone(), None));
+        let zlm = std::sync::Arc::new(crate::zlm::ZlmClient::new("127.0.0.1", 9, "secret"));
+        state.zlm_client = Some(zlm.clone());
+        state.zlm_clients.insert("primary".into(), zlm);
+        state.sip_server = Some(sip.clone());
+
+        for (app, vhost, node) in [
+            ("other", "__defaultVhost__", Some("primary")),
+            ("rtp", "other", Some("primary")),
+            ("rtp", "__defaultVhost__", Some("secondary")),
+            ("rtp", "__defaultVhost__", None),
+        ] {
+            let event = serde_json::json!({"hook_name":"on_stream_not_found", "schema":"rtsp", "app":app, "stream":"dev_ch", "vhost":vhost, "mediaServerId":node});
+            let _ = handle_webhook_inner(&state, event, None).await;
+            assert!(
+                sip.stream_reconnect_manager()
+                    .get_reconnectable()
+                    .is_empty(),
+                "unexpected reconnect for {app}/{vhost}/{node:?}"
+            );
+        }
+        let event = serde_json::json!({"hook_name":"on_stream_not_found", "schema":"rtsp", "app":"rtp", "stream":"dev_ch", "vhost":"__defaultVhost__", "mediaServerId":"primary"});
+        let _ = handle_webhook_inner(&state, event, None).await;
+        assert_eq!(sip.stream_reconnect_manager().get_reconnectable().len(), 1);
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn idle_cleanup_closes_rtp_without_asking_zlm_to_close_later() {
