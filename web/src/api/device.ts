@@ -30,10 +30,32 @@ export function deleteDevice(deviceId: string) {
   })
 }
 
+export interface CatalogSyncResult {
+  deviceId: string
+  targetId: string
+  sn: number
+  mode: 'full' | 'filtered'
+  syncState: 'waiting' | 'receiving' | 'done' | 'failed'
+  totalChannels: number
+  receivedChannels: number
+  channelCount: number
+  error?: string | null
+  message: string
+}
+
 export function sync(deviceId: string) {
-  return request<ApiResult>({
+  return request<ApiResult<CatalogSyncResult>>({
     method: 'get',
     url: `/device/query/devices/${deviceId}/sync`
+  })
+}
+
+export function syncCatalogRange(deviceId: string, startTime?: string, endTime?: string, targetId?: string) {
+  return request<ApiResult<CatalogSyncResult>>({
+    method: 'get',
+    url: `/device/query/devices/${encodeURIComponent(deviceId)}/sync-range`,
+    params: { startTime, endTime, targetId },
+    timeout: 15000
   })
 }
 
@@ -42,6 +64,20 @@ export function syncStatus(deviceId: string) {
     method: 'get',
     url: '/device/query/sync_status',
     params: { deviceId }
+  })
+}
+
+export interface CatalogRegion {
+  deviceId: string
+  regionId: string
+  name: string
+  updateTime: string
+}
+
+export function queryCatalogRegions(deviceId: string) {
+  return request<ApiResult<CatalogRegion[]>>({
+    method: 'get',
+    url: `/device/query/devices/${encodeURIComponent(deviceId)}/regions`
   })
 }
 
@@ -135,6 +171,23 @@ export function queryChannels(deviceId: string, params: DeviceQueryParams & { on
     method: 'get',
     url: `/device/query/devices/${deviceId}/channels`,
     params
+  })
+}
+
+export interface ChannelLiveQueryData {
+  device_name?: string | null
+  manufacturer?: string | null
+  model?: string | null
+  firmware?: string | null
+  online?: string | null
+  status?: string | null
+}
+
+export function queryChannelLive(deviceId: string, channelId: string, kind: 'info' | 'status') {
+  return request<ApiResult<{ deviceId: string; channelId: string; source: 'live'; data: ChannelLiveQueryData }>>({
+    method: 'get',
+    url: `/device/query/devices/${encodeURIComponent(deviceId)}/channels/${encodeURIComponent(channelId)}/${kind}`,
+    timeout: 20000
   })
 }
 
@@ -245,6 +298,8 @@ export interface ChannelRecord {
   civilCode?: string
   address?: string
   status?: string
+  secrecy?: number | null
+  gbSecrecy?: number | null
   parental?: string
   longitude?: number
   latitude?: number

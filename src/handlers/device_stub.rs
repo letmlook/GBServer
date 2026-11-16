@@ -101,7 +101,18 @@ pub async fn sync_status(
             .as_ref()
             .and_then(|item| item.channel_count)
             .unwrap_or(0) as i64;
-        let syncing = active_count > 0;
+        let session = if requested_device_id.is_empty() {
+            None
+        } else {
+            server.catalog_sync_manager().get_session(&requested_device_id)
+        };
+        let syncing = session.as_ref().map(|session| matches!(session.state,
+            crate::sip::gb28181::catalog_sync::SyncState::Waiting |
+            crate::sip::gb28181::catalog_sync::SyncState::Receiving
+        )).unwrap_or_else(|| requested_device_id.is_empty() && active_count > 0);
+        let total = session.as_ref().map(|s| i64::from(s.total_num)).unwrap_or(total);
+        let current = session.as_ref().map(|s| i64::from(s.received_items)).unwrap_or(if syncing { 0 } else { total });
+        let error = session.as_ref().and_then(|s| s.error.clone());
         Json(ApiResult::success(serde_json::json!({
             "deviceId": if requested_device_id.is_empty() { serde_json::Value::Null } else { serde_json::json!(requested_device_id) },
             "status": if syncing { "active" } else { "idle" },
@@ -110,9 +121,9 @@ pub async fn sync_status(
             "streamMode": db_device.as_ref().and_then(|item| item.stream_mode.clone()),
             "syncIng": syncing,
             "total": total,
-            "current": if syncing { 0 } else { total },
-            "errorMsg": serde_json::Value::Null,
-            "message": if syncing { "正在同步设备目录" } else { "同步完成" }
+            "current": current,
+            "errorMsg": error,
+            "message": if syncing { "正在同步设备目录" } else if error.is_some() { "目录同步未完成" } else { "同步完成" }
         })))
     } else {
         Json(ApiResult::success(serde_json::json!({
@@ -187,14 +198,69 @@ pub async fn device_sync(
     State(state): State<AppState>,
     Path(device_id): Path<String>,
 ) -> Json<ApiResult<serde_json::Value>> {
+    run_device_sync(state, device_id, None, None, None).await
+}
+
+#[derive(Debug, Default, Deserialize, utoipa::IntoParams)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogTimeRange {
+    pub start_time: Option<String>,
+    pub end_time: Option<String>,
+    pub target_id: Option<String>,
+}
+
+fn valid_catalog_target(target: &str) -> bool {
+    matches!(target.len(), 2 | 4 | 6 | 8 | 20) && target.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn validate_catalog_time_range(start: Option<&str>, end: Option<&str>) -> Result<(), String> {
+    let parse = |value: Option<&str>| -> Result<Option<chrono::DateTime<chrono::FixedOffset>>, String> {
+        value.filter(|v| !v.is_empty()).map(|v| chrono::DateTime::parse_from_rfc3339(v).map_err(|_| "时间必须使用带时区的 ISO 8601 格式".to_string())).transpose()
+    };
+    let (start, end) = (parse(start)?, parse(end)?);
+    if let (Some(start), Some(end)) = (start, end) {
+        if start > end { return Err("开始时间不能晚于结束时间".to_string()); }
+    }
+    Ok(())
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/device/query/devices/{device_id}/sync-range",
+    tag = "device",
+    operation_id = "device_catalog_sync_range",
+    params(("device_id" = String, Path, description = "设备国标 ID"), CatalogTimeRange),
+    responses((status = 200, description = "目录筛选同步状态"), (status = 401, description = "未鉴权"), (status = 403, description = "无权限")),
+    security(("access_token" = [])),
+)]
+pub async fn device_sync_range(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Path(device_id): Path<String>,
+    Query(range): Query<CatalogTimeRange>,
+) -> Result<Json<ApiResult<serde_json::Value>>, AppError> {
+    crate::handlers::authz::require_admin(&state, &headers).await?;
+    let start = range.start_time.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let end = range.end_time.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let target = range.target_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if start.is_none() && end.is_none() && target.is_none() {
+        return Err(AppError::business(ErrorCode::Error400, "至少提供查询目标或一个时间边界"));
+    }
+    if target.is_some_and(|value| !valid_catalog_target(value)) { return Err(AppError::business(ErrorCode::Error400, "查询目标编号格式无效")); }
+    validate_catalog_time_range(start, end).map_err(|msg| AppError::business(ErrorCode::Error400, msg))?;
+    Ok(run_device_sync(state, device_id, target, start, end).await)
+}
+
+async fn run_device_sync(state: AppState, device_id: String, target: Option<&str>, start: Option<&str>, end: Option<&str>) -> Json<ApiResult<serde_json::Value>> {
+    let filtered = target.is_some() || start.is_some() || end.is_some();
     tracing::info!("Device sync requested for: {}", device_id);
 
     if let Some(ref sip_server) = state.sip_server {
         let server = &*sip_server;
         if let Some(device) = server.device_manager().get(&device_id).await {
             if device.online {
-                match server.send_catalog_query(&device_id).await {
-                    Ok(_) => {
+                match server.send_catalog_query_to_target(&device_id, target, start, end).await {
+                    Ok(query_sn) => {
                         // 目录可能分多页返回（SumNum > 1），这里等设备把本次
                         // 同步（同一 device_id + sn）发完再回结果，最多等 8 秒。
                         // 此前只回一句「命令已发送」——前端拿不到任何同步结果，
@@ -210,7 +276,7 @@ pub async fn device_sync(
                             mut error,
                         ) = ("waiting".to_string(), 0_i32, 0_i32, 0_i32, None::<String>);
                         loop {
-                            if let Some(sess) = manager.get_session(&device_id) {
+                            if let Some(sess) = manager.get_session(&device_id).filter(|sess| sess.sn == query_sn) {
                                 total = sess.total_num;
                                 received = sess.received_num;
                                 received_items = sess.received_items;
@@ -241,8 +307,8 @@ pub async fn device_sync(
                         // 各分页已逐包入库，这里按"已完成（可能不完整）"或"失败"收尾，
                         // 并把差异写进 error，前端才判断得出结果。
                         if matches!(sync_state.as_str(), "waiting" | "receiving") {
-                            manager.finalize_partial(&device_id, 8);
-                            if let Some(sess) = manager.get_session(&device_id) {
+                            manager.finalize_partial_for_sn(&device_id, query_sn, 8);
+                            if let Some(sess) = manager.get_session(&device_id).filter(|sess| sess.sn == query_sn) {
                                 total = sess.total_num;
                                 received = sess.received_num;
                                 received_items = sess.received_items;
@@ -274,6 +340,9 @@ pub async fn device_sync(
 
                         return Json(ApiResult::success(serde_json::json!({
                             "deviceId": device_id,
+                            "targetId": target.unwrap_or(&device_id),
+                            "sn": query_sn,
+                            "mode": if filtered { "filtered" } else { "full" },
                             "syncState": sync_state,
                             "totalPackets": null,
                             "receivedPackets": received,
@@ -1070,6 +1139,8 @@ pub(crate) fn channel_to_json(c: &DeviceChannel) -> serde_json::Value {
         "channelId": c.gb_device_id,
         "gbId": c.gb_device_id.clone().unwrap_or_default(),
         "status": c.status,
+        "secrecy": c.secrecy,
+        "gbSecrecy": c.gb_secrecy,
         "longitude": c.longitude,
         "latitude": c.latitude,
         "createTime": c.create_time,
@@ -1142,6 +1213,23 @@ pub async fn tree_channel(
     let list = list_channels_for_device(&state.pool, &device_id).await?;
     let tree: Vec<serde_json::Value> = list.iter().map(channel_to_json).collect();
     Ok(Json(ApiResult::success(serde_json::Value::Array(tree))))
+}
+
+/// Catalog administrative regions reported by one device.
+#[utoipa::path(
+    get,
+    path = "/api/device/query/devices/{device_id}/regions",
+    tag = "device",
+    operation_id = "device_catalog_regions",
+    params(("device_id" = String, Path, description = "设备国标 ID")),
+    responses((status = 200, description = "设备上报的区域目录"), (status = 401, description = "未鉴权")),
+    security(("access_token" = [])),
+)]
+pub async fn device_catalog_regions(
+    State(state): State<AppState>,
+    Path(device_id): Path<String>,
+) -> Result<Json<ApiResult<Vec<crate::db::catalog_region::CatalogRegion>>>, AppError> {
+    Ok(Json(ApiResult::success(crate::db::catalog_region::list_by_device(&state.pool, &device_id).await?)))
 }
 
 /// POST /api/device/query/channel/audio
@@ -1824,4 +1912,19 @@ mod device_write_tests {
         assert!(d.get("current").is_some(), "缺 current: {d}");
         assert!(d.get("errorMsg").is_some(), "缺 errorMsg: {d}");
     }
+    #[test]
+    fn catalog_time_range_requires_valid_ordered_offsets() {
+        assert!(validate_catalog_time_range(Some("2026-01-01T00:00:00+08:00"), Some("2026-01-01T00:00:00Z")).is_ok());
+        assert!(validate_catalog_time_range(None, Some("2026-01-01T00:00:00Z")).is_ok());
+        assert!(validate_catalog_time_range(Some("2026-01-02T00:00:00Z"), Some("2026-01-01T00:00:00Z")).is_err());
+        assert!(validate_catalog_time_range(Some("2026-01-01T00:00:00"), None).is_err());
+        assert!(validate_catalog_time_range(Some("bad"), None).is_err());
+    }
+
+    #[test]
+    fn catalog_target_requires_region_or_device_number() {
+        for id in ["34", "3402", "340201", "34020101", "34020000001310000001"] { assert!(valid_catalog_target(id)); }
+        for id in ["", "3", "340", "34020x", "3402000000131000000x"] { assert!(!valid_catalog_target(id)); }
+    }
+
 }

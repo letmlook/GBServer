@@ -19,7 +19,10 @@ impl XmlParser {
                     current_tag = String::from_utf8_lossy(e.name().as_ref()).to_string();
                 }
                 Ok(Event::Text(e)) => {
-                    let text = String::from_utf8_lossy(&e).trim().to_string();
+                    let Ok(text) = e.unescape() else {
+                        continue;
+                    };
+                    let text = text.trim().to_string();
                     if !text.is_empty() && !current_tag.is_empty() {
                         result.insert(current_tag.clone(), text);
                     }
@@ -147,6 +150,7 @@ pub struct ChannelInfo {
     pub longitude: Option<f64>,
     pub latitude: Option<f64>,
     pub parent_id: Option<String>,
+    pub secrecy: Option<i32>,
     pub safety_cap: Option<String>,
     pub snapshot_url: Option<String>,
     pub ptz_type: Option<i32>,
@@ -185,7 +189,10 @@ impl XmlParser {
                     }
                 }
                 Ok(Event::Text(e)) => {
-                    let text = String::from_utf8_lossy(&e).trim().to_string();
+                    let Ok(text) = e.unescape() else {
+                        continue;
+                    };
+                    let text = text.trim().to_string();
                     if text.is_empty() {
                         continue;
                     }
@@ -210,6 +217,10 @@ impl XmlParser {
                         "Longitude" => current_channel.longitude = text.parse().ok(),
                         "Latitude" => current_channel.latitude = text.parse().ok(),
                         "ParentID" => current_channel.parent_id = Some(text),
+                        "Secrecy" => {
+                            current_channel.secrecy =
+                                text.parse::<i32>().ok().filter(|v| *v == 0 || *v == 1)
+                        }
                         "SafetyCap" => current_channel.safety_cap = Some(text),
                         "SnapshotURL" => current_channel.snapshot_url = Some(text),
                         "PTZType" => current_channel.ptz_type = text.parse().ok(),
@@ -252,7 +263,9 @@ impl XmlParser {
         if val.is_empty() {
             None
         } else {
-            Some(val.to_string())
+            quick_xml::escape::unescape(val)
+                .ok()
+                .map(|v| v.into_owned())
         }
     }
 
@@ -338,5 +351,38 @@ mod tests {
 
         let xml = r#"<Query CmdType="Catalog" DeviceID="" SN="10"/>"#;
         assert!(XmlParser::get_device_id(xml).is_none());
+    }
+
+    #[test]
+    fn catalog_unescapes_channel_fields_once() {
+        let xml = r#"<Response><SumNum>1</SumNum><DeviceList><Item><DeviceID>ch1</DeviceID><Name>门口 &amp; &lt;东&gt; &amp;amp;</Name><Manufacturer>A &amp; B</Manufacturer></Item></DeviceList></Response>"#;
+        let (sum, channels) = XmlParser::parse_catalog_channels(xml);
+        assert_eq!(sum, Some(1));
+        assert_eq!(channels[0].name, "门口 & <东> &amp;");
+        assert_eq!(channels[0].manufacturer.as_deref(), Some("A & B"));
+    }
+
+    #[test]
+    fn first_element_decodes_xml_entities_once() {
+        let xml = r#"<Response><DeviceName>摄像头 &amp; &lt;东&gt; &amp;amp; &#x1F600;</DeviceName><DeviceName>other</DeviceName></Response>"#;
+        assert_eq!(
+            XmlParser::find_first_element(xml, "DeviceName").as_deref(),
+            Some("摄像头 & <东> &amp; 😀")
+        );
+        let fields = XmlParser::parse_fields(
+            "<Response><DeviceName>摄像头 &amp; &lt;东&gt;</DeviceName></Response>",
+        );
+        assert_eq!(
+            fields.get("DeviceName").map(String::as_str),
+            Some("摄像头 & <东>")
+        );
+        assert_eq!(XmlParser::find_first_element("<X>&invalid;</X>", "X"), None);
+    }
+    #[test]
+    fn catalog_parses_valid_secrecy_and_ignores_invalid() {
+        let xml = "<Response><DeviceList><Item><DeviceID>a</DeviceID><Secrecy>1</Secrecy></Item><Item><DeviceID>b</DeviceID><Secrecy>2</Secrecy></Item></DeviceList></Response>";
+        let (_, items) = XmlParser::parse_catalog_channels(xml);
+        assert_eq!(items[0].secrecy, Some(1));
+        assert_eq!(items[1].secrecy, None);
     }
 }

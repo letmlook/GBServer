@@ -666,6 +666,63 @@ mod outbound_transport_tests {
 mod sip_framing_tests {
     use super::*;
 
+    #[test]
+    fn fragmented_gb2312_xml_decodes_and_preserves_raw_wire_bytes() {
+        let mut body = b"<?xml version=\"1.0\" encoding=\"GB2312\"?><Response><Name>".to_vec();
+        body.extend_from_slice(&[0xd6, 0xd0, 0xce, 0xc4]);
+        body.extend_from_slice(b"</Name></Response>");
+        let mut wire = format!("MESSAGE sip:server@example SIP/2.0\r\nContent-Type: Application/MANSCDP+xml\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+        wire.extend_from_slice(&body);
+        let mut buffer = BytesMut::new();
+        let cut = wire.len() - 3;
+        buffer.extend_from_slice(&wire[..cut]);
+        assert!(take_sip_message(&mut buffer).unwrap().is_none());
+        buffer.extend_from_slice(&wire[cut..]);
+        let (message, raw) = take_sip_message(&mut buffer).unwrap().unwrap();
+        let SipMessage::Request(request) = message else {
+            panic!("expected request")
+        };
+        assert!(request.body.unwrap().contains("<Name>中文</Name>"));
+        assert_eq!(raw, wire);
+        assert!(buffer.is_empty());
+    }
+
+    #[tokio::test]
+    async fn tcp_socket_decodes_fragmented_gb2312_body() {
+        let listener = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut client = TokioTcpStream::connect(address).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let (read, _write) = server.into_split();
+        let mut reader = TcpReader::new(read);
+        let mut body = b"<?xml version=\"1.0\" encoding=\"GB2312\"?><Response><Name>".to_vec();
+        body.extend_from_slice(&[0xd6, 0xd0, 0xce, 0xc4]);
+        body.extend_from_slice(b"</Name></Response>");
+        let mut wire = format!(
+            "MESSAGE sip:server@example SIP/2.0\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        wire.extend_from_slice(&body);
+        let cut = wire.len() - 4;
+        client.write_all(&wire[..cut]).await.unwrap();
+        let pending =
+            tokio::time::timeout(std::time::Duration::from_millis(50), reader.read_message()).await;
+        assert!(pending.is_err(), "incomplete body must wait for the rest");
+        client.write_all(&wire[cut..]).await.unwrap();
+        let (message, raw) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), reader.read_message())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        let SipMessage::Request(request) = message else {
+            panic!("expected request")
+        };
+        assert!(request.body.unwrap().contains("<Name>中文</Name>"));
+        assert_eq!(raw, wire);
+    }
+
     /// **回归**：正文含**非 UTF-8** 字节（GB2312 中文）时，消息必须仍能被切出来。
     ///
     /// 旧实现对**整个缓冲**做严格 `String::from_utf8`：正文里一个非法字节就让

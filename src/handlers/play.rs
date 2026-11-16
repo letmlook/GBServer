@@ -6,6 +6,27 @@ use crate::response::ApiResult;
 use crate::sip::gb28181::media_waiter::MediaWaitResult;
 use crate::AppState;
 
+fn live_media_mode(stream_mode: Option<&str>, transport: Option<&str>) -> String {
+    stream_mode
+        .filter(|s| !s.is_empty())
+        .or(transport.filter(|s| !s.is_empty()))
+        .unwrap_or("UDP")
+        .to_ascii_uppercase()
+}
+
+#[cfg(test)]
+mod live_media_mode_tests {
+    #[test]
+    fn stream_mode_overrides_signalling_transport() {
+        assert_eq!(
+            super::live_media_mode(Some("tcp-active"), Some("UDP")),
+            "TCP-ACTIVE"
+        );
+        assert_eq!(super::live_media_mode(None, Some("TCP")), "TCP");
+        assert_eq!(super::live_media_mode(None, None), "UDP");
+    }
+}
+
 fn media_server_open_error(
     client: &crate::zlm::ZlmClient,
     stream_id: &str,
@@ -138,14 +159,6 @@ async fn wait_for_passive_media(
         }
         Ok(Err(_)) => Err("media wait channel closed".to_string()),
     }
-}
-
-/// 从 SDP 文本里解析首个 m=video/m=audio 的端口号。
-///
-/// 实现已统一到 `sip::gb28181::sdp_builder::parse_media_port`（SDP 的唯一真源），
-/// 这里只做转发，避免 hook / play 各写一份导致行为漂移。
-fn parse_sdp_media_port(sdp: &str) -> Option<u16> {
-    crate::sip::gb28181::sdp_builder::parse_media_port(sdp)
 }
 
 fn media_audio_from_tracks(tracks: &[crate::zlm::TrackInfo]) -> Option<bool> {
@@ -308,14 +321,13 @@ pub async fn play_start(
         // 一旦口径不同，INVITE 的 `y=` 与 ZLM/前端拿到的就不是同一个值。
         let ssrc = crate::sip::server::build_play_ssrc(&device_id);
 
-        let transport_mode = device
-            .transport
-            .as_deref()
-            .or(device.stream_mode.as_deref())
-            .unwrap_or("UDP")
-            .to_uppercase();
+        let transport_mode =
+            live_media_mode(device.stream_mode.as_deref(), device.transport.as_deref());
         let is_tcp_passive = transport_mode == "TCP-PASSIVE";
-        let is_tcp = transport_mode == "TCP" || is_tcp_passive;
+        let is_tcp = matches!(
+            transport_mode.as_str(),
+            "TCP" | "TCP-ACTIVE" | "TCP-PASSIVE"
+        );
 
         // 预开 ZLM RTP server —— 标准 GB28181 设备会按 INVITE SDP m= 端口
         // (也就是这个端口) 推流。对于非标准实现(例如 gbcpp/1.0 mock 在
@@ -460,7 +472,13 @@ pub async fn play_start(
         // 单靠 SIP 200 或 connectRtpServer 成功都不能证明流可播放。
         if is_tcp_passive {
             let (call_id, resp) = match sip
-                .send_play_invite_and_wait(&device_id, &channel_id, rtp_server.port, Some(&ssrc))
+                .send_play_invite_and_wait(
+                    &device_id,
+                    &channel_id,
+                    rtp_server.port,
+                    Some(&ssrc),
+                    &transport_mode,
+                )
                 .await
             {
                 Ok(pair) => pair,
@@ -475,25 +493,18 @@ pub async fn play_start(
                 call_id
             );
 
-            let device_port = resp
-                .body
-                .as_deref()
-                .and_then(parse_sdp_media_port)
-                .ok_or_else(|| {
-                    tracing::error!(
-                        "TCP-PASSIVE device 200 OK missing/invalid SDP m= port. Full SDP body:\n{:?}",
-                        resp.body
-                    );
-                    "device SDP missing media port"
-                });
+            let target = crate::sip::gb28181::sdp_builder::parse_passive_video_target(
+                resp.body.as_deref().unwrap_or_default(),
+                device.ip.as_deref(),
+            );
 
-            let device_port = match device_port {
-                Ok(p) => p,
+            let (dst, device_port) = match target {
+                Ok(target) => target,
                 Err(e) => {
                     let _ = zlm_client.close_rtp_server(&stream_id).await;
                     let _ = sip.send_session_bye_by_call_id(&call_id).await;
                     return Json(ApiResult::error(format!(
-                        "设备 SDP 无媒体端口（节点 {}:{}, 流 {}, 请求 play/start）：{}",
+                        "设备 SDP 媒体地址无效（节点 {}:{}, 流 {}, 请求 play/start）：{}",
                         zlm_client.ip, zlm_client.http_port, stream_id, e
                     )));
                 }
@@ -505,13 +516,22 @@ pub async fn play_start(
             // openRtpServer 已经创建好流,connectRtpServer 接管它做主动
             // connect。
             // ZLM 的 dst_url 只接受主机名/IP；端口由 dst_port 单独传入。
-            let dst = device.ip.as_deref().unwrap_or("0.0.0.0");
             let media_waiters = sip.media_waiter_manager();
             let (_, media_rx) = media_waiters.register(&call_id, &stream_id, "rtp", 15);
-            if let Err(e) = zlm_client
-                .connect_rtp_server(&stream_id, dst, device_port, None)
-                .await
-            {
+            let first_attempt = zlm_client
+                .connect_rtp_server(&stream_id, &dst, device_port, None)
+                .await;
+            let connection = if first_attempt.is_err() {
+                if let Some(fallback) = device.ip.as_deref().filter(|ip| !ip.is_empty() && *ip != dst) {
+                    tracing::warn!(%dst, %fallback, "SDP 媒体地址连接失败，尝试设备信令地址");
+                    zlm_client.connect_rtp_server(&stream_id, fallback, device_port, None).await
+                } else {
+                    first_attempt
+                }
+            } else {
+                first_attempt
+            };
+            if let Err(e) = connection {
                 media_waiters.cancel_by_call_id(&call_id);
                 tracing::error!(
                     "connectRtpServer to TCP-PASSIVE device:{} failed: {}",
@@ -529,7 +549,7 @@ pub async fn play_start(
                 )));
             }
             tracing::info!(
-                "ZLM connectRtpServer (TCP-PASSIVE) -> {} (stream_id={})",
+                "ZLM connectRtpServer (TCP-PASSIVE), SDP address {} (stream_id={})",
                 dst,
                 stream_id
             );
@@ -578,6 +598,7 @@ pub async fn play_start(
                 &stream_id,
                 Some(&ssrc),
                 15,
+                &transport_mode,
             )
             .await
         {

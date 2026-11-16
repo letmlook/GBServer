@@ -60,6 +60,7 @@ dashmap = "5"
 
 # SIP/GB28181
 quick-xml = "0.31"
+encoding_rs = "0.8"
 
 # ZLM HTTP API
 # `stream` 用于把 ZLM 的录像文件**边收边转发**（云录像下载/播放代理），

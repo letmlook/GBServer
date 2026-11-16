@@ -163,7 +163,7 @@ async fn feed_and_process(
             }
             ParsedMessage::Heartbeat => {
                 manager.register_terminal(&msg.phone, addr).await;
-                replies.push((msg.phone.clone(), build_common_ack(&msg.phone, msg.serial)));
+                replies.push((msg.phone.clone(), build_common_ack(&msg.phone, msg.serial, msg.msg_id)));
             }
             ParsedMessage::CommonResponse { .. } => {
                 // 终端通用应答（0x0001）**不需要**平台再回 0x8001 ——
@@ -260,10 +260,10 @@ async fn issue_auth_code(
 const DEFAULT_AUTH_CODE: &str = "GBServer";
 
 /// 0x8001 通用应答：<应答流水号><应答ID><结果>
-fn build_common_ack(phone: &str, serial: u16) -> Vec<u8> {
+fn build_common_ack(phone: &str, serial: u16, request_id: u16) -> Vec<u8> {
     let mut body = Vec::with_capacity(5);
     body.extend_from_slice(&serial.to_be_bytes());
-    body.extend_from_slice(&0x8001u16.to_be_bytes());
+    body.extend_from_slice(&request_id.to_be_bytes());
     body.push(0); // 0 = 成功
     crate::jt1078::command::build_jt808_frame(0x8001, phone, 0, &body)
 }
@@ -540,6 +540,20 @@ mod terminal_auth_tests {
             .trim_end_matches('\0')
             .trim()
             .to_string()
+    }
+
+    #[tokio::test]
+    async fn heartbeat_common_response_references_terminal_message() {
+        let pool = crate::test_support::sqlite_pool_with_schema().await;
+        let manager = manager_with_pool(pool);
+        let addr: std::net::SocketAddr = "127.0.0.1:60021".parse().unwrap();
+        let heartbeat = include_bytes!("../../mock/fixtures/jt808/heartbeat.bin");
+        let (replies, handled) = feed_and_process(&manager, addr, heartbeat).await;
+        assert!(handled);
+        assert_eq!(replies.len(), 1);
+        let (_, reply) = crate::jt1078::frame::parse_jt808_frame(&replies[0].1).unwrap();
+        assert_eq!(reply.msg_id, 0x8001);
+        assert_eq!(reply.body, [0x00, 0x07, 0x00, 0x02, 0x00]);
     }
 
     /// C3：注册应答必须下发**库里配置的**鉴权码，而不是写死的字面量。

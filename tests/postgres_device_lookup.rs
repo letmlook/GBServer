@@ -82,8 +82,57 @@ async fn catalog_channels_satisfy_required_source_columns() {
         None,
         Some(false),
         None,
+        Some(0),
     )
     .await;
+    single.as_ref().expect("initial catalog upsert");
+    let channel_id = "34020000001310009998";
+    let read = || async {
+        sqlx::query_as::<_, (Option<i32>, Option<i32>)>(
+            "SELECT secrecy, gb_secrecy FROM gb_device_channel WHERE gb_device_id = $1",
+        )
+        .bind(channel_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    assert_eq!(read().await, (Some(0), Some(0)));
+    for (reported, expected) in [(Some(1), (Some(1), Some(1))), (None, (Some(1), Some(1)))] {
+        gbserver::db::device::upsert_channel_from_catalog(
+            &db_pool, device_id, channel_id, "Camera", None, None, None, None, None, None, true,
+            None, None, None, None, None, reported,
+        )
+        .await
+        .unwrap();
+        assert_eq!(read().await, expected);
+    }
+    sqlx::query("UPDATE gb_device_channel SET secrecy = 0 WHERE gb_device_id = $1")
+        .bind(channel_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    gbserver::db::device::upsert_channel_from_catalog(
+        &db_pool,
+        device_id,
+        channel_id,
+        "Camera",
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        true,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(1),
+    )
+    .await
+    .unwrap();
+    assert_eq!(read().await, (Some(0), Some(1)));
     let batch = if single.is_ok() {
         gbserver::db::device::batch_upsert_channels(
             &db_pool,

@@ -184,7 +184,6 @@ impl NotifyDispatcher {
 
     /// 处理 Catalog NOTIFY → 更新 DB + WS 广播
     pub async fn handle_catalog_notify(&self, xml: &str) -> Result<i32, String> {
-        use crate::db::device as db_device;
         use crate::sip::gb28181::XmlParser;
 
         let (_sum_num, channels) = XmlParser::parse_catalog_channels(xml);
@@ -192,26 +191,7 @@ impl NotifyDispatcher {
 
         let mut count = 0;
         for ch in &channels {
-            let status = ch.status == "ON" || ch.status == "online";
-            let parent_id = ch.parent_id.as_deref().unwrap_or(&device_id);
-            db_device::upsert_channel_from_catalog(
-                &self.pool,
-                &device_id,
-                &ch.device_id,
-                &ch.name,
-                ch.manufacturer.as_deref(),
-                ch.model.as_deref(),
-                ch.owner.as_deref(),
-                ch.civil_code.as_deref(),
-                ch.address.as_deref(),
-                Some(parent_id),
-                status,
-                ch.longitude,
-                ch.latitude,
-                ch.ptz_type,
-                ch.has_audio,
-                ch.sub_count,
-            )
+            crate::sip::gb28181::catalog_sync::persist_catalog_item(&self.pool, &device_id, ch)
             .await
             .map_err(|e| e.to_string())?;
             count += 1;

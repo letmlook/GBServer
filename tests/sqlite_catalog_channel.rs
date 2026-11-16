@@ -52,9 +52,67 @@ async fn catalog_writes_use_production_sqlite_schema() {
         None,
         Some(false),
         None,
+        Some(0),
     )
     .await
     .expect("single catalog upsert"));
+    let channel_id = "34020000001310009993";
+    let values: (Option<i32>, Option<i32>) =
+        sqlx::query_as("SELECT secrecy, gb_secrecy FROM gb_device_channel WHERE gb_device_id = ?")
+            .bind(channel_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(values, (Some(0), Some(0)));
+    for (reported, expected) in [(Some(1), (Some(1), Some(1))), (None, (Some(1), Some(1)))] {
+        gbserver::db::device::upsert_channel_from_catalog(
+            &db_pool, device_id, channel_id, "Camera 1", None, None, None, None, None, None, true,
+            None, None, None, None, None, reported,
+        )
+        .await
+        .unwrap();
+        let actual: (Option<i32>, Option<i32>) = sqlx::query_as(
+            "SELECT secrecy, gb_secrecy FROM gb_device_channel WHERE gb_device_id = ?",
+        )
+        .bind(channel_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(actual, expected);
+    }
+    sqlx::query("UPDATE gb_device_channel SET secrecy = 0 WHERE gb_device_id = ?")
+        .bind(channel_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    gbserver::db::device::upsert_channel_from_catalog(
+        &db_pool,
+        device_id,
+        channel_id,
+        "Camera 1",
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        true,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(1),
+    )
+    .await
+    .unwrap();
+    let actual: (Option<i32>, Option<i32>) =
+        sqlx::query_as("SELECT secrecy, gb_secrecy FROM gb_device_channel WHERE gb_device_id = ?")
+            .bind(channel_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(actual, (Some(0), Some(1)));
     let channel = |id: &str| gbserver::db::device::ChannelInsertData {
         name: id.into(),
         gb_device_id: id.into(),

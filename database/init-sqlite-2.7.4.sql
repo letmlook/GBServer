@@ -759,3 +759,5 @@ CREATE TABLE IF NOT EXISTS gb_jt_route
     update_time     TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_jt_route_phone ON gb_jt_route (phone_number);
+
+CREATE TABLE IF NOT EXISTS gb_catalog_region (device_id VARCHAR(50) NOT NULL, region_id VARCHAR(8) NOT NULL, name VARCHAR(255) NOT NULL, update_time VARCHAR(50) NOT NULL, PRIMARY KEY (device_id, region_id));

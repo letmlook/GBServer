@@ -244,6 +244,11 @@ pub fn parse_jt808_frame(buf: &[u8]) -> Option<(usize, Jt808Message)> {
 
     let msg_id = u16::from_be_bytes([raw[0], raw[1]]);
     let attrs = u16::from_be_bytes([raw[2], raw[3]]);
+    // Only the legacy header and unencrypted message bodies are implemented.
+    // Never interpret a versioned or encrypted frame as legacy plaintext.
+    if attrs & (0x4000 | 0x1c00) != 0 {
+        return Some((consumed, Jt808Message::invalid()));
+    }
     let phone_bcd: [u8; 6] = raw[4..10].try_into().ok()?;
     let serial = u16::from_be_bytes([raw[10], raw[11]]);
     let has_subpackage = attrs & 0x2000 != 0;
@@ -261,6 +266,12 @@ pub fn parse_jt808_frame(buf: &[u8]) -> Option<(usize, Jt808Message)> {
     };
     let body_end = raw.len() - 1; // 去掉校验码
     if body_start > body_end {
+        return Some((consumed, Jt808Message::invalid()));
+    }
+    // The low ten attribute bits describe this packet's body length. A valid
+    // checksum alone does not make a truncated or oversized body valid.
+    let declared_body_len = usize::from(attrs & 0x03ff);
+    if body_end - body_start != declared_body_len {
         return Some((consumed, Jt808Message::invalid()));
     }
 

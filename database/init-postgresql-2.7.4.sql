@@ -1113,3 +1113,5 @@ CREATE TABLE IF NOT EXISTS gb_log
 );
 CREATE INDEX IF NOT EXISTS idx_log_time ON gb_log (time);
 CREATE INDEX IF NOT EXISTS idx_log_level ON gb_log (level);
+
+CREATE TABLE IF NOT EXISTS gb_catalog_region (device_id VARCHAR(50) NOT NULL, region_id VARCHAR(8) NOT NULL, name VARCHAR(255) NOT NULL, update_time VARCHAR(50) NOT NULL, PRIMARY KEY (device_id, region_id));

@@ -1419,3 +1419,105 @@ mod compat_tests {
         assert_eq!(q.end_time.as_deref(), Some("2026-09-13T23:59:59"));
     }
 }
+
+/// Query a channel through its owning registered device.
+#[utoipa::path(
+    get,
+    path = "/api/device/query/devices/{device_id}/channels/{channel_id}/{query_type}",
+    tag = "device",
+    operation_id = "device_channel_live_query",
+    params(
+        ("device_id" = String, Path, description = "所属设备国标 ID"),
+        ("channel_id" = String, Path, description = "通道国标 ID"),
+        ("query_type" = String, Path, description = "info 或 status"),
+    ),
+    responses((status = 200, description = "通道实时查询结果"), (status = 401, description = "未鉴权")),
+    security(("access_token" = [])),
+)]
+pub async fn channel_live_query(
+    State(state): State<AppState>,
+    Path((device_id, channel_id, query_type)): Path<(String, String, String)>,
+) -> Result<Json<ApiResult<serde_json::Value>>, crate::error::AppError> {
+    use crate::error::{AppError, ErrorCode};
+    use crate::sip::gb28181::device_commander::{DeviceInfoResult, DeviceStatusResult};
+    use crate::sip::gb28181::PendingCmdType;
+
+    let kind = match query_type.as_str() {
+        "info" => PendingCmdType::DeviceInfo,
+        "status" => PendingCmdType::DeviceStatus,
+        _ => {
+            return Err(AppError::business(
+                ErrorCode::Error400,
+                "查询类型必须为 info 或 status",
+            ))
+        }
+    };
+    let channel = crate::db::device::get_channel_by_device_and_channel_id(
+        &state.pool,
+        &device_id,
+        &channel_id,
+    )
+    .await?;
+    if channel.as_ref().and_then(|c| c.gb_device_id.as_deref()) != Some(channel_id.as_str()) {
+        return Err(AppError::business(
+            ErrorCode::Error404,
+            "设备下未找到该通道",
+        ));
+    }
+    let server = state
+        .sip_server
+        .as_ref()
+        .ok_or_else(|| AppError::business(ErrorCode::Error500, "SIP 服务不可用"))?;
+    if !server.is_device_online(&device_id).await {
+        return Err(AppError::business(ErrorCode::Error400, "所属设备不在线"));
+    }
+    let sn = crate::sip::server::next_sip_command_sn();
+    let commander = server.device_commander();
+    let (req, rx) =
+        commander.register_channel_query_with_receiver(&device_id, &channel_id, sn, kind);
+    let sent = match kind {
+        PendingCmdType::DeviceInfo => {
+            server
+                .send_device_info_query_to(&device_id, &channel_id, sn)
+                .await
+        }
+        PendingCmdType::DeviceStatus => {
+            server
+                .send_device_status_query_to(&device_id, &channel_id, sn)
+                .await
+        }
+        _ => unreachable!(),
+    };
+    if let Err(err) = sent {
+        commander.cancel_pending(&req);
+        tracing::warn!("通道查询发送失败: {}", err);
+        return Err(AppError::business(ErrorCode::Error500, "发送通道查询失败"));
+    }
+    let xml = commander
+        .await_response(req, rx, 15)
+        .await
+        .map_err(|_| AppError::business(ErrorCode::Error408, "通道查询超时"))?;
+    if crate::sip::gb28181::xml_parser::XmlParser::find_first_element(&xml, "Result").as_deref()
+        != Some("OK")
+    {
+        return Err(AppError::business(
+            ErrorCode::Error100,
+            "设备未确认通道查询成功",
+        ));
+    }
+    let data = match kind {
+        PendingCmdType::DeviceInfo => match commander.parse_device_info(&xml) {
+            DeviceInfoResult::Ok(info) => serde_json::to_value(info),
+            _ => return Err(AppError::business(ErrorCode::Error500, "通道信息应答无效")),
+        },
+        PendingCmdType::DeviceStatus => match commander.parse_device_status(&xml) {
+            DeviceStatusResult::Ok(status) => serde_json::to_value(status),
+            _ => return Err(AppError::business(ErrorCode::Error500, "通道状态应答无效")),
+        },
+        _ => unreachable!(),
+    }
+    .map_err(|_| AppError::business(ErrorCode::Error500, "通道查询结果编码失败"))?;
+    Ok(Json(ApiResult::success(serde_json::json!({
+        "deviceId": device_id, "channelId": channel_id, "sn": sn, "source": "live", "data": data
+    }))))
+}

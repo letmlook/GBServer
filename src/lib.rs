@@ -330,6 +330,7 @@ async fn init_db_tables(pool: &db::Pool) -> anyhow::Result<()> {
     // ---- 阶段 1：与既有表无关的幂等建表 ----
     db::position_history::ensure_table(pool).await?;
     db::audit_log::ensure_table(pool).await?;
+    db::catalog_region::ensure_table(pool).await?;
 
     // Check if core tables exist; if not, run full schema init
     // Check if core tables exist; if not, run full schema init
@@ -489,6 +490,7 @@ sqlx::query_scalar::<_, bool>(
     // ---- 阶段 5：**补齐缺失的表**（三种方言都要；幂等，绝不删数据） ----
     ensure_missing_tables(pool).await?;
     db::playback_recovery::ensure_table(pool).await?;
+    db::catalog_region::migrate_legacy(pool).await?;
 
     // ---- 阶段 6：**补齐/纠正列宽与列类型**（幂等，绝不删数据） ----
     // 必须放在建表之后：全新库上这些列建出来就已经是目标类型。

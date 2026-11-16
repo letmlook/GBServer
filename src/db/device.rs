@@ -61,7 +61,8 @@ pub const DEVICE_SELECT_COLUMNS: &str = "id, device_id, name, manufacturer, mode
 /// 设备通道完整列名集合,与 [`DeviceChannel`] 字段一一对应。
 /// Phase 4.x: 所有 SELECT DeviceChannel 的查询必须使用该常量,避免
 /// "no column found for name: <field>" 500 错误。
-pub const DEVICE_CHANNEL_SELECT_COLUMNS: &str = "id, device_id, name, manufacturer, model, owner, civil_code, address, parental, parent_id, gb_device_id, status, longitude, latitude, ptz_type, create_time, update_time, sub_count, stream_id, has_audio, stream_identification, channel_type, map_level, gb_name, gb_manufacturer, gb_model, gb_civil_code, gb_address, gb_status, gb_longitude, gb_latitude, record_plan_id";
+pub const DEVICE_CHANNEL_SELECT_COLUMNS: &str = "id, device_id, name, manufacturer, model, owner, civil_code, address, parental, parent_id, gb_device_id, status, longitude, latitude, ptz_type, create_time, update_time, sub_count, stream_id, has_audio, stream_identification, channel_type, map_level, gb_name, gb_manufacturer, gb_model, gb_civil_code, gb_address, gb_status, gb_longitude, gb_latitude, record_plan_id, secrecy, gb_secrecy";
+pub(crate) const NOT_CATALOG_REGION: &str = "NOT EXISTS (SELECT 1 FROM gb_catalog_region AS r WHERE r.device_id = gb_device_channel.device_id AND r.region_id = gb_device_channel.gb_device_id)";
 
 /// 设备通道完整信息
 #[derive(Debug, Clone, Default, Serialize, FromRow)]
@@ -99,6 +100,8 @@ pub struct DeviceChannel {
     pub gb_longitude: Option<f64>,
     pub gb_latitude: Option<f64>,
     pub record_plan_id: Option<i32>,
+    pub secrecy: Option<i32>,
+    pub gb_secrecy: Option<i32>,
 }
 
 pub async fn update_channel_has_audio(
@@ -107,7 +110,7 @@ pub async fn update_channel_has_audio(
     has_audio: bool,
 ) -> sqlx::Result<u64> {
     let sql = pool
-        .sql("UPDATE gb_device_channel SET has_audio = ? WHERE id = ?")
+        .sql(&format!("UPDATE gb_device_channel SET has_audio = ? WHERE id = ? AND {NOT_CATALOG_REGION}"))
         .into_owned();
 
     let result = crate::dispatch_exec!(pool, |p| {
@@ -126,7 +129,7 @@ pub async fn update_channel_stream_identification(
     stream_identification: &str,
 ) -> sqlx::Result<u64> {
     let sql = pool
-        .sql("UPDATE gb_device_channel SET stream_identification = ? WHERE id = ?")
+        .sql(&format!("UPDATE gb_device_channel SET stream_identification = ? WHERE id = ? AND {NOT_CATALOG_REGION}"))
         .into_owned();
 
     let result = crate::dispatch_exec!(pool, |p| {
@@ -268,7 +271,7 @@ pub async fn update_device_mobile_position_subscription(
 /// Count total device channels across all devices
 pub async fn count_all_channels(pool: &Pool) -> sqlx::Result<i64> {
     let sql = pool
-        .sql("SELECT COUNT(*) FROM gb_device_channel")
+        .sql(&format!("SELECT COUNT(*) FROM gb_device_channel WHERE {NOT_CATALOG_REGION}"))
         .into_owned();
     return crate::dispatch!(pool, |p| {
         sqlx::query_scalar::<_, i64>(&sql).fetch_one(p)
@@ -277,7 +280,7 @@ pub async fn count_all_channels(pool: &Pool) -> sqlx::Result<i64> {
 
 /// Count channels for online devices only
 pub async fn count_online_channels(pool: &Pool) -> sqlx::Result<i64> {
-    let sql = pool.sql("SELECT COUNT(*) FROM gb_device_channel dc INNER JOIN gb_device d ON dc.device_id = d.device_id WHERE d.on_line = ?").into_owned();
+    let sql = pool.sql("SELECT COUNT(*) FROM gb_device_channel dc INNER JOIN gb_device d ON dc.device_id = d.device_id WHERE d.on_line = ? AND NOT EXISTS (SELECT 1 FROM gb_catalog_region r WHERE r.device_id = dc.device_id AND r.region_id = dc.gb_device_id)").into_owned();
     return crate::dispatch!(pool, |p| {
         sqlx::query_scalar::<_, i64>(&sql).bind(true).fetch_one(p)
     });
@@ -305,7 +308,7 @@ pub async fn list_devices_paged(
         if has_query && status.is_some() {
             crate::dispatch!(pool, |p| {
                 sqlx::query_as::<_, Device>(
-                    &pool.sql("SELECT id, device_id, name, manufacturer, model, firmware, transport, stream_mode, on_line, register_time, keepalive_time, ip, port, expires, heart_beat_interval, heart_beat_count, create_time, update_time, media_server_id, custom_name, charset, ssrc_check, geo_coord_sys, sdp_ip, local_ip, password, subscribe_cycle_for_catalog, subscribe_cycle_for_mobile_position, mobile_position_submission_interval, host_address, (SELECT COUNT(*) FROM gb_device_channel WHERE device_id = gb_device.device_id) AS channel_count, server_id FROM gb_device WHERE (device_id LIKE ? OR name LIKE ?) AND on_line = ? ORDER BY id LIMIT ? OFFSET ?"),
+                    &pool.sql("SELECT id, device_id, name, manufacturer, model, firmware, transport, stream_mode, on_line, register_time, keepalive_time, ip, port, expires, heart_beat_interval, heart_beat_count, create_time, update_time, media_server_id, custom_name, charset, ssrc_check, geo_coord_sys, sdp_ip, local_ip, password, subscribe_cycle_for_catalog, subscribe_cycle_for_mobile_position, mobile_position_submission_interval, host_address, (SELECT COUNT(*) FROM gb_device_channel WHERE device_id = gb_device.device_id AND NOT EXISTS (SELECT 1 FROM gb_catalog_region r WHERE r.device_id = gb_device_channel.device_id AND r.region_id = gb_device_channel.gb_device_id)) AS channel_count, server_id FROM gb_device WHERE (device_id LIKE ? OR name LIKE ?) AND on_line = ? ORDER BY id LIMIT ? OFFSET ?"),
                 )
                 .bind(&like).bind(&like).bind(status.unwrap()).bind(limit).bind(offset)
                 .fetch_all(p)
@@ -313,7 +316,7 @@ pub async fn list_devices_paged(
         } else if has_query {
             crate::dispatch!(pool, |p| {
                 sqlx::query_as::<_, Device>(
-                    &pool.sql("SELECT id, device_id, name, manufacturer, model, firmware, transport, stream_mode, on_line, register_time, keepalive_time, ip, port, expires, heart_beat_interval, heart_beat_count, create_time, update_time, media_server_id, custom_name, charset, ssrc_check, geo_coord_sys, sdp_ip, local_ip, password, subscribe_cycle_for_catalog, subscribe_cycle_for_mobile_position, mobile_position_submission_interval, host_address, (SELECT COUNT(*) FROM gb_device_channel WHERE device_id = gb_device.device_id) AS channel_count, server_id FROM gb_device WHERE (device_id LIKE ? OR name LIKE ?) ORDER BY id LIMIT ? OFFSET ?"),
+                    &pool.sql("SELECT id, device_id, name, manufacturer, model, firmware, transport, stream_mode, on_line, register_time, keepalive_time, ip, port, expires, heart_beat_interval, heart_beat_count, create_time, update_time, media_server_id, custom_name, charset, ssrc_check, geo_coord_sys, sdp_ip, local_ip, password, subscribe_cycle_for_catalog, subscribe_cycle_for_mobile_position, mobile_position_submission_interval, host_address, (SELECT COUNT(*) FROM gb_device_channel WHERE device_id = gb_device.device_id AND NOT EXISTS (SELECT 1 FROM gb_catalog_region r WHERE r.device_id = gb_device_channel.device_id AND r.region_id = gb_device_channel.gb_device_id)) AS channel_count, server_id FROM gb_device WHERE (device_id LIKE ? OR name LIKE ?) ORDER BY id LIMIT ? OFFSET ?"),
                 )
                 .bind(&like).bind(&like).bind(limit).bind(offset)
                 .fetch_all(p)
@@ -321,7 +324,7 @@ pub async fn list_devices_paged(
         } else if status.is_some() {
             crate::dispatch!(pool, |p| {
                 sqlx::query_as::<_, Device>(
-                    &pool.sql("SELECT id, device_id, name, manufacturer, model, firmware, transport, stream_mode, on_line, register_time, keepalive_time, ip, port, expires, heart_beat_interval, heart_beat_count, create_time, update_time, media_server_id, custom_name, charset, ssrc_check, geo_coord_sys, sdp_ip, local_ip, password, subscribe_cycle_for_catalog, subscribe_cycle_for_mobile_position, mobile_position_submission_interval, host_address, (SELECT COUNT(*) FROM gb_device_channel WHERE device_id = gb_device.device_id) AS channel_count, server_id FROM gb_device WHERE on_line = ? ORDER BY id LIMIT ? OFFSET ?"),
+                    &pool.sql("SELECT id, device_id, name, manufacturer, model, firmware, transport, stream_mode, on_line, register_time, keepalive_time, ip, port, expires, heart_beat_interval, heart_beat_count, create_time, update_time, media_server_id, custom_name, charset, ssrc_check, geo_coord_sys, sdp_ip, local_ip, password, subscribe_cycle_for_catalog, subscribe_cycle_for_mobile_position, mobile_position_submission_interval, host_address, (SELECT COUNT(*) FROM gb_device_channel WHERE device_id = gb_device.device_id AND NOT EXISTS (SELECT 1 FROM gb_catalog_region r WHERE r.device_id = gb_device_channel.device_id AND r.region_id = gb_device_channel.gb_device_id)) AS channel_count, server_id FROM gb_device WHERE on_line = ? ORDER BY id LIMIT ? OFFSET ?"),
                 )
                 .bind(status.unwrap()).bind(limit).bind(offset)
                 .fetch_all(p)
@@ -329,7 +332,7 @@ pub async fn list_devices_paged(
         } else {
             crate::dispatch!(pool, |p| {
                 sqlx::query_as::<_, Device>(
-                    &pool.sql("SELECT id, device_id, name, manufacturer, model, firmware, transport, stream_mode, on_line, register_time, keepalive_time, ip, port, expires, heart_beat_interval, heart_beat_count, create_time, update_time, media_server_id, custom_name, charset, ssrc_check, geo_coord_sys, sdp_ip, local_ip, password, subscribe_cycle_for_catalog, subscribe_cycle_for_mobile_position, mobile_position_submission_interval, host_address, (SELECT COUNT(*) FROM gb_device_channel WHERE device_id = gb_device.device_id) AS channel_count, server_id FROM gb_device ORDER BY id LIMIT ? OFFSET ?"),
+                    &pool.sql("SELECT id, device_id, name, manufacturer, model, firmware, transport, stream_mode, on_line, register_time, keepalive_time, ip, port, expires, heart_beat_interval, heart_beat_count, create_time, update_time, media_server_id, custom_name, charset, ssrc_check, geo_coord_sys, sdp_ip, local_ip, password, subscribe_cycle_for_catalog, subscribe_cycle_for_mobile_position, mobile_position_submission_interval, host_address, (SELECT COUNT(*) FROM gb_device_channel WHERE device_id = gb_device.device_id AND NOT EXISTS (SELECT 1 FROM gb_catalog_region r WHERE r.device_id = gb_device_channel.device_id AND r.region_id = gb_device_channel.gb_device_id)) AS channel_count, server_id FROM gb_device ORDER BY id LIMIT ? OFFSET ?"),
                 )
                 .bind(limit).bind(offset)
                 .fetch_all(p)
@@ -339,7 +342,7 @@ pub async fn list_devices_paged(
         if has_query && status.is_some() {
             crate::dispatch!(pool, |p| {
                 sqlx::query_as::<_, Device>(
-                    "SELECT id, device_id, name, manufacturer, model, firmware, transport, stream_mode, on_line, register_time, keepalive_time, ip, port, expires, heart_beat_interval, heart_beat_count, create_time, update_time, media_server_id, custom_name, charset, ssrc_check, geo_coord_sys, sdp_ip, local_ip, password, subscribe_cycle_for_catalog, subscribe_cycle_for_mobile_position, mobile_position_submission_interval, host_address, CAST((SELECT COUNT(*) FROM gb_device_channel WHERE device_id = gb_device.device_id) AS INTEGER) AS channel_count, server_id FROM gb_device WHERE (device_id LIKE $1 OR name LIKE $2) AND on_line = $3 ORDER BY id LIMIT $4 OFFSET $5",
+                    "SELECT id, device_id, name, manufacturer, model, firmware, transport, stream_mode, on_line, register_time, keepalive_time, ip, port, expires, heart_beat_interval, heart_beat_count, create_time, update_time, media_server_id, custom_name, charset, ssrc_check, geo_coord_sys, sdp_ip, local_ip, password, subscribe_cycle_for_catalog, subscribe_cycle_for_mobile_position, mobile_position_submission_interval, host_address, CAST((SELECT COUNT(*) FROM gb_device_channel WHERE device_id = gb_device.device_id AND NOT EXISTS (SELECT 1 FROM gb_catalog_region r WHERE r.device_id = gb_device_channel.device_id AND r.region_id = gb_device_channel.gb_device_id)) AS INTEGER) AS channel_count, server_id FROM gb_device WHERE (device_id LIKE $1 OR name LIKE $2) AND on_line = $3 ORDER BY id LIMIT $4 OFFSET $5",
                 )
                 .bind(&like).bind(&like).bind(status.unwrap()).bind(limit).bind(offset)
                 .fetch_all(p)
@@ -347,7 +350,7 @@ pub async fn list_devices_paged(
         } else if has_query {
             crate::dispatch!(pool, |p| {
                 sqlx::query_as::<_, Device>(
-                    "SELECT id, device_id, name, manufacturer, model, firmware, transport, stream_mode, on_line, register_time, keepalive_time, ip, port, expires, heart_beat_interval, heart_beat_count, create_time, update_time, media_server_id, custom_name, charset, ssrc_check, geo_coord_sys, sdp_ip, local_ip, password, subscribe_cycle_for_catalog, subscribe_cycle_for_mobile_position, mobile_position_submission_interval, host_address, CAST((SELECT COUNT(*) FROM gb_device_channel WHERE device_id = gb_device.device_id) AS INTEGER) AS channel_count, server_id FROM gb_device WHERE (device_id LIKE $1 OR name LIKE $2) ORDER BY id LIMIT $3 OFFSET $4",
+                    "SELECT id, device_id, name, manufacturer, model, firmware, transport, stream_mode, on_line, register_time, keepalive_time, ip, port, expires, heart_beat_interval, heart_beat_count, create_time, update_time, media_server_id, custom_name, charset, ssrc_check, geo_coord_sys, sdp_ip, local_ip, password, subscribe_cycle_for_catalog, subscribe_cycle_for_mobile_position, mobile_position_submission_interval, host_address, CAST((SELECT COUNT(*) FROM gb_device_channel WHERE device_id = gb_device.device_id AND NOT EXISTS (SELECT 1 FROM gb_catalog_region r WHERE r.device_id = gb_device_channel.device_id AND r.region_id = gb_device_channel.gb_device_id)) AS INTEGER) AS channel_count, server_id FROM gb_device WHERE (device_id LIKE $1 OR name LIKE $2) ORDER BY id LIMIT $3 OFFSET $4",
                 )
                 .bind(&like).bind(&like).bind(limit).bind(offset)
                 .fetch_all(p)
@@ -355,7 +358,7 @@ pub async fn list_devices_paged(
         } else if status.is_some() {
             crate::dispatch!(pool, |p| {
                 sqlx::query_as::<_, Device>(
-                    "SELECT id, device_id, name, manufacturer, model, firmware, transport, stream_mode, on_line, register_time, keepalive_time, ip, port, expires, heart_beat_interval, heart_beat_count, create_time, update_time, media_server_id, custom_name, charset, ssrc_check, geo_coord_sys, sdp_ip, local_ip, password, subscribe_cycle_for_catalog, subscribe_cycle_for_mobile_position, mobile_position_submission_interval, host_address, CAST((SELECT COUNT(*) FROM gb_device_channel WHERE device_id = gb_device.device_id) AS INTEGER) AS channel_count, server_id FROM gb_device WHERE on_line = $1 ORDER BY id LIMIT $2 OFFSET $3",
+                    "SELECT id, device_id, name, manufacturer, model, firmware, transport, stream_mode, on_line, register_time, keepalive_time, ip, port, expires, heart_beat_interval, heart_beat_count, create_time, update_time, media_server_id, custom_name, charset, ssrc_check, geo_coord_sys, sdp_ip, local_ip, password, subscribe_cycle_for_catalog, subscribe_cycle_for_mobile_position, mobile_position_submission_interval, host_address, CAST((SELECT COUNT(*) FROM gb_device_channel WHERE device_id = gb_device.device_id AND NOT EXISTS (SELECT 1 FROM gb_catalog_region r WHERE r.device_id = gb_device_channel.device_id AND r.region_id = gb_device_channel.gb_device_id)) AS INTEGER) AS channel_count, server_id FROM gb_device WHERE on_line = $1 ORDER BY id LIMIT $2 OFFSET $3",
                 )
                 .bind(status.unwrap()).bind(limit).bind(offset)
                 .fetch_all(p)
@@ -363,7 +366,7 @@ pub async fn list_devices_paged(
         } else {
             crate::dispatch!(pool, |p| {
                 sqlx::query_as::<_, Device>(
-                    "SELECT id, device_id, name, manufacturer, model, firmware, transport, stream_mode, on_line, register_time, keepalive_time, ip, port, expires, heart_beat_interval, heart_beat_count, create_time, update_time, media_server_id, custom_name, charset, ssrc_check, geo_coord_sys, sdp_ip, local_ip, password, subscribe_cycle_for_catalog, subscribe_cycle_for_mobile_position, mobile_position_submission_interval, host_address, CAST((SELECT COUNT(*) FROM gb_device_channel WHERE device_id = gb_device.device_id) AS INTEGER) AS channel_count, server_id FROM gb_device ORDER BY id LIMIT $1 OFFSET $2",
+                    "SELECT id, device_id, name, manufacturer, model, firmware, transport, stream_mode, on_line, register_time, keepalive_time, ip, port, expires, heart_beat_interval, heart_beat_count, create_time, update_time, media_server_id, custom_name, charset, ssrc_check, geo_coord_sys, sdp_ip, local_ip, password, subscribe_cycle_for_catalog, subscribe_cycle_for_mobile_position, mobile_position_submission_interval, host_address, CAST((SELECT COUNT(*) FROM gb_device_channel WHERE device_id = gb_device.device_id AND NOT EXISTS (SELECT 1 FROM gb_catalog_region r WHERE r.device_id = gb_device_channel.device_id AND r.region_id = gb_device_channel.gb_device_id)) AS INTEGER) AS channel_count, server_id FROM gb_device ORDER BY id LIMIT $1 OFFSET $2",
                 )
                 .bind(limit).bind(offset)
                 .fetch_all(p)
@@ -373,7 +376,7 @@ pub async fn list_devices_paged(
         if has_query && status.is_some() {
             crate::dispatch!(pool, |p| {
                 sqlx::query_as::<_, Device>(
-                    &pool.sql("SELECT id, device_id, name, manufacturer, model, firmware, transport, stream_mode, on_line, register_time, keepalive_time, ip, port, expires, heart_beat_interval, heart_beat_count, create_time, update_time, media_server_id, custom_name, charset, ssrc_check, geo_coord_sys, sdp_ip, local_ip, password, subscribe_cycle_for_catalog, subscribe_cycle_for_mobile_position, mobile_position_submission_interval, host_address, (SELECT COUNT(*) FROM gb_device_channel WHERE device_id = gb_device.device_id) AS channel_count, server_id FROM gb_device WHERE (device_id LIKE ? OR name LIKE ?) AND on_line = ? ORDER BY id LIMIT ? OFFSET ?"),
+                    &pool.sql("SELECT id, device_id, name, manufacturer, model, firmware, transport, stream_mode, on_line, register_time, keepalive_time, ip, port, expires, heart_beat_interval, heart_beat_count, create_time, update_time, media_server_id, custom_name, charset, ssrc_check, geo_coord_sys, sdp_ip, local_ip, password, subscribe_cycle_for_catalog, subscribe_cycle_for_mobile_position, mobile_position_submission_interval, host_address, (SELECT COUNT(*) FROM gb_device_channel WHERE device_id = gb_device.device_id AND NOT EXISTS (SELECT 1 FROM gb_catalog_region r WHERE r.device_id = gb_device_channel.device_id AND r.region_id = gb_device_channel.gb_device_id)) AS channel_count, server_id FROM gb_device WHERE (device_id LIKE ? OR name LIKE ?) AND on_line = ? ORDER BY id LIMIT ? OFFSET ?"),
                 )
                 .bind(&like).bind(&like).bind(status.unwrap()).bind(limit).bind(offset)
                 .fetch_all(p)
@@ -381,7 +384,7 @@ pub async fn list_devices_paged(
         } else if has_query {
             crate::dispatch!(pool, |p| {
                 sqlx::query_as::<_, Device>(
-                    &pool.sql("SELECT id, device_id, name, manufacturer, model, firmware, transport, stream_mode, on_line, register_time, keepalive_time, ip, port, expires, heart_beat_interval, heart_beat_count, create_time, update_time, media_server_id, custom_name, charset, ssrc_check, geo_coord_sys, sdp_ip, local_ip, password, subscribe_cycle_for_catalog, subscribe_cycle_for_mobile_position, mobile_position_submission_interval, host_address, (SELECT COUNT(*) FROM gb_device_channel WHERE device_id = gb_device.device_id) AS channel_count, server_id FROM gb_device WHERE (device_id LIKE ? OR name LIKE ?) ORDER BY id LIMIT ? OFFSET ?"),
+                    &pool.sql("SELECT id, device_id, name, manufacturer, model, firmware, transport, stream_mode, on_line, register_time, keepalive_time, ip, port, expires, heart_beat_interval, heart_beat_count, create_time, update_time, media_server_id, custom_name, charset, ssrc_check, geo_coord_sys, sdp_ip, local_ip, password, subscribe_cycle_for_catalog, subscribe_cycle_for_mobile_position, mobile_position_submission_interval, host_address, (SELECT COUNT(*) FROM gb_device_channel WHERE device_id = gb_device.device_id AND NOT EXISTS (SELECT 1 FROM gb_catalog_region r WHERE r.device_id = gb_device_channel.device_id AND r.region_id = gb_device_channel.gb_device_id)) AS channel_count, server_id FROM gb_device WHERE (device_id LIKE ? OR name LIKE ?) ORDER BY id LIMIT ? OFFSET ?"),
                 )
                 .bind(&like).bind(&like).bind(limit).bind(offset)
                 .fetch_all(p)
@@ -389,7 +392,7 @@ pub async fn list_devices_paged(
         } else if status.is_some() {
             crate::dispatch!(pool, |p| {
                 sqlx::query_as::<_, Device>(
-                    &pool.sql("SELECT id, device_id, name, manufacturer, model, firmware, transport, stream_mode, on_line, register_time, keepalive_time, ip, port, expires, heart_beat_interval, heart_beat_count, create_time, update_time, media_server_id, custom_name, charset, ssrc_check, geo_coord_sys, sdp_ip, local_ip, password, subscribe_cycle_for_catalog, subscribe_cycle_for_mobile_position, mobile_position_submission_interval, host_address, (SELECT COUNT(*) FROM gb_device_channel WHERE device_id = gb_device.device_id) AS channel_count, server_id FROM gb_device WHERE on_line = ? ORDER BY id LIMIT ? OFFSET ?"),
+                    &pool.sql("SELECT id, device_id, name, manufacturer, model, firmware, transport, stream_mode, on_line, register_time, keepalive_time, ip, port, expires, heart_beat_interval, heart_beat_count, create_time, update_time, media_server_id, custom_name, charset, ssrc_check, geo_coord_sys, sdp_ip, local_ip, password, subscribe_cycle_for_catalog, subscribe_cycle_for_mobile_position, mobile_position_submission_interval, host_address, (SELECT COUNT(*) FROM gb_device_channel WHERE device_id = gb_device.device_id AND NOT EXISTS (SELECT 1 FROM gb_catalog_region r WHERE r.device_id = gb_device_channel.device_id AND r.region_id = gb_device_channel.gb_device_id)) AS channel_count, server_id FROM gb_device WHERE on_line = ? ORDER BY id LIMIT ? OFFSET ?"),
                 )
                 .bind(status.unwrap()).bind(limit).bind(offset)
                 .fetch_all(p)
@@ -397,7 +400,7 @@ pub async fn list_devices_paged(
         } else {
             crate::dispatch!(pool, |p| {
                 sqlx::query_as::<_, Device>(
-                    &pool.sql("SELECT id, device_id, name, manufacturer, model, firmware, transport, stream_mode, on_line, register_time, keepalive_time, ip, port, expires, heart_beat_interval, heart_beat_count, create_time, update_time, media_server_id, custom_name, charset, ssrc_check, geo_coord_sys, sdp_ip, local_ip, password, subscribe_cycle_for_catalog, subscribe_cycle_for_mobile_position, mobile_position_submission_interval, host_address, (SELECT COUNT(*) FROM gb_device_channel WHERE device_id = gb_device.device_id) AS channel_count, server_id FROM gb_device ORDER BY id LIMIT ? OFFSET ?"),
+                    &pool.sql("SELECT id, device_id, name, manufacturer, model, firmware, transport, stream_mode, on_line, register_time, keepalive_time, ip, port, expires, heart_beat_interval, heart_beat_count, create_time, update_time, media_server_id, custom_name, charset, ssrc_check, geo_coord_sys, sdp_ip, local_ip, password, subscribe_cycle_for_catalog, subscribe_cycle_for_mobile_position, mobile_position_submission_interval, host_address, (SELECT COUNT(*) FROM gb_device_channel WHERE device_id = gb_device.device_id AND NOT EXISTS (SELECT 1 FROM gb_catalog_region r WHERE r.device_id = gb_device_channel.device_id AND r.region_id = gb_device_channel.gb_device_id)) AS channel_count, server_id FROM gb_device ORDER BY id LIMIT ? OFFSET ?"),
                 )
                 .bind(limit).bind(offset)
                 .fetch_all(p)
@@ -461,9 +464,9 @@ pub async fn get_device_by_device_id(pool: &Pool, device_id: &str) -> sqlx::Resu
     // 国标通道列表的"播放"按钮被 :disabled="!device" 锁死。
     let count_expr = if pool.dialect().is_postgres() {
         // PostgreSQL 需要显式 cast（COUNT(*) 是 bigint，Rust 侧按 i32 解）
-        "(SELECT COUNT(*)::INTEGER FROM gb_device_channel WHERE device_id = gb_device.device_id) AS channel_count"
+        "(SELECT COUNT(*)::INTEGER FROM gb_device_channel WHERE device_id = gb_device.device_id AND NOT EXISTS (SELECT 1 FROM gb_catalog_region r WHERE r.device_id = gb_device_channel.device_id AND r.region_id = gb_device_channel.gb_device_id)) AS channel_count"
     } else {
-        "(SELECT COUNT(*) FROM gb_device_channel WHERE device_id = gb_device.device_id) AS channel_count"
+        "(SELECT COUNT(*) FROM gb_device_channel WHERE device_id = gb_device.device_id AND NOT EXISTS (SELECT 1 FROM gb_catalog_region r WHERE r.device_id = gb_device_channel.device_id AND r.region_id = gb_device_channel.gb_device_id)) AS channel_count"
     };
     let cols = DEVICE_SELECT_COLUMNS.replace("channel_count", count_expr);
     // SQL 文本只写一份 `?`，由 **pool 自己的方言** 在运行期改写成 `$1..$n`
@@ -491,7 +494,7 @@ pub async fn list_channels_paged(
 ) -> sqlx::Result<Vec<DeviceChannel>> {
     let offset = crate::pagination::offset(page, count);
     let sql = pool
-        .sql("SELECT {} FROM gb_device_channel WHERE device_id = ? ORDER BY id LIMIT ? OFFSET ?")
+        .sql(&format!("SELECT {{}} FROM gb_device_channel WHERE device_id = ? AND {NOT_CATALOG_REGION} ORDER BY id LIMIT ? OFFSET ?"))
         .replace("{}", DEVICE_CHANNEL_SELECT_COLUMNS);
     return crate::dispatch!(pool, |p| {
         sqlx::query_as::<_, DeviceChannel>(&sql)
@@ -523,6 +526,7 @@ pub async fn list_channels_filtered(
         "device_id = ?",
         vec![BindValue::Text(device_id.to_string())],
     );
+    w.add(NOT_CATALOG_REGION, vec![]);
     if let Some(kw) = query.map(str::trim).filter(|s| !s.is_empty()) {
         let like = format!("%{kw}%");
         w.add(
@@ -589,7 +593,7 @@ pub async fn list_channels_filtered(
 
 pub async fn count_channels(pool: &Pool, device_id: &str) -> sqlx::Result<i64> {
     let sql = pool
-        .sql("SELECT COUNT(*) FROM gb_device_channel WHERE device_id = ?")
+        .sql(&format!("SELECT COUNT(*) FROM gb_device_channel WHERE device_id = ? AND {NOT_CATALOG_REGION}"))
         .into_owned();
     return crate::dispatch!(pool, |p| {
         sqlx::query_scalar::<_, i64>(&sql)
@@ -605,7 +609,7 @@ pub async fn get_channel_by_device_and_channel_id(
 ) -> sqlx::Result<Option<DeviceChannel>> {
     let id_val = channel_id.parse::<i64>().unwrap_or(0);
     let sql = pool
-        .sql("SELECT {} FROM gb_device_channel WHERE device_id = ? AND (gb_device_id = ? OR id = ?) LIMIT 1")
+        .sql(&format!("SELECT {{}} FROM gb_device_channel WHERE device_id = ? AND (gb_device_id = ? OR id = ?) AND {NOT_CATALOG_REGION} LIMIT 1"))
         .replace("{}", DEVICE_CHANNEL_SELECT_COLUMNS);
     return crate::dispatch!(pool, |p| {
         sqlx::query_as::<_, DeviceChannel>(&sql)
@@ -622,7 +626,7 @@ pub async fn get_channel_by_device_and_channel_id(
 /// 查询，该端点在路由里根本不存在。
 pub async fn get_channel_by_id(pool: &Pool, id: i64) -> sqlx::Result<Option<DeviceChannel>> {
     let sql = pool
-        .sql("SELECT {} FROM gb_device_channel WHERE id = ?")
+        .sql(&format!("SELECT {{}} FROM gb_device_channel WHERE id = ? AND {NOT_CATALOG_REGION}"))
         .replace("{}", DEVICE_CHANNEL_SELECT_COLUMNS);
     return crate::dispatch!(pool, |p| {
         sqlx::query_as::<_, DeviceChannel>(&sql)
@@ -642,7 +646,7 @@ pub async fn get_channel_by_channel_id(
 ) -> sqlx::Result<Option<DeviceChannel>> {
     let id_val = channel_id.parse::<i64>().unwrap_or(0);
     let sql = pool
-        .sql("SELECT {} FROM gb_device_channel WHERE gb_device_id = ? OR id = ? LIMIT 1")
+        .sql(&format!("SELECT {{}} FROM gb_device_channel WHERE (gb_device_id = ? OR id = ?) AND {NOT_CATALOG_REGION} LIMIT 1"))
         .replace("{}", DEVICE_CHANNEL_SELECT_COLUMNS);
     return crate::dispatch!(pool, |p| {
         sqlx::query_as::<_, DeviceChannel>(&sql)
@@ -658,7 +662,7 @@ pub async fn list_channels_by_parent(
     parent_channel_id: &str,
 ) -> sqlx::Result<Vec<DeviceChannel>> {
     let sql = pool
-        .sql("SELECT {} FROM gb_device_channel WHERE device_id = ? AND (parent_id = ? OR gb_parent_id = ?) ORDER BY id")
+        .sql(&format!("SELECT {{}} FROM gb_device_channel WHERE device_id = ? AND (parent_id = ? OR gb_parent_id = ?) AND {NOT_CATALOG_REGION} ORDER BY id"))
         .replace("{}", DEVICE_CHANNEL_SELECT_COLUMNS);
     return crate::dispatch!(pool, |p| {
         sqlx::query_as::<_, DeviceChannel>(&sql)
@@ -675,9 +679,9 @@ pub async fn list_channels_for_device(
 ) -> sqlx::Result<Vec<DeviceChannel>> {
     // Phase 4.x: SELECT 必须覆盖 DeviceChannel 全部字段,否则 FromRow 报
     // "no column found for name: <field>" 500。
-    let cols = "id, device_id, name, manufacturer, model, owner, civil_code, address, parental, parent_id, gb_device_id, status, longitude, latitude, ptz_type, create_time, update_time, sub_count, stream_id, has_audio, stream_identification, channel_type, map_level, gb_name, gb_manufacturer, gb_model, gb_civil_code, gb_address, gb_status, gb_longitude, gb_latitude, record_plan_id";
+    let cols = DEVICE_CHANNEL_SELECT_COLUMNS;
     let sql = pool
-        .sql("SELECT {} FROM gb_device_channel WHERE device_id = ? ORDER BY id")
+        .sql(&format!("SELECT {{}} FROM gb_device_channel WHERE device_id = ? AND {NOT_CATALOG_REGION} ORDER BY id"))
         .replace("{}", &cols);
     return crate::dispatch!(pool, |p| {
         sqlx::query_as::<_, DeviceChannel>(&sql)
@@ -687,229 +691,59 @@ pub async fn list_channels_for_device(
 }
 
 /// 通用通道列表：全量分页，支持 query(名称/通道号)、online(设备在线)、channel_type
-pub async fn list_common_channels_paged(
-    pool: &Pool,
-    page: u32,
-    count: u32,
-    query: Option<&str>,
-    online: Option<bool>,
-    channel_type: Option<i32>,
-) -> sqlx::Result<Vec<DeviceChannel>> {
-    let limit = count.min(100) as i64;
-    let offset = crate::pagination::offset(page, count.min(100));
-    let q = query.unwrap_or("").trim();
-    let like = format!("%{q}%");
-    let has_query = !q.is_empty();
-
-    // Phase 4.x: 改用 SELECT *,避免遗漏 DeviceChannel 字段导致
-    // "no column found for name: <field>" 500;多读若干冗余字段可控。
-    //
-    // SQL 文本只写一份 `?`，由 **pool 自己的方言** 在运行期改写成 `$1..$n`
-    // （postgres 不认 `?`）。方言必须看 pool，不能看进程级全局
-    // `dialect::current()` —— 后者在直接构造 `Pool::Postgres(..)` 的测试里
-    // 仍是默认值（sqlite），会让 postgres 收到 `?` → `syntax error`。
-    let sql = if has_query && online.is_some() && channel_type.is_some() {
-        pool.sql("SELECT c.* FROM gb_device_channel c INNER JOIN gb_device d ON c.device_id = d.device_id WHERE (c.name LIKE ? OR c.gb_device_id LIKE ?) AND d.on_line = ? AND c.channel_type = ? ORDER BY c.id LIMIT ? OFFSET ?")
-            .into_owned()
-    } else if has_query && online.is_some() {
-        pool.sql("SELECT c.* FROM gb_device_channel c INNER JOIN gb_device d ON c.device_id = d.device_id WHERE (c.name LIKE ? OR c.gb_device_id LIKE ?) AND d.on_line = ? ORDER BY c.id LIMIT ? OFFSET ?")
-            .into_owned()
-    } else if has_query && channel_type.is_some() {
-        pool.sql("SELECT c.* FROM gb_device_channel c WHERE (c.name LIKE ? OR c.gb_device_id LIKE ?) AND c.channel_type = ? ORDER BY c.id LIMIT ? OFFSET ?")
-            .into_owned()
-    } else if has_query {
-        pool.sql("SELECT c.* FROM gb_device_channel c WHERE (c.name LIKE ? OR c.gb_device_id LIKE ?) ORDER BY c.id LIMIT ? OFFSET ?")
-            .into_owned()
-    } else if online.is_some() && channel_type.is_some() {
-        pool.sql("SELECT c.* FROM gb_device_channel c INNER JOIN gb_device d ON c.device_id = d.device_id WHERE d.on_line = ? AND c.channel_type = ? ORDER BY c.id LIMIT ? OFFSET ?")
-            .into_owned()
-    } else if online.is_some() {
-        pool.sql("SELECT c.* FROM gb_device_channel c INNER JOIN gb_device d ON c.device_id = d.device_id WHERE d.on_line = ? ORDER BY c.id LIMIT ? OFFSET ?")
-            .into_owned()
-    } else if channel_type.is_some() {
-        pool.sql("SELECT c.* FROM gb_device_channel c WHERE c.channel_type = ? ORDER BY c.id LIMIT ? OFFSET ?")
-            .into_owned()
-    } else {
-        pool.sql("SELECT * FROM gb_device_channel ORDER BY id LIMIT ? OFFSET ?")
-            .into_owned()
-    };
-
-    let rows = if has_query && online.is_some() && channel_type.is_some() {
-        crate::dispatch!(pool, |p| {
-            sqlx::query_as::<_, DeviceChannel>(&sql)
-                .bind(&like)
-                .bind(&like)
-                .bind(online.unwrap())
-                .bind(channel_type.unwrap())
-                .bind(limit)
-                .bind(offset)
-                .fetch_all(p)
-        })?
-    } else if has_query && online.is_some() {
-        crate::dispatch!(pool, |p| {
-            sqlx::query_as::<_, DeviceChannel>(&sql)
-                .bind(&like)
-                .bind(&like)
-                .bind(online.unwrap())
-                .bind(limit)
-                .bind(offset)
-                .fetch_all(p)
-        })?
-    } else if has_query && channel_type.is_some() {
-        crate::dispatch!(pool, |p| {
-            sqlx::query_as::<_, DeviceChannel>(&sql)
-                .bind(&like)
-                .bind(&like)
-                .bind(channel_type.unwrap())
-                .bind(limit)
-                .bind(offset)
-                .fetch_all(p)
-        })?
-    } else if has_query {
-        crate::dispatch!(pool, |p| {
-            sqlx::query_as::<_, DeviceChannel>(&sql)
-                .bind(&like)
-                .bind(&like)
-                .bind(limit)
-                .bind(offset)
-                .fetch_all(p)
-        })?
-    } else if online.is_some() && channel_type.is_some() {
-        crate::dispatch!(pool, |p| {
-            sqlx::query_as::<_, DeviceChannel>(&sql)
-                .bind(online.unwrap())
-                .bind(channel_type.unwrap())
-                .bind(limit)
-                .bind(offset)
-                .fetch_all(p)
-        })?
-    } else if online.is_some() {
-        crate::dispatch!(pool, |p| {
-            sqlx::query_as::<_, DeviceChannel>(&sql)
-                .bind(online.unwrap())
-                .bind(limit)
-                .bind(offset)
-                .fetch_all(p)
-        })?
-    } else if channel_type.is_some() {
-        crate::dispatch!(pool, |p| {
-            sqlx::query_as::<_, DeviceChannel>(&sql)
-                .bind(channel_type.unwrap())
-                .bind(limit)
-                .bind(offset)
-                .fetch_all(p)
-        })?
-    } else {
-        crate::dispatch!(pool, |p| {
-            sqlx::query_as::<_, DeviceChannel>(&sql)
-                .bind(limit)
-                .bind(offset)
-                .fetch_all(p)
-        })?
-    };
-    Ok(rows)
+fn common_channel_where(query: Option<&str>, online: Option<bool>, channel_type: Option<i32>) -> crate::dyn_where::DynWhere {
+    use crate::dyn_where::{BindValue, DynWhere};
+    let mut w = DynWhere::new();
+    w.add("NOT EXISTS (SELECT 1 FROM gb_catalog_region AS r WHERE r.device_id = c.device_id AND r.region_id = c.gb_device_id)", vec![]);
+    if let Some(q) = query.map(str::trim).filter(|q| !q.is_empty()) {
+        let like = format!("%{q}%");
+        w.add("(c.name LIKE ? OR c.gb_device_id LIKE ?)", vec![BindValue::Text(like.clone()), BindValue::Text(like)]);
+    }
+    if let Some(online) = online { w.add("d.on_line = ?", vec![BindValue::Bool(online)]); }
+    if let Some(kind) = channel_type { w.add("c.channel_type = ?", vec![BindValue::Int(kind)]); }
+    w
 }
 
-pub async fn count_common_channels(
-    pool: &Pool,
-    query: Option<&str>,
-    online: Option<bool>,
-    channel_type: Option<i32>,
-) -> sqlx::Result<i64> {
-    let q = query.unwrap_or("").trim();
-    let like = format!("%{q}%");
-    let has_query = !q.is_empty();
+fn common_channel_from(online: Option<bool>) -> &'static str {
+    if online.is_some() { "gb_device_channel c INNER JOIN gb_device d ON c.device_id = d.device_id" } else { "gb_device_channel c" }
+}
 
-    // SQL 文本只写一份 `?`，由 **pool 自己的方言** 在运行期改写成 `$1..$n`
-    // （postgres 不认 `?`）。方言必须看 pool，不能看进程级全局
-    // `dialect::current()` —— 后者在直接构造 `Pool::Postgres(..)` 的测试里
-    // 仍是默认值（sqlite），会让 postgres 收到 `?` → `syntax error`。
-    let sql = if has_query && online.is_some() && channel_type.is_some() {
-        pool.sql("SELECT COUNT(*) FROM gb_device_channel c INNER JOIN gb_device d ON c.device_id = d.device_id WHERE (c.name LIKE ? OR c.gb_device_id LIKE ?) AND d.on_line = ? AND c.channel_type = ?")
-            .into_owned()
-    } else if has_query && online.is_some() {
-        pool.sql("SELECT COUNT(*) FROM gb_device_channel c INNER JOIN gb_device d ON c.device_id = d.device_id WHERE (c.name LIKE ? OR c.gb_device_id LIKE ?) AND d.on_line = ?")
-            .into_owned()
-    } else if has_query && channel_type.is_some() {
-        pool.sql("SELECT COUNT(*) FROM gb_device_channel c WHERE (c.name LIKE ? OR c.gb_device_id LIKE ?) AND c.channel_type = ?")
-            .into_owned()
-    } else if has_query {
-        pool.sql("SELECT COUNT(*) FROM gb_device_channel c WHERE (c.name LIKE ? OR c.gb_device_id LIKE ?)")
-            .into_owned()
-    } else if online.is_some() && channel_type.is_some() {
-        pool.sql("SELECT COUNT(*) FROM gb_device_channel c INNER JOIN gb_device d ON c.device_id = d.device_id WHERE d.on_line = ? AND c.channel_type = ?")
-            .into_owned()
-    } else if online.is_some() {
-        pool.sql("SELECT COUNT(*) FROM gb_device_channel c INNER JOIN gb_device d ON c.device_id = d.device_id WHERE d.on_line = ?")
-            .into_owned()
-    } else if channel_type.is_some() {
-        pool.sql("SELECT COUNT(*) FROM gb_device_channel c WHERE c.channel_type = ?")
-            .into_owned()
-    } else {
-        pool.sql("SELECT COUNT(*) FROM gb_device_channel")
-            .into_owned()
-    };
+pub async fn list_common_channels_paged(
+    pool: &Pool, page: u32, count: u32, query: Option<&str>, online: Option<bool>, channel_type: Option<i32>,
+) -> sqlx::Result<Vec<DeviceChannel>> {
+    use crate::dyn_where::BindValue;
+    let count = count.min(100);
+    let where_ = common_channel_where(query, online, channel_type);
+    let base = format!("SELECT c.* FROM {}", common_channel_from(online));
+    let mut sql = where_.sql(&base, pool.dialect());
+    if pool.dialect().is_postgres() {
+        sql.push_str(&format!(" ORDER BY c.id LIMIT ${} OFFSET ${}", where_.binds.len()+1, where_.binds.len()+2));
+    } else { sql.push_str(" ORDER BY c.id LIMIT ? OFFSET ?"); }
+    crate::dispatch!(pool, |p| {
+        let mut q = sqlx::query_as::<_, DeviceChannel>(&sql);
+        for bind in &where_.binds {
+            q = match bind { BindValue::Text(v) => q.bind(v.as_str()), BindValue::Int(v) => q.bind(*v), BindValue::Big(v) => q.bind(*v), BindValue::Bool(v) => q.bind(*v) };
+        }
+        q.bind(i64::from(count)).bind(crate::pagination::offset(page,count)).fetch_all(p)
+    })
+}
 
-    let row = if has_query && online.is_some() && channel_type.is_some() {
-        crate::dispatch!(pool, |p| {
-            sqlx::query_scalar::<_, i64>(&sql)
-                .bind(&like)
-                .bind(&like)
-                .bind(online.unwrap())
-                .bind(channel_type.unwrap())
-                .fetch_one(p)
-        })?
-    } else if has_query && online.is_some() {
-        crate::dispatch!(pool, |p| {
-            sqlx::query_scalar::<_, i64>(&sql)
-                .bind(&like)
-                .bind(&like)
-                .bind(online.unwrap())
-                .fetch_one(p)
-        })?
-    } else if has_query && channel_type.is_some() {
-        crate::dispatch!(pool, |p| {
-            sqlx::query_scalar::<_, i64>(&sql)
-                .bind(&like)
-                .bind(&like)
-                .bind(channel_type.unwrap())
-                .fetch_one(p)
-        })?
-    } else if has_query {
-        crate::dispatch!(pool, |p| {
-            sqlx::query_scalar::<_, i64>(&sql)
-                .bind(&like)
-                .bind(&like)
-                .fetch_one(p)
-        })?
-    } else if online.is_some() && channel_type.is_some() {
-        crate::dispatch!(pool, |p| {
-            sqlx::query_scalar::<_, i64>(&sql)
-                .bind(online.unwrap())
-                .bind(channel_type.unwrap())
-                .fetch_one(p)
-        })?
-    } else if online.is_some() {
-        crate::dispatch!(pool, |p| {
-            sqlx::query_scalar::<_, i64>(&sql)
-                .bind(online.unwrap())
-                .fetch_one(p)
-        })?
-    } else if channel_type.is_some() {
-        crate::dispatch!(pool, |p| {
-            sqlx::query_scalar::<_, i64>(&sql)
-                .bind(channel_type.unwrap())
-                .fetch_one(p)
-        })?
-    } else {
-        crate::dispatch!(pool, |p| {
-            sqlx::query_scalar::<_, i64>(&sql).fetch_one(p)
-        })?
-    };
-    Ok(row)
+pub async fn count_common_channels(pool: &Pool, query: Option<&str>, online: Option<bool>, channel_type: Option<i32>) -> sqlx::Result<i64> {
+    use crate::dyn_where::BindValue;
+    let where_ = common_channel_where(query, online, channel_type);
+    let base = format!("SELECT COUNT(*) FROM {}", common_channel_from(online));
+    let sql = where_.sql(&base, pool.dialect());
+    crate::dispatch!(pool, |p| {
+        let mut q = sqlx::query_scalar::<_, i64>(&sql);
+        for bind in &where_.binds {
+            q = match bind { BindValue::Text(v) => q.bind(v.as_str()), BindValue::Int(v) => q.bind(*v), BindValue::Big(v) => q.bind(*v), BindValue::Bool(v) => q.bind(*v) };
+        }
+        q.fetch_one(p)
+    })
 }
 
 pub async fn delete_device_cascade(pool: &Pool, device_id: &str) -> sqlx::Result<u64> {
+    crate::db::catalog_region::delete_for_device(pool, device_id).await?;
     let sql = pool
         .sql("DELETE FROM gb_device_channel WHERE device_id = ?")
         .into_owned();
@@ -1324,7 +1158,7 @@ pub async fn upsert_device(
 }
 
 pub async fn list_all_channels(pool: &Pool) -> sqlx::Result<Vec<DeviceChannel>> {
-    let sql = pool.sql("SELECT * FROM gb_device_channel").into_owned();
+    let sql = pool.sql(&format!("SELECT * FROM gb_device_channel WHERE {NOT_CATALOG_REGION}")).into_owned();
     return crate::dispatch!(pool, |p| {
         sqlx::query_as::<_, DeviceChannel>(&sql).fetch_all(p)
     });
@@ -1375,7 +1209,7 @@ pub async fn batch_update_channel_status(
     let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let mut total = 0u64;
     for channel_id in channel_ids {
-        let sql = pool.sql("UPDATE gb_device_channel SET status = ?, update_time = ? WHERE device_id = ? AND gb_device_id = ?").into_owned();
+        let sql = pool.sql(&format!("UPDATE gb_device_channel SET status = ?, update_time = ? WHERE device_id = ? AND gb_device_id = ? AND {NOT_CATALOG_REGION}")).into_owned();
         let r = crate::dispatch_exec!(pool, |p| {
             sqlx::query(&sql)
                 .bind(status)
@@ -1392,7 +1226,7 @@ pub async fn batch_update_channel_status(
 /// 删除设备的所有通道
 pub async fn delete_channels_by_device(pool: &Pool, device_id: &str) -> sqlx::Result<u64> {
     let sql = pool
-        .sql("DELETE FROM gb_device_channel WHERE device_id = ?")
+        .sql(&format!("DELETE FROM gb_device_channel WHERE device_id = ? AND {NOT_CATALOG_REGION}"))
         .into_owned();
     let r = crate::dispatch_exec!(pool, |p| { sqlx::query(&sql).bind(device_id).execute(p) })?;
     Ok(r.rows_affected())
@@ -1401,7 +1235,7 @@ pub async fn delete_channels_by_device(pool: &Pool, device_id: &str) -> sqlx::Re
 /// 删除单个通道
 pub async fn delete_channel_by_id(pool: &Pool, id: i64) -> sqlx::Result<u64> {
     let sql = pool
-        .sql("DELETE FROM gb_device_channel WHERE id = ?")
+        .sql(&format!("DELETE FROM gb_device_channel WHERE id = ? AND {NOT_CATALOG_REGION}"))
         .into_owned();
     let r = crate::dispatch_exec!(pool, |p| { sqlx::query(&sql).bind(id).execute(p) })?;
     Ok(r.rows_affected())
@@ -1410,7 +1244,7 @@ pub async fn delete_channel_by_id(pool: &Pool, id: i64) -> sqlx::Result<u64> {
 /// 删除指定设备的指定通道
 pub async fn delete_channel(pool: &Pool, device_id: &str, channel_id: &str) -> sqlx::Result<u64> {
     let sql = pool
-        .sql("DELETE FROM gb_device_channel WHERE device_id = ? AND gb_device_id = ?")
+        .sql(&format!("DELETE FROM gb_device_channel WHERE device_id = ? AND gb_device_id = ? AND {NOT_CATALOG_REGION}"))
         .into_owned();
     let r = crate::dispatch_exec!(pool, |p| {
         sqlx::query(&sql)
@@ -1493,9 +1327,9 @@ pub async fn list_all_devices(pool: &Pool) -> sqlx::Result<Vec<Device>> {
     // `CAST(x AS INTEGER)` 在 MySQL 上不合法（要用 SIGNED），所以只有这一段分方言。
     let channel_count_expr = match pool.dialect() {
         crate::db::Dialect::Postgres => {
-            "CAST((SELECT COUNT(*) FROM gb_device_channel WHERE device_id = gb_device.device_id) AS INTEGER)"
+            "CAST((SELECT COUNT(*) FROM gb_device_channel WHERE device_id = gb_device.device_id AND NOT EXISTS (SELECT 1 FROM gb_catalog_region r WHERE r.device_id = gb_device_channel.device_id AND r.region_id = gb_device_channel.gb_device_id)) AS INTEGER)"
         }
-        _ => "(SELECT COUNT(*) FROM gb_device_channel WHERE device_id = gb_device.device_id)",
+        _ => "(SELECT COUNT(*) FROM gb_device_channel WHERE device_id = gb_device.device_id AND NOT EXISTS (SELECT 1 FROM gb_catalog_region r WHERE r.device_id = gb_device_channel.device_id AND r.region_id = gb_device_channel.gb_device_id))",
     };
     let sql = pool
         .sql(&format!(
@@ -1527,6 +1361,7 @@ pub async fn upsert_channel_from_catalog(
     ptz_type: Option<i32>,
     has_audio: Option<bool>,
     sub_count: Option<i32>,
+    secrecy: Option<i32>,
 ) -> sqlx::Result<bool> {
     let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
 
@@ -1559,6 +1394,8 @@ pub async fn upsert_channel_from_catalog(
                        ptz_type = COALESCE($13, ptz_type),
                        has_audio = COALESCE($14, has_audio),
                        sub_count = COALESCE($15, sub_count),
+                       secrecy = CASE WHEN secrecy IS NULL OR secrecy = gb_secrecy THEN COALESCE($17, secrecy) ELSE secrecy END,
+                       gb_secrecy = COALESCE($17, gb_secrecy),
                        update_time = $16
                        WHERE device_id = $1 AND gb_device_id = $2"#,
                 )
@@ -1582,6 +1419,7 @@ pub async fn upsert_channel_from_catalog(
                 .bind(has_audio)
                 .bind(sub_count)
                 .bind(&now)
+                .bind(secrecy)
                 .execute(p)
                 .await?;
                 Ok(false)
@@ -1595,10 +1433,10 @@ pub async fn upsert_channel_from_catalog(
                     r#"INSERT INTO gb_device_channel
                        (device_id, gb_device_id, name, manufacturer, model, owner, civil_code, address,
                         parent_id, status, longitude, latitude, ptz_type, has_audio, sub_count,
-                        create_time, update_time, data_type, data_device_id)
+                        create_time, update_time, data_type, data_device_id, secrecy, gb_secrecy)
                        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9,
                         CASE WHEN $10 THEN 'ON' ELSE 'OFF' END,
-                        $11, $12, $13, $14, $15, $16, $17, 0, $18)"#,
+                        $11, $12, $13, $14, $15, $16, $17, 0, $18, $19, $19)"#,
                 )
                 .bind(device_id)
                 .bind(channel_device_id)
@@ -1618,6 +1456,7 @@ pub async fn upsert_channel_from_catalog(
                 .bind(&now)
                 .bind(&now)
                 .bind(parent_db_id)
+                .bind(secrecy)
                 .execute(p)
                 .await?;
                 Ok(true)
@@ -1635,10 +1474,10 @@ pub async fn upsert_channel_from_catalog(
                 r#"INSERT INTO gb_device_channel
                    (device_id, gb_device_id, name, manufacturer, model, owner, civil_code, address,
                     parent_id, status, longitude, latitude, ptz_type, has_audio, sub_count,
-                    create_time, update_time, data_type, data_device_id)
+                    create_time, update_time, data_type, data_device_id, secrecy, gb_secrecy)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?,
                     CASE WHEN ? THEN 'ON' ELSE 'OFF' END,
-                    ?, ?, ?, ?, ?, ?, ?, 0, ?)
+                    ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
                    ON DUPLICATE KEY UPDATE
                    name = COALESCE(VALUES(name), name),
                    manufacturer = COALESCE(VALUES(manufacturer), manufacturer),
@@ -1648,6 +1487,8 @@ pub async fn upsert_channel_from_catalog(
                    latitude = COALESCE(VALUES(latitude), latitude),
                    has_audio = COALESCE(VALUES(has_audio), has_audio),
                    sub_count = COALESCE(VALUES(sub_count), sub_count),
+                   secrecy = CASE WHEN secrecy IS NULL OR secrecy = gb_secrecy THEN COALESCE(VALUES(gb_secrecy), secrecy) ELSE secrecy END,
+                   gb_secrecy = COALESCE(VALUES(gb_secrecy), gb_secrecy),
                    update_time = VALUES(update_time)"#,
             ))
             .bind(device_id)
@@ -1668,6 +1509,8 @@ pub async fn upsert_channel_from_catalog(
             .bind(&now)
             .bind(&now)
             .bind(parent_db_id)
+            .bind(secrecy)
+            .bind(secrecy)
             .execute(p)
             .await?;
             Ok(true)
@@ -1689,10 +1532,10 @@ pub async fn upsert_channel_from_catalog(
                 r#"INSERT INTO gb_device_channel
                    (device_id, gb_device_id, name, manufacturer, model, owner, civil_code, address,
                     parent_id, status, longitude, latitude, ptz_type, has_audio, sub_count,
-                    create_time, update_time, data_type, data_device_id)
+                    create_time, update_time, data_type, data_device_id, secrecy, gb_secrecy)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?,
                     CASE WHEN ? THEN 'ON' ELSE 'OFF' END,
-                    ?, ?, ?, ?, ?, ?, ?, 0, ?)
+                    ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
                    ON CONFLICT(gb_device_id) DO UPDATE SET
                    name = COALESCE(excluded.name, gb_device_channel.name),
                    manufacturer = COALESCE(excluded.manufacturer, gb_device_channel.manufacturer),
@@ -1702,6 +1545,8 @@ pub async fn upsert_channel_from_catalog(
                    latitude = COALESCE(excluded.latitude, gb_device_channel.latitude),
                    has_audio = COALESCE(excluded.has_audio, gb_device_channel.has_audio),
                    sub_count = COALESCE(excluded.sub_count, gb_device_channel.sub_count),
+                   secrecy = CASE WHEN gb_device_channel.secrecy IS NULL OR gb_device_channel.secrecy = gb_device_channel.gb_secrecy THEN COALESCE(excluded.gb_secrecy, gb_device_channel.secrecy) ELSE gb_device_channel.secrecy END,
+                   gb_secrecy = COALESCE(excluded.gb_secrecy, gb_device_channel.gb_secrecy),
                    update_time = excluded.update_time"#,
             ))
             .bind(device_id)
@@ -1722,6 +1567,8 @@ pub async fn upsert_channel_from_catalog(
             .bind(&now)
             .bind(&now)
             .bind(parent_db_id)
+            .bind(secrecy)
+            .bind(secrecy)
             .execute(p)
             .await?;
             Ok(true)

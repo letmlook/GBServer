@@ -1077,6 +1077,7 @@ dependencies = [
  "config",
  "criterion",
  "dashmap",
+ "encoding_rs",
  "fake",
  "futures-util",
  "ipnetwork",

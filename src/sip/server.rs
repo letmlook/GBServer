@@ -2080,6 +2080,13 @@ impl SipServer {
                 .await
             }
             SipMessage::Response(resp) => {
+                if let (Some(call_id), Some(cseq), Some(branch)) = (
+                    resp.header("call-id"),
+                    resp.header("cseq"),
+                    resp.header("via").and_then(|via| Self::get_branch(via)),
+                ) {
+                    catalog_sync_manager.reject_query_response(call_id, cseq, &branch, addr, resp.status_code.code());
+                }
                 // 收到响应即终止对应的客户端事务，停止 RFC 3261 §17 的重传。
                 // 必须在处理响应之前做，避免响应已到却仍继续重传旧请求。
                 if let (Some(call_id), Some(cseq)) = (resp.header("call-id"), resp.header("cseq")) {
@@ -2888,8 +2895,14 @@ impl SipServer {
                     //    gb_device_channel,设备列表才能显示通道。
                     if body.contains("<Response") {
                         // Phase 3.x: 与 handle_notify 同路径,把响应里的通道落库。
-                        let device_id_for_catalog =
-                            XmlParser::get_device_id(body).unwrap_or_else(|| device_id.clone());
+                        // The body identifies the query target, which can be a
+                        // region or child channel. The SIP sender owns the
+                        // catalog session and its persisted entries.
+                        let device_id_for_catalog = if device_id.is_empty() {
+                            XmlParser::get_device_id(body).unwrap_or_default()
+                        } else {
+                            device_id.clone()
+                        };
                         let (sum_num, channels) = XmlParser::parse_catalog_channels(body);
                         tracing::info!(
                             "Catalog RESPONSE from {}: {} channels (SumNum={:?})",
@@ -2904,28 +2917,7 @@ impl SipServer {
                             );
                         } else {
                             for ch in &channels {
-                                let status =
-                                    ch.status == "ON" || ch.status.to_lowercase() == "online";
-                                let parent_id =
-                                    ch.parent_id.clone().or(Some(device_id_for_catalog.clone()));
-                                if let Err(e) = db_device::upsert_channel_from_catalog(
-                                    pool,
-                                    &device_id_for_catalog,
-                                    &ch.device_id,
-                                    &ch.name,
-                                    ch.manufacturer.as_deref(),
-                                    ch.model.as_deref(),
-                                    ch.owner.as_deref(),
-                                    ch.civil_code.as_deref(),
-                                    ch.address.as_deref(),
-                                    parent_id.as_deref(),
-                                    status,
-                                    ch.longitude,
-                                    ch.latitude,
-                                    ch.ptz_type,
-                                    ch.has_audio,
-                                    ch.sub_count,
-                                )
+                                if let Err(e) = crate::sip::gb28181::catalog_sync::persist_catalog_item(pool, &device_id_for_catalog, ch)
                                 .await
                                 {
                                     tracing::warn!("upsert channel {} failed: {}", ch.device_id, e);
@@ -2982,8 +2974,16 @@ impl SipServer {
                     // 设备对我们的查询的应答：把厂家/型号/固件等落表，然后只回 200 OK，
                     // 不要把应答再次当成新查询回一条（避免与设备无限循环）。
                     if body_is_response {
-                        if let Err(e) = persist_device_info_response(pool, &device_id, body).await {
-                            tracing::warn!("DeviceInfo 应答落库失败 device={}: {}", device_id, e);
+                        if device_info_targets_source(&device_id, body) {
+                            if let Err(e) =
+                                persist_device_info_response(pool, &device_id, body).await
+                            {
+                                tracing::warn!(
+                                    "DeviceInfo 应答落库失败 device={}: {}",
+                                    device_id,
+                                    e
+                                );
+                            }
                         }
                         ack_message!();
                     }
@@ -4350,8 +4350,10 @@ impl SipServer {
             match cmd_type.as_deref() {
                 Some("Catalog") => {
                     tracing::debug!("NOTIFY Catalog body: {}", body);
-                    let device_id_for_catalog = XmlParser::get_device_id(body)
-                        .unwrap_or_else(|| Self::extract_device_id(&from).unwrap_or_default());
+                    let device_id_for_catalog = Self::extract_device_id(&from)
+                        .filter(|id| !id.is_empty())
+                        .or_else(|| XmlParser::get_device_id(body))
+                        .unwrap_or_default();
                     let (sum_num, channels) = XmlParser::parse_catalog_channels(body);
                     tracing::info!(
                         "Catalog NOTIFY from {}: {} channels (SumNum={:?})",
@@ -4409,30 +4411,7 @@ impl SipServer {
                     }
 
                     for ch in &channels {
-                        let status = if ch.status == "ON" || ch.status == "online" {
-                            true
-                        } else {
-                            false
-                        };
-                        let parent_id = ch.parent_id.as_deref().or(Some(&device_id_for_catalog));
-                        match db_device::upsert_channel_from_catalog(
-                            pool,
-                            &device_id_for_catalog,
-                            &ch.device_id,
-                            &ch.name,
-                            ch.manufacturer.as_deref(),
-                            ch.model.as_deref(),
-                            ch.owner.as_deref(),
-                            ch.civil_code.as_deref(),
-                            ch.address.as_deref(),
-                            parent_id,
-                            status,
-                            ch.longitude,
-                            ch.latitude,
-                            ch.ptz_type,
-                            ch.has_audio,
-                            ch.sub_count,
-                        )
+                        match crate::sip::gb28181::catalog_sync::persist_catalog_item(pool, &device_id_for_catalog, ch)
                         .await
                         {
                             Ok(_) => {}
@@ -5712,12 +5691,11 @@ impl SipServer {
     }
 
     fn get_branch(via: &str) -> Option<String> {
-        for part in via.split(';') {
-            if part.trim().starts_with("branch=") {
-                return Some(part.trim_start_matches("branch=").to_string());
-            }
-        }
-        None
+        via.split(';').skip(1).filter_map(|part| part.split_once('='))
+            .find(|(name, _)| name.trim().eq_ignore_ascii_case("branch"))
+            .map(|(_, value)| value.trim())
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
     }
 
     fn parse_sdp(sdp: &str) -> std::collections::HashMap<String, String> {
@@ -5882,6 +5860,17 @@ f=v/1/96/1/2/1/1/0
         body: Option<&str>,
         content_type: Option<&str>,
     ) -> Result<()> {
+        self.send_message_to_device_inner(device_id, method, body, content_type, None).await
+    }
+
+    async fn send_message_to_device_inner(
+        &self,
+        device_id: &str,
+        method: SipMethod,
+        body: Option<&str>,
+        content_type: Option<&str>,
+        catalog_sn: Option<u32>,
+    ) -> Result<()> {
         let device_addr = self
             .device_manager
             .get_address(device_id)
@@ -5894,6 +5883,11 @@ f=v/1/96/1/2/1/1/0
             chrono::Utc::now().timestamp_millis()
         );
         let branch = generate_branch();
+        if let Some(sn) = catalog_sn {
+            if !self.catalog_sync_manager.bind_query_transaction(device_id, sn, &call_id, &branch, device_addr) {
+                anyhow::bail!("设备目录查询会话已结束");
+            }
+        }
         let cseq = cseq_header(1, method.as_str());
 
         let via = format!(
@@ -5987,27 +5981,33 @@ f=v/1/96/1/2/1/1/0
     }
 
     pub async fn send_catalog_query(&self, device_id: &str) -> Result<()> {
-        let sn = chrono::Utc::now().timestamp();
-        // 开启一次目录同步会话：设备可能把目录分若干页返回（SumNum > 1），
-        // 需要按 (device_id, sn) 聚合后才算同步完成。
-        self.catalog_sync_manager.start_sync(device_id, sn as u32);
-        let body = format!(
-            r#"<?xml version="1.0" encoding="UTF-8"?>
-<Query>
-<CmdType>Catalog</CmdType>
-<SN>{}</SN>
-<DeviceID>{}</DeviceID>
-</Query>"#,
-            sn, device_id
-        );
+        self.send_catalog_query_with_range(device_id, None, None).await.map(|_| ())
+    }
 
-        self.send_message_to_device(
-            device_id,
-            SipMethod::Message,
-            Some(&body),
-            Some("Application/MANSCDP+xml"),
-        )
-        .await
+    /// Only one catalog query per device may be in flight. Return its SN so
+    /// callers cannot mistake a later query's state for their own result.
+    pub async fn send_catalog_query_with_range(&self, device_id: &str, start: Option<&str>, end: Option<&str>) -> Result<u32> {
+        self.send_catalog_query_to_target(device_id, None, start, end).await
+    }
+
+    pub async fn send_catalog_query_to_target(&self, device_id: &str, target: Option<&str>, start: Option<&str>, end: Option<&str>) -> Result<u32> {
+        let sn = next_sip_command_sn();
+        let started = if let Some(target) = target { self.catalog_sync_manager.try_start_query(device_id, sn, target) } else { self.catalog_sync_manager.try_start_automatic(device_id, sn) };
+        if !started {
+            anyhow::bail!("设备目录查询正在进行中");
+        }
+        let body = build_catalog_query_body(target.unwrap_or(device_id), sn, start, end);
+        if let Err(err) = self.send_message_to_device_inner(device_id, SipMethod::Message, Some(&body), Some("Application/MANSCDP+xml"), Some(sn)).await {
+            self.catalog_sync_manager.fail_for_sn(device_id, sn, "发送目录查询失败".to_string());
+            return Err(err);
+        }
+        let manager = self.catalog_sync_manager.clone();
+        let registered_device = device_id.to_string();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(8)).await;
+            manager.finalize_partial_for_sn(&registered_device, sn, 8);
+        });
+        Ok(sn)
     }
 
     pub async fn send_device_control(
@@ -6169,6 +6169,16 @@ f=v/1/96/1/2/1/1/0
     /// 此前这里内部另取 `Utc::now().timestamp()`，与调用方登记的 SN 不同，
     /// 于是 `/api/device/query/info` 与 `/status` **必然超时**。
     pub async fn send_device_info_query(&self, device_id: &str, sn: u32) -> Result<()> {
+        self.send_device_info_query_to(device_id, device_id, sn)
+            .await
+    }
+
+    pub async fn send_device_info_query_to(
+        &self,
+        device_id: &str,
+        target_id: &str,
+        sn: u32,
+    ) -> Result<()> {
         let sn = if sn == 0 {
             chrono::Utc::now().timestamp() as u32
         } else {
@@ -6181,7 +6191,8 @@ f=v/1/96/1/2/1/1/0
 <SN>{}</SN>
 <DeviceID>{}</DeviceID>
 </Query>"#,
-            sn, device_id
+            sn,
+            quick_xml::escape::escape(target_id)
         );
 
         self.send_message_to_device(
@@ -6281,6 +6292,16 @@ f=v/1/96/1/2/1/1/0
 
     /// 发送 DeviceStatus 查询。`sn` 语义同 [`Self::send_device_info_query`]。
     pub async fn send_device_status_query(&self, device_id: &str, sn: u32) -> Result<()> {
+        self.send_device_status_query_to(device_id, device_id, sn)
+            .await
+    }
+
+    pub async fn send_device_status_query_to(
+        &self,
+        device_id: &str,
+        target_id: &str,
+        sn: u32,
+    ) -> Result<()> {
         let sn = if sn == 0 {
             chrono::Utc::now().timestamp() as u32
         } else {
@@ -6293,7 +6314,8 @@ f=v/1/96/1/2/1/1/0
 <SN>{}</SN>
 <DeviceID>{}</DeviceID>
 </Query>"#,
-            sn, device_id
+            sn,
+            quick_xml::escape::escape(target_id)
         );
 
         self.send_message_to_device(
@@ -7507,7 +7529,7 @@ f=v/1/96/1/2/1/1/0
     /// 旧 fire-and-forget 接口（保留兼容）
     pub async fn send_play_invite(&self, device_id: &str, channel_id: &str) -> Result<()> {
         let _ = self
-            .send_play_invite_and_wait(device_id, channel_id, 0, None)
+            .send_play_invite_and_wait(device_id, channel_id, 0, None, "UDP")
             .await;
         Ok(())
     }
@@ -7524,6 +7546,7 @@ f=v/1/96/1/2/1/1/0
         channel_id: &str,
         media_port: u16,
         ssrc: Option<&str>,
+        media_mode: &str,
     ) -> Result<(String, SipResponse)> {
         let call_id = format!(
             "play_{}_{}",
@@ -7531,7 +7554,7 @@ f=v/1/96/1/2/1/1/0
             chrono::Utc::now().timestamp_millis()
         );
         self.send_play_invite_and_wait_with_call_id(
-            device_id, channel_id, media_port, ssrc, call_id,
+            device_id, channel_id, media_port, ssrc, call_id, media_mode,
         )
         .await
     }
@@ -7543,6 +7566,7 @@ f=v/1/96/1/2/1/1/0
         media_port: u16,
         ssrc: Option<&str>,
         call_id: String,
+        media_mode: &str,
     ) -> Result<(String, SipResponse)> {
         let device_addr = self
             .device_manager
@@ -7584,7 +7608,12 @@ f=v/1/96/1/2/1/1/0
         let subject = build_device_invite_subject(channel_id, &ssrc_str, &self.config.device_id);
 
         // 规范 SDP – s=Play，使用真实 RTP 端口
-        let sdp = build_invite_sdp(&self.config.ip, media_port, "Play", Some(&ssrc_str));
+        let sdp = crate::sip::gb28181::sdp_builder::live_sdp_for_mode(
+            &self.config.ip,
+            media_port,
+            &ssrc_str,
+            media_mode,
+        );
 
         let headers: Vec<(&str, &str)> = vec![
             ("Via", &via),
@@ -7702,6 +7731,7 @@ f=v/1/96/1/2/1/1/0
         zlm_stream_id: &str,
         ssrc: Option<&str>,
         timeout_secs: u64,
+        media_mode: &str,
     ) -> Result<(String, String, Option<SipResponse>)> {
         let call_id = format!(
             "play_{}_{}",
@@ -7728,6 +7758,7 @@ f=v/1/96/1/2/1/1/0
                 media_port,
                 ssrc,
                 call_id.clone(),
+                media_mode,
             )
             .await
         {
@@ -7892,6 +7923,7 @@ f=v/1/96/1/2/1/1/0
                 &stream_id,
                 Some(&ssrc),
                 timeout_secs,
+                if is_tcp { "TCP-ACTIVE" } else { "UDP" },
             )
             .await;
 
@@ -9365,6 +9397,20 @@ async fn dbg_upsert_device(
     Ok(())
 }
 
+/// 通道信息应答不得覆盖所属设备的资料；缺少目标编号时保留旧设备兼容行为。
+fn device_info_targets_source(source: &str, body: &str) -> bool {
+    crate::sip::gb28181::xml_parser::XmlParser::get_device_id(body)
+        .map_or(true, |target| target == source)
+}
+
+fn build_catalog_query_body(device_id: &str, sn: u32, start: Option<&str>, end: Option<&str>) -> String {
+    let mut body = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><Query><CmdType>Catalog</CmdType><SN>{sn}</SN><DeviceID>{}</DeviceID>", quick_xml::escape::escape(device_id));
+    if let Some(value) = start { body.push_str(&format!("<StartTime>{}</StartTime>", quick_xml::escape::escape(value))); }
+    if let Some(value) = end { body.push_str(&format!("<EndTime>{}</EndTime>", quick_xml::escape::escape(value))); }
+    body.push_str("</Query>");
+    body
+}
+
 /// 从 DeviceInfo 应答 XML 里取 `<DeviceName>/<Manufacturer>/<Model>/<Firmware>`
 /// 写回 `gb_device`，让设备列表在设备下次应答时自动补全。
 ///
@@ -9524,6 +9570,7 @@ fn spawn_catalog_query_after_register(
                     "注册后自动 Catalog 查询：设备地址已不可用 device={}",
                     device_id
                 );
+                catalog_sync_manager.fail_for_sn(&device_id, sn, "注册后目录查询的设备地址不可用".to_string());
                 return;
             }
         };
@@ -9544,6 +9591,9 @@ fn spawn_catalog_query_after_register(
             chrono::Utc::now().timestamp_millis()
         );
         let branch = generate_branch();
+        if !catalog_sync_manager.bind_query_transaction(&device_id, sn, &call_id, &branch, device_addr) {
+            return;
+        }
         let cseq = cseq_header(1, "MESSAGE");
         let via = format!(
             "SIP/2.0/UDP {}:{};branch={};rport",
@@ -9588,11 +9638,10 @@ fn spawn_catalog_query_after_register(
                 device_id,
                 sn
             ),
-            Err(e) => tracing::warn!(
-                "注册后自动 Catalog 查询下发失败 device={}: {}",
-                device_id,
-                e
-            ),
+            Err(e) => {
+                catalog_sync_manager.fail_for_sn(&device_id, sn, "注册后目录查询发送失败".to_string());
+                tracing::warn!("注册后自动 Catalog 查询下发失败 device={}: {}", device_id, e);
+            }
         }
     });
 }
@@ -9788,6 +9837,14 @@ pub fn build_upstream_device_status_response(sn: &str, local_device_id: &str, no
 mod dialog_tag_tests {
     use super::*;
 
+    #[test]
+    fn via_branch_accepts_parameter_spacing_and_case() {
+        assert_eq!(SipServer::get_branch("SIP/2.0/UDP host; Branch = z9hG4bKAbC ;rport"), Some("z9hG4bKAbC".into()));
+        assert_eq!(SipServer::get_branch("SIP/2.0/UDP host;branch=z9hG4bKCase"), Some("z9hG4bKCase".into()));
+        assert_eq!(SipServer::get_branch("SIP/2.0/UDP host;other=1"), None);
+        assert_eq!(SipServer::get_branch("SIP/2.0/UDP host;branch= "), None);
+    }
+
     #[tokio::test]
     async fn automatic_catalog_query_uses_registered_device_and_session_sn() {
         let pool = crate::test_support::sqlite_pool_with_schema().await;
@@ -9816,6 +9873,27 @@ mod dialog_tag_tests {
         assert!(message.contains("<CmdType>Catalog</CmdType>"));
         assert!(message.contains("<SN>12345</SN>"));
         assert_eq!(manager.get_session("catalog-test").unwrap().sn, 12345);
+        let SipMessage::Request(request) = Parser::parse(&buf[..size]).unwrap() else { panic!("expected request"); };
+        let call_id = request.header("call-id").unwrap();
+        let branch = SipServer::get_branch(request.header("via").unwrap()).unwrap();
+        assert!(manager.reject_query_response(call_id, "1 MESSAGE", &branch, peer.local_addr().unwrap(), 501));
+        assert_eq!(manager.get_session("catalog-test").unwrap().state, crate::sip::gb28181::catalog_sync::SyncState::Failed);
+    }
+
+    #[tokio::test]
+    async fn automatic_catalog_query_fails_if_device_address_disappears() {
+        let pool = crate::test_support::sqlite_pool_with_schema().await;
+        let manager = Arc::new(CatalogSyncManager::new(pool));
+        let devices = Arc::new(DeviceManager::new());
+        let sender = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        assert!(manager.try_start_automatic("missing", 77));
+        spawn_catalog_query_after_register(Arc::new(SipConfig::default()), devices, sender, "missing".into(), 77, manager.clone());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if manager.get_session("missing").unwrap().state == crate::sip::gb28181::catalog_sync::SyncState::Failed { break; }
+                tokio::task::yield_now().await;
+            }
+        }).await.expect("missing address must fail promptly");
     }
 
     #[tokio::test]
@@ -11261,6 +11339,8 @@ mod upstream_message_tests {
             gb_longitude: None,
             gb_latitude: None,
             record_plan_id: None,
+            secrecy: None,
+            gb_secrecy: None,
         };
         let xml = build_upstream_catalog_response("99", "34020000002000000001", &[ch]);
         assert!(xml.contains("<SumNum>1</SumNum>"));
@@ -11309,6 +11389,8 @@ mod upstream_message_tests {
             gb_longitude: None,
             gb_latitude: None,
             record_plan_id: None,
+            secrecy: None,
+            gb_secrecy: None,
         };
         let xml = build_upstream_catalog_response("7", "34020000002000000001", &[ch]);
         assert!(xml.contains("<ParentID>34020000002000000001</ParentID>"));
@@ -11920,4 +12002,30 @@ mod playback_control_mansrtsp_tests {
         assert_eq!(seek_time_to_npt("2026-09-01T00:01:30"), Some(90.0));
         assert_eq!(seek_time_to_npt("坏数据"), None);
     }
+    #[test]
+    fn channel_info_cannot_overwrite_parent_device_metadata() {
+        assert!(!device_info_targets_source(
+            "parent",
+            "<Response><DeviceID>channel</DeviceID></Response>"
+        ));
+        assert!(device_info_targets_source(
+            "parent",
+            "<Response><DeviceID>parent</DeviceID></Response>"
+        ));
+        assert!(device_info_targets_source(
+            "parent",
+            "<Response><DeviceName>legacy</DeviceName></Response>"
+        ));
+    }
+    #[test]
+    fn filtered_catalog_query_keeps_optional_bounds_and_unique_sn() {
+        let xml = build_catalog_query_body("34020000001320000001", 42, Some("2026-01-01T00:00:00Z"), Some("2026-01-02T00:00:00+08:00"));
+        assert!(xml.contains("<SN>42</SN>"));
+        assert!(xml.contains("<DeviceID>34020000001320000001</DeviceID>"));
+        assert!(xml.contains("<StartTime>2026-01-01T00:00:00Z</StartTime>"));
+        assert!(xml.contains("<EndTime>2026-01-02T00:00:00+08:00</EndTime>"));
+        let no_bounds = build_catalog_query_body("device", 43, None, None);
+        assert!(!no_bounds.contains("<StartTime>") && !no_bounds.contains("<EndTime>"));
+    }
+
 }

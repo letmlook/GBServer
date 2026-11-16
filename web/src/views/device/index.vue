@@ -105,10 +105,11 @@
             </template>
           </el-table-column>
           <el-table-column prop="channelCount" label="通道数" width="80" />
-          <el-table-column label="操作" width="370" fixed="right">
+          <el-table-column label="操作" width="440" fixed="right">
             <template #default="{ row }">
               <el-button link type="primary" @click="showChannels(row)">通道</el-button>
-              <el-button link type="primary" @click="onSync(row)">同步</el-button>
+              <el-button link type="primary" :disabled="!!syncBusy" @click="onSync(row)">同步</el-button>
+              <el-button link type="primary" :disabled="!!syncBusy" @click="openRangeSync(row)">筛选同步</el-button>
               <el-button link type="primary" @click="onEdit(row)">编辑</el-button>
               <el-button link type="success" :disabled="!isOnline(row) || !!guardPending" @click="onGuard(row, 'SetGuard')">设防</el-button>
               <el-button link type="warning" :disabled="!isOnline(row) || !!guardPending" @click="onGuard(row, 'ResetGuard')">撤防</el-button>
@@ -132,8 +133,18 @@
 
     <div v-else>
       <el-page-header @back="currentDeviceId = ''" />
+      <el-card v-if="regions.length" class="table-card" style="margin-top: 12px">
+        <template #header>设备上报的行政区域</template>
+        <p>通道依据上报的行政区划关联；未上报细级归属的通道显示在可确认的上级区域。</p>
+        <el-tree :data="regionTree" node-key="key" :expand-on-click-node="false" default-expand-all>
+          <template #default="{ data }">
+            <span>{{ data.label }}</span>
+            <el-button v-if="data.kind === 'channel'" link type="primary" @click.stop="openPlay(currentDeviceId, data.channel)">播放</el-button>
+          </template>
+        </el-tree>
+      </el-card>
       <el-card class="table-card" style="margin-top: 12px">
-        <el-table table-layout="auto" :data="channels" v-loading="channelLoading" stripe border>
+        <el-table table-layout="auto" :data="visibleChannels" v-loading="channelLoading" stripe border>
           <el-table-column label="缩略图" width="120" align="center">
             <template #default="{ row: ch }">
               <div class="thumb-cell" :class="{ 'thumb-cell--clickable': !!ch.thumb }">
@@ -161,6 +172,14 @@
             <template #default="{ row: ch }"><span class="mono">{{ ch.channelId }}</span></template>
           </el-table-column>
           <el-table-column prop="name" label="通道名称" min-width="160" show-overflow-tooltip />
+          <el-table-column label="保密属性" min-width="125">
+            <template #default="{ row: ch }">
+              <span>{{ secrecyText(ch.secrecy) }}</span>
+              <el-tooltip v-if="ch.gbSecrecy != null && ch.gbSecrecy !== ch.secrecy" :content="`设备上报：${secrecyText(ch.gbSecrecy)}`" placement="top">
+                <el-tag size="small" type="info">设备值不同</el-tag>
+              </el-tooltip>
+            </template>
+          </el-table-column>
           <el-table-column prop="manufacturer" label="厂家" width="100" show-overflow-tooltip />
           <el-table-column label="在线" width="80">
             <template #default="{ row: ch }">
@@ -180,11 +199,37 @@
             <template #default="{ row: ch }">
               <el-button link type="primary" @click="openPlay(currentDeviceId, ch)">播放</el-button>
               <el-button link type="primary" @click="onSnapChannel(ch)">抓图</el-button>
+              <el-button link type="primary" @click="onQueryChannel(ch)">查询信息</el-button>
             </template>
           </el-table-column>
         </el-table>
       </el-card>
     </div>
+
+    <el-dialog v-model="channelQueryVisible" title="通道实时查询" width="560px">
+      <div v-loading="channelQueryLoading">
+        <el-descriptions :column="1" border>
+          <el-descriptions-item label="通道编号">{{ channelQueryId }}</el-descriptions-item>
+          <el-descriptions-item label="名称">{{ channelInfo?.device_name ?? '—' }}</el-descriptions-item>
+          <el-descriptions-item label="厂商">{{ channelInfo?.manufacturer ?? '—' }}</el-descriptions-item>
+          <el-descriptions-item label="型号">{{ channelInfo?.model ?? '—' }}</el-descriptions-item>
+          <el-descriptions-item label="固件">{{ channelInfo?.firmware ?? '—' }}</el-descriptions-item>
+          <el-descriptions-item label="在线状态">{{ channelStatus?.online ?? '—' }}</el-descriptions-item>
+          <el-descriptions-item label="工作状态">{{ channelStatus?.status ?? '—' }}</el-descriptions-item>
+        </el-descriptions>
+        <p v-if="channelQueryError" role="alert">{{ channelQueryError }}</p>
+      </div>
+    </el-dialog>
+
+    <el-dialog v-model="rangeSyncVisible" title="筛选目录同步" width="600px">
+      <p>可按区域或设备编号、加入时间筛选；未匹配的已有目录项会保留。</p>
+      <el-input v-model="rangeSyncTarget" placeholder="区域或设备编号，留空查询本设备" clearable />
+      <GbDateTimeRange v-model="rangeSyncDates" />
+      <template #footer>
+        <el-button @click="rangeSyncVisible = false">取消</el-button>
+        <el-button type="primary" :loading="!!syncBusy" :disabled="!rangeSyncDates && !rangeSyncTarget.trim()" @click="onRangeSync">开始同步</el-button>
+      </template>
+    </el-dialog>
 
     <device-edit-dialog v-model="editVisible" :device="currentRow" @saved="loadData" />
 
@@ -200,31 +245,87 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, onUnmounted, reactive, ref } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { Plus, VideoCameraFilled } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   queryDevices,
   deleteDevice,
   sync,
+  syncCatalogRange,
+  type CatalogSyncResult,
   setGuard,
   resetGuard,
-  queryChannels,
+  queryDeviceTree,
+  queryCatalogRegions,
+  type CatalogRegion,
+  queryChannelLive,
+  type ChannelLiveQueryData,
   updateDeviceTransport,
   queryDeviceLatency,
   type DeviceLatency
 } from '@/api/device'
 import { captureSnap, listSnapshots, snapshotKey } from '@/api/live'
 import GbSearchForm from '@/components/GbSearchForm/index.vue'
+import GbDateTimeRange from '@/components/GbDateTimeRange/index.vue'
 import DeviceEditDialog from './EditDialog.vue'
 import SnapPreview from '@/components/SnapPreview/index.vue'
 import ChannelPlayDialog from '@/components/ChannelPlayDialog/index.vue'
+import { buildRegionTree } from './regionTree'
 
 const loading = ref(false)
 const guardPending = ref('')
 const channelLoading = ref(false)
+const syncBusy = ref('')
+const rangeSyncVisible = ref(false)
+const rangeSyncDevice = ref('')
+const rangeSyncDates = ref<[Date, Date] | null>(null)
+const rangeSyncTarget = ref('')
 const rows = ref<any[]>([])
 const channels = ref<any[]>([])
+const regions = ref<CatalogRegion[]>([])
+// Preserve legacy rows in storage, while keeping migrated region entries out
+// of the playable channel table.
+const visibleChannels = computed(() => {
+  const regionIds = new Set(regions.value.map((region) => region.regionId))
+  return channels.value.filter((channel) => {
+    const id = String(channel.channelId ?? '')
+    return id !== currentDeviceId.value && !regionIds.has(id) && !/^(?:\d{2}|\d{4}|\d{6}|\d{8})$/.test(id)
+  })
+})
+const regionTree = computed(() => buildRegionTree(regions.value, channels.value.filter((channel) => !/^(?:\d{2}|\d{4}|\d{6}|\d{8})$/.test(String(channel.channelId ?? ''))), currentDeviceId.value))
+const channelQueryVisible = ref(false)
+const channelQueryLoading = ref(false)
+const channelQueryId = ref('')
+const channelInfo = ref<ChannelLiveQueryData | null>(null)
+const channelStatus = ref<ChannelLiveQueryData | null>(null)
+const channelQueryError = ref('')
+let channelQueryGeneration = 0
+async function onQueryChannel(ch: any) {
+  const generation = ++channelQueryGeneration
+  const deviceId = currentDeviceId.value
+  channelQueryId.value = ch.channelId
+  channelInfo.value = null
+  channelStatus.value = null
+  channelQueryError.value = ''
+  channelQueryLoading.value = true
+  channelQueryVisible.value = true
+  const [info, status] = await Promise.allSettled([
+    queryChannelLive(deviceId, ch.channelId, 'info'),
+    queryChannelLive(deviceId, ch.channelId, 'status')
+  ])
+  if (generation !== channelQueryGeneration) return
+  if (info.status === 'fulfilled') channelInfo.value = info.value.data.data
+  if (status.status === 'fulfilled') channelStatus.value = status.value.data.data
+  const failed = [info.status === 'rejected' ? '信息' : '', status.status === 'rejected' ? '状态' : ''].filter(Boolean)
+  channelQueryError.value = failed.length ? `${failed.join('、')}查询失败，请检查设备在线状态与协议日志` : ''
+  channelQueryLoading.value = false
+}
+
+function secrecyText(value: number | null | undefined): string {
+  return value === 0 ? '不涉密' : value === 1 ? '涉密' : '未知'
+}
+
 const total = ref(0)
 const currentDeviceId = ref('')
 const currentRow = ref<any>({})
@@ -477,16 +578,23 @@ function resetQuery() {
  */
 async function showChannels(row: any) {
   currentDeviceId.value = row.deviceId ?? ''
+  const deviceId = currentDeviceId.value
+  regions.value = []
+  channels.value = []
+  void queryCatalogRegions(deviceId).then((res) => {
+    if (currentDeviceId.value === deviceId) regions.value = res.data ?? []
+  }).catch(() => {})
   channelLoading.value = true
   try {
-    const res = await queryChannels(row.deviceId ?? '', { page: 1, count: 500 })
+    const res = await queryDeviceTree(deviceId, {})
+    if (currentDeviceId.value !== deviceId) return
     channels.value = res.data?.list ?? []
     // 进二级页后铺上已保存的缩略图（一次批量请求，先显示占位再替换）
     void loadThumbs(channels.value)
   } catch {
-    channels.value = []
+    if (currentDeviceId.value === deviceId) channels.value = []
   } finally {
-    channelLoading.value = false
+    if (currentDeviceId.value === deviceId) channelLoading.value = false
   }
 }
 
@@ -560,9 +668,38 @@ function onEdit(row: any) {
   editVisible.value = true
 }
 
+function reportSync(result: CatalogSyncResult) {
+  if (result.syncState === 'done' && !result.error) {
+    ElMessage.success(`${result.mode === 'filtered' ? '筛选同步' : '目录同步'}完成：收到 ${result.receivedChannels} 个目录项`)
+  } else {
+    ElMessage.warning(result.error || result.message || '目录同步未完成')
+  }
+}
+
 async function onSync(row: any) {
-  await sync(row.deviceId ?? '')
-  ElMessage.success('同步请求已发送')
+  const deviceId = row.deviceId ?? ''
+  if (!deviceId || syncBusy.value) return
+  syncBusy.value = deviceId
+  try { reportSync((await sync(deviceId)).data) } finally { syncBusy.value = '' }
+}
+
+function openRangeSync(row: any) {
+  rangeSyncDevice.value = row.deviceId ?? ''
+  rangeSyncDates.value = null
+  rangeSyncTarget.value = ''
+  rangeSyncVisible.value = true
+}
+
+async function onRangeSync() {
+  const dates = rangeSyncDates.value
+  const target = rangeSyncTarget.value.trim()
+  if ((!dates && !target) || !rangeSyncDevice.value || syncBusy.value) return
+  syncBusy.value = rangeSyncDevice.value
+  try {
+    const result = await syncCatalogRange(rangeSyncDevice.value, dates?.[0].toISOString(), dates?.[1].toISOString(), target || undefined)
+    reportSync(result.data)
+    rangeSyncVisible.value = false
+  } finally { syncBusy.value = '' }
 }
 
 async function onGuard(row: any, action: 'SetGuard' | 'ResetGuard') {

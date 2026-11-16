@@ -59,6 +59,8 @@ services:
       # 两者不一致时，ZLM 可能把收流端口开在未映射的端口上 —— 现象是
       # "INVITE 200 OK 但一直等不到媒体"（后端启动时会核对并告警）。
       - "30000-30100:30000-30100/udp"
+      # TCP 主动推流同样使用该端口池；UDP 映射不会开放 TCP 端口。
+      - "30000-30100:30000-30100/tcp"
     extra_hosts:
       - "host.docker.internal:host-gateway"
 

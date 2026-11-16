@@ -889,6 +889,16 @@ impl ResponseRouter {
                 }
                 if matches!(
                     pt,
+                    PendingCmdType::DeviceInfo | PendingCmdType::DeviceStatus
+                ) {
+                    if let Some(expected) = req.expected_target.as_deref() {
+                        if extract_tag(body, "DeviceID") != Some(expected) {
+                            return None;
+                        }
+                    }
+                }
+                if matches!(
+                    pt,
                     PendingCmdType::DeviceControl | PendingCmdType::DeviceConfig
                 ) {
                     if let Some(expected) = req.expected_target.as_deref() {
@@ -1507,6 +1517,39 @@ mod response_router_tests {
             assert_eq!(cmd, Some(PendingCmdType::DeviceInfo));
         }
         assert_eq!(mgr.pending_count(), 0);
+    }
+    #[test]
+    fn channel_info_and_status_response_require_exact_target_and_source() {
+        for (name, kind) in [
+            ("DeviceInfo", PendingCmdType::DeviceInfo),
+            ("DeviceStatus", PendingCmdType::DeviceStatus),
+        ] {
+            let (mgr, router) = fixture();
+            let (_req, _rx) = mgr.register_with_receiver_for_target(
+                "parent",
+                42,
+                kind,
+                "query-42",
+                Some(5),
+                "channel",
+            );
+            let response = |target: &str| {
+                format!("<Response><CmdType>{name}</CmdType><SN>42</SN><DeviceID>{target}</DeviceID><Result>OK</Result></Response>")
+            };
+            for (source, target) in [
+                ("parent", "parent"),
+                ("parent", "other"),
+                ("other", "channel"),
+            ] {
+                assert!(router
+                    .route_message_response_with_device(&response(target), "msg", source)
+                    .is_none());
+                assert_eq!(mgr.pending_count(), 1);
+            }
+            assert!(router
+                .route_message_response_with_device(&response("channel"), "msg", "parent")
+                .is_some());
+        }
     }
 }
 

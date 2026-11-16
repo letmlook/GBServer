@@ -2,20 +2,146 @@ use super::message::{SipMessage, SipRequest, SipResponse};
 use super::method::SipMethod;
 use super::status::StatusCode;
 use anyhow::{anyhow, Result};
+use quick_xml::{events::Event, Reader};
 use std::collections::HashMap;
 
 pub struct Parser;
 
 impl Parser {
     pub fn parse(raw: &[u8]) -> Result<SipMessage> {
-        let text = String::from_utf8_lossy(raw);
+        let (text, transcoded) = Self::decode_xml_message(raw)?;
         let text = text.trim();
-
-        if text.starts_with("SIP/") {
-            Ok(SipMessage::Response(Self::parse_response(text)?))
+        let mut message = if text.starts_with("SIP/") {
+            SipMessage::Response(Self::parse_response(text)?)
         } else {
-            Ok(SipMessage::Request(Self::parse_request(text)?))
+            SipMessage::Request(Self::parse_request(text)?)
+        };
+        if transcoded {
+            let headers = match &mut message {
+                SipMessage::Request(req) => &mut req.headers,
+                SipMessage::Response(resp) => {
+                    for (name, value) in &mut resp.ordered_headers {
+                        if name == "content-type" || name == "c" {
+                            *value = Self::utf8_content_type(value);
+                        }
+                    }
+                    &mut resp.headers
+                }
+            };
+            for name in ["content-type", "c"] {
+                if let Some(value) = headers.get_mut(name) {
+                    *value = Self::utf8_content_type(value);
+                }
+            }
         }
+        Ok(message)
+    }
+
+    fn content_type_parts(value: &str) -> Vec<&str> {
+        let mut pieces = Vec::new();
+        let (mut start, mut quoted, mut escaped) = (0, false, false);
+        for (index, ch) in value.char_indices() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if quoted && ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if ch == '"' {
+                quoted = !quoted;
+            }
+            if ch == ';' && !quoted {
+                pieces.push(&value[start..index]);
+                start = index + 1;
+            }
+        }
+        pieces.push(&value[start..]);
+        pieces
+    }
+
+    fn utf8_content_type(value: &str) -> String {
+        Self::content_type_parts(value)
+            .into_iter()
+            .enumerate()
+            .map(|(index, part)| match part.split_once('=') {
+                Some((name, _)) if index > 0 && name.trim().eq_ignore_ascii_case("charset") => {
+                    " charset=UTF-8".to_owned()
+                }
+                _ => part.to_owned(),
+            })
+            .collect::<Vec<_>>()
+            .join(";")
+    }
+
+    fn decode_xml_message(raw: &[u8]) -> Result<(std::borrow::Cow<'_, str>, bool)> {
+        let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+            return Ok((String::from_utf8_lossy(raw), false));
+        };
+        let body = &raw[split + 4..];
+        if body.starts_with(&[0xef, 0xbb, 0xbf]) {
+            return Ok((String::from_utf8_lossy(raw), false));
+        }
+        let header = String::from_utf8_lossy(&raw[..split]);
+        let content_type = header
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .filter(|(name, _)| {
+                name.eq_ignore_ascii_case("content-type") || name.eq_ignore_ascii_case("c")
+            })
+            .map(|(_, value)| value.trim())
+            .last();
+        let header_label = content_type.and_then(|value| {
+            let parts = Self::content_type_parts(value);
+            let media = parts.first()?.trim().to_ascii_lowercase();
+            if media != "application/xml" && media != "text/xml" && !media.ends_with("+xml") {
+                return None;
+            }
+            parts
+                .into_iter()
+                .skip(1)
+                .filter_map(|part| part.split_once('='))
+                .find(|(name, _)| name.trim().eq_ignore_ascii_case("charset"))
+                .map(|(_, value)| value.trim().trim_matches('"').as_bytes().to_vec())
+        });
+        let mut reader = Reader::from_reader(body);
+        let mut buf = Vec::new();
+        let declaration_label = match reader.read_event_into(&mut buf) {
+            Ok(Event::Decl(decl)) => match decl.encoding() {
+                Some(Ok(label)) => Some(label.into_owned()),
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some(label) = header_label.or_else(|| declaration_label.clone()) else {
+            return Ok((String::from_utf8_lossy(raw), false));
+        };
+        let encoding = if label.eq_ignore_ascii_case(b"gb2312")
+            || label.eq_ignore_ascii_case(b"gbk")
+            || label.eq_ignore_ascii_case(b"gb_2312-80")
+        {
+            encoding_rs::GBK
+        } else if label.eq_ignore_ascii_case(b"gb18030") {
+            encoding_rs::GB18030
+        } else {
+            return Ok((String::from_utf8_lossy(raw), false));
+        };
+        let decoded = encoding
+            .decode_without_bom_handling_and_without_replacement(body)
+            .ok_or_else(|| anyhow!("invalid declared XML encoding"))?;
+        let mut decoded = decoded.into_owned();
+        if let Some(end) = decoded.find("?>") {
+            let declaration = &decoded[..end];
+            if let Some(decl_label) = declaration_label {
+                if let Some(pos) = declaration.rfind(std::str::from_utf8(&decl_label)?) {
+                    decoded.replace_range(pos..pos + decl_label.len(), "UTF-8");
+                }
+            }
+        }
+        let mut text = String::from_utf8_lossy(&raw[..split + 4]).into_owned();
+        text.push_str(&decoded);
+        Ok((std::borrow::Cow::Owned(text), true))
     }
 
     pub fn parse_request(text: &str) -> Result<SipRequest> {
@@ -775,5 +901,88 @@ mod recovery_header_tests {
             response.headers.get("record-route").unwrap(),
             "\"edge, west\" <sip:second.example;lr>"
         );
+    }
+}
+
+#[cfg(test)]
+mod charset_tests {
+    use super::{Parser, SipMessage};
+
+    #[test]
+    fn gb2312_catalog_body_decodes_without_changing_wire_length() {
+        let mut body = b"<?xml version=\"1.0\" encoding=\"GB2312\"?><Response><CmdType>Catalog</CmdType><Name>".to_vec();
+        body.extend_from_slice(&[0xd6, 0xd0, 0xce, 0xc4]);
+        body.extend_from_slice(b"</Name></Response>");
+        let mut raw = format!("MESSAGE sip:server@example SIP/2.0\r\nContent-Type: Application/MANSCDP+xml; charset=GB2312; x=\"a;charset=other\"\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+        raw.extend_from_slice(&body);
+        let SipMessage::Request(req) = Parser::parse(&raw).unwrap() else {
+            panic!("expected request")
+        };
+        assert!(req.body.as_ref().unwrap().contains("<Name>中文</Name>"));
+        assert!(req.body.as_ref().unwrap().contains("encoding=\"UTF-8\""));
+        assert_eq!(
+            req.header("content-type").unwrap(),
+            "Application/MANSCDP+xml; charset=UTF-8; x=\"a;charset=other\""
+        );
+        assert!(req.to_string().contains("charset=UTF-8"));
+        assert_eq!(
+            req.header("content-length").unwrap(),
+            &body.len().to_string()
+        );
+    }
+
+    #[test]
+    fn malformed_declared_gbk_is_rejected_and_unlabelled_bytes_keep_legacy_behavior() {
+        let mut malformed = b"MESSAGE sip:s@example SIP/2.0\r\nContent-Length: 0\r\n\r\n<?xml version=\"1.0\" encoding=\"GBK\"?><Name>".to_vec();
+        malformed.push(0xff);
+        malformed.extend_from_slice(b"</Name>");
+        assert!(Parser::parse(&malformed).is_err());
+        let legacy = b"MESSAGE sip:s@example SIP/2.0\r\n\r\n\xff";
+        let SipMessage::Request(req) = Parser::parse(legacy).unwrap() else {
+            panic!("expected request")
+        };
+        assert_eq!(req.body.as_deref(), Some("\u{fffd}"));
+    }
+
+    #[test]
+    fn gb18030_response_and_utf8_request_are_decoded_correctly() {
+        let xml =
+            "<?xml version='1.0' encoding='gb18030'?><Response><Name>中文😀</Name></Response>";
+        let (body, _, errors) = encoding_rs::GB18030.encode(xml);
+        assert!(!errors);
+        let mut wire =
+            format!("SIP/2.0 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+        wire.extend_from_slice(&body);
+        let SipMessage::Response(response) = Parser::parse(&wire).unwrap() else {
+            panic!("expected response")
+        };
+        let body = response.body.unwrap();
+        assert!(body.contains("encoding='UTF-8'"));
+        assert!(body.contains("<Name>中文😀</Name>"));
+        let utf8 = "MESSAGE sip:s@example SIP/2.0\r\n\r\n<?xml version='1.0' encoding='UTF-8'?><Name>中文</Name>";
+        let SipMessage::Request(request) = Parser::parse(utf8.as_bytes()).unwrap() else {
+            panic!("expected request")
+        };
+        assert!(request.body.unwrap().contains("<Name>中文</Name>"));
+    }
+
+    #[test]
+    fn xml_content_type_charset_without_declaration_and_conflicting_declaration() {
+        let mut raw = b"MESSAGE sip:s@example SIP/2.0\r\nContent-Type: Application/MANSCDP+xml; charset=GBK\r\n\r\n<Name>".to_vec();
+        raw.extend_from_slice(&[0xd6, 0xd0, 0xce, 0xc4]);
+        raw.extend_from_slice(b"</Name>");
+        let SipMessage::Request(req) = Parser::parse(&raw).unwrap() else {
+            panic!("expected request")
+        };
+        assert_eq!(req.body.as_deref(), Some("<Name>中文</Name>"));
+        assert_eq!(
+            req.header("content-type").unwrap(),
+            "Application/MANSCDP+xml; charset=UTF-8"
+        );
+        let conflict = "MESSAGE sip:s@example SIP/2.0\r\nContent-Type: Application/MANSCDP+xml; charset=UTF-8\r\n\r\n<?xml version='1.0' encoding='GBK'?><Name>中文</Name>";
+        let SipMessage::Request(req) = Parser::parse(conflict.as_bytes()).unwrap() else {
+            panic!("expected request")
+        };
+        assert!(req.body.unwrap().contains("<Name>中文</Name>"));
     }
 }

@@ -321,6 +321,80 @@ pub fn parse_media_port(sdp: &str) -> Option<u16> {
     None
 }
 
+/// TCP-passive video destination. Media-level connection overrides session-level;
+/// older devices without a connection field fall back to their signaling address.
+pub fn parse_passive_video_target(
+    sdp: &str,
+    signaling_host: Option<&str>,
+) -> Result<(String, u16), &'static str> {
+    fn host(value: &str) -> Result<&str, &'static str> {
+        let parts: Vec<_> = value.split_whitespace().collect();
+        if parts.len() != 3 || parts[0] != "IN" || parts[1] != "IP4" {
+            return Err("unsupported SDP connection address");
+        }
+        let name = parts[2];
+        if let Ok(ip) = name.parse::<std::net::Ipv4Addr>() {
+            if ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast() {
+                return Err("invalid SDP connection address");
+            }
+        } else if name.len() > 253
+            || name.is_empty()
+            || name.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            || !name.trim_end_matches('.').split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+        {
+            return Err("invalid SDP connection address");
+        }
+        Ok(name)
+    }
+    let mut session_connection = None;
+    let mut media_connection = None;
+    let mut in_media = false;
+    let mut in_video = false;
+    let mut port = None;
+    for line in sdp.lines().map(str::trim) {
+        if let Some(description) = line.strip_prefix("m=") {
+            if in_video {
+                break;
+            }
+            in_media = true;
+            let mut parts = description.split_whitespace();
+            in_video = parts.next() == Some("video");
+            if in_video {
+                let value = parts
+                    .next()
+                    .and_then(|s| s.parse::<u16>().ok())
+                    .filter(|p| *p != 0)
+                    .ok_or("invalid video media port")?;
+                if parts.next() != Some("TCP/RTP/AVP") {
+                    return Err("unsupported video transport");
+                }
+                port = Some(value);
+            }
+        } else if let Some(connection) = line.strip_prefix("c=") {
+            if in_video {
+                media_connection = Some(connection);
+            } else if !in_media {
+                session_connection = Some(connection);
+            }
+        }
+    }
+    let port = port.ok_or("missing video media")?;
+    let address = if let Some(connection) = media_connection.or(session_connection) {
+        host(connection)?
+    } else {
+        let fallback = signaling_host.ok_or("missing SDP and signaling address")?;
+        host(&format!("IN IP4 {fallback}"))?;
+        fallback
+    };
+    Ok((address.to_string(), port))
+}
+
 /// 媒体已到达 ZLM 后，SDP 端口差异仅用于诊断，不能触发二次 RTP 连接。
 pub fn media_ready_sdp_port_mismatch(sdp: Option<&str>, zlm_port: u16) -> Option<u16> {
     sdp.and_then(parse_media_port)
@@ -330,6 +404,19 @@ pub fn media_ready_sdp_port_mismatch(sdp: Option<&str>, zlm_port: u16) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn passive_video_target_uses_video_scope_and_validates_endpoint() {
+        let sdp = "v=0\r\nc=IN IP4 192.0.2.10\r\nm=audio 4000 RTP/AVP 8\r\nc=IN IP4 192.0.2.20\r\nm=video 5000 TCP/RTP/AVP 96\r\nc=IN IP4 192.0.2.30\r\n";
+        assert_eq!(parse_passive_video_target(sdp, Some("192.0.2.40")), Ok(("192.0.2.30".into(), 5000)));
+        assert_eq!(parse_passive_video_target("c=IN IP4 192.0.2.10\r\nm=video 5000 TCP/RTP/AVP 96\r\n", None), Ok(("192.0.2.10".into(), 5000)));
+        assert_eq!(parse_passive_video_target("m=video 5000 TCP/RTP/AVP 96\r\n", Some("192.0.2.40")), Ok(("192.0.2.40".into(), 5000)));
+        assert_eq!(parse_passive_video_target("c=IN IP4 camera.example\r\nm=video 5000 TCP/RTP/AVP 96\r\nm=audio 4000 RTP/AVP 8\r\nc=IN IP4 192.0.2.20\r\n", None), Ok(("camera.example".into(), 5000)));
+        assert!(parse_passive_video_target("m=video 5000 TCP/RTP/AVP 96\r\n", None).is_err());
+        for sdp in ["m=video 0 TCP/RTP/AVP 96\r\n", "m=video 5000 RTP/AVP 96\r\n", "m=audio 4000 RTP/AVP 8\r\n", "c=IN IP4 0.0.0.0\r\nm=video 5000 TCP/RTP/AVP 96\r\n", "c=IN IP4 192.0.2.10\r\nm=video 5000 TCP/RTP/AVP 96\r\nc=IN IP6 ::1\r\n"] {
+            assert!(parse_passive_video_target(sdp, Some("192.0.2.40")).is_err(), "{sdp}");
+        }
+    }
 
     #[test]
     fn test_play_sdp() {
@@ -550,5 +637,36 @@ mod tests {
             None
         );
         assert_eq!(super::media_ready_sdp_port_mismatch(None, 30066), None);
+    }
+}
+
+/// Build a live offer using the media transport rather than SIP signalling transport.
+pub fn live_sdp_for_mode(ip: &str, port: u16, ssrc: &str, mode: &str) -> String {
+    let builder = SdpBuilder::new(ip, port, StreamType::Play, ssrc);
+    match mode.to_ascii_uppercase().as_str() {
+        "TCP" | "TCP-ACTIVE" => builder
+            .transport(TransportMode::Tcp)
+            .setup(SdpSetup::Passive)
+            .build(),
+        "TCP-PASSIVE" => builder
+            .transport(TransportMode::Tcp)
+            .setup(SdpSetup::Active)
+            .build(),
+        _ => builder.build(),
+    }
+}
+
+#[cfg(test)]
+mod live_transport_tests {
+    use super::*;
+    #[test]
+    fn live_media_modes_produce_matching_sdp() {
+        let udp = live_sdp_for_mode("127.0.0.1", 30000, "0000000001", "UDP");
+        assert!(udp.contains("m=video 30000 RTP/AVP 96"));
+        let active = live_sdp_for_mode("127.0.0.1", 30000, "0000000001", "TCP-ACTIVE");
+        assert!(active.contains("m=video 30000 TCP/RTP/AVP 96"));
+        assert!(active.contains("a=setup:passive"));
+        let passive = live_sdp_for_mode("127.0.0.1", 30000, "0000000001", "TCP-PASSIVE");
+        assert!(passive.contains("a=setup:active"));
     }
 }

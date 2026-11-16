@@ -1,5 +1,6 @@
 pub mod alarm;
 pub mod audit_log;
+pub mod catalog_region;
 pub mod cloud_record;
 pub mod common_channel;
 pub mod device;

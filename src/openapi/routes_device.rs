@@ -62,6 +62,7 @@ pub fn routes() -> DocumentedRoutes {
     acc.add(routes!(crate::handlers::device_control::device_teleboot));
     acc.add(routes!(crate::handlers::device_control::subscribe_catalog));
     acc.add(routes!(crate::handlers::device_query::channel_raw));
+    acc.add(routes!(crate::handlers::device_query::channel_live_query));
     acc.add(routes!(crate::handlers::device_query::device_alarm_query));
     acc.add(routes!(crate::handlers::device_query::device_config_query));
     acc.add(routes!(crate::handlers::device_query::device_info));
@@ -87,6 +88,8 @@ pub fn routes() -> DocumentedRoutes {
     acc.add(routes!(crate::handlers::device_stub::device_delete));
     acc.add(routes!(crate::handlers::device_stub::device_one));
     acc.add(routes!(crate::handlers::device_stub::device_sync));
+    acc.add(routes!(crate::handlers::device_stub::device_sync_range));
+    acc.add(routes!(crate::handlers::device_stub::device_catalog_regions));
     acc.add(routes!(crate::handlers::device_stub::device_transport));
     acc.add(routes!(crate::handlers::device_stub::device_tree));
     acc.add(routes!(crate::handlers::device_stub::device_update));

@@ -196,6 +196,25 @@ impl DeviceCommander {
         )
     }
 
+    /// Register a channel query against its owning SIP device and exact target.
+    pub fn register_channel_query_with_receiver(
+        &self,
+        device_id: &str,
+        target_id: &str,
+        sn: u32,
+        cmd_type: PendingCmdType,
+    ) -> (PendingRequest, tokio::sync::oneshot::Receiver<String>) {
+        let call_id = format!("channel_{device_id}_{sn}");
+        self.pending.register_with_receiver_for_target(
+            device_id,
+            sn,
+            cmd_type,
+            &call_id,
+            Some(30),
+            target_id,
+        )
+    }
+
     /// 注册 DeviceConfig 查询并保留 receiver
     pub fn register_device_config_with_receiver(
         &self,

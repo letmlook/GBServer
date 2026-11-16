@@ -60,7 +60,9 @@ pub(crate) async fn sqlite_pool_with_schema() -> db::Pool {
             )
         });
     }
-    db::Pool::Sqlite(pool)
+    let result = db::Pool::Sqlite(pool);
+    db::catalog_region::ensure_table(&result).await.expect("catalog region table");
+    result
 }
 
 /// 最小可用 `AppConfig`（只填充测试关心的字段，其余为默认）

@@ -1,4 +1,4 @@
-use crate::db::device::{DeviceChannel, DEVICE_CHANNEL_SELECT_COLUMNS};
+use crate::db::device::{DeviceChannel, DEVICE_CHANNEL_SELECT_COLUMNS, NOT_CATALOG_REGION};
 use crate::db::Pool;
 
 pub async fn get_by_id(pool: &Pool, id: i64) -> sqlx::Result<Option<DeviceChannel>> {
@@ -7,7 +7,7 @@ pub async fn get_by_id(pool: &Pool, id: i64) -> sqlx::Result<Option<DeviceChanne
     // `dialect::current()` —— 后者在直接构造 `Pool::Postgres(..)` 的测试里仍是
     // 默认值（sqlite），走错分支就会把 `?` 发给 postgres → `syntax error`。
     let sql = pool
-        .sql("SELECT {} FROM gb_device_channel WHERE id = ?")
+        .sql(&format!("SELECT {{}} FROM gb_device_channel WHERE id = ? AND {NOT_CATALOG_REGION}"))
         .replace("{}", DEVICE_CHANNEL_SELECT_COLUMNS);
     return crate::dispatch!(pool, |p| {
         sqlx::query_as::<_, DeviceChannel>(&sql)
@@ -71,7 +71,7 @@ pub async fn update(
                channel_type = COALESCE(?, channel_type), \
                update_time = ? \
                WHERE id = ?";
-    let stmt = format!("UPDATE gb_device_channel SET {}", set);
+    let stmt = format!("UPDATE gb_device_channel SET {} AND {}", set, NOT_CATALOG_REGION);
     let sql = pool.sql(&stmt).into_owned();
     let r = crate::dispatch_exec!(pool, |p| {
         sqlx::query(&sql)
@@ -97,7 +97,7 @@ pub async fn update(
 pub async fn reset(pool: &Pool, id: i64, now: &str) -> sqlx::Result<u64> {
     let r = if pool.dialect().is_mysql() {
         let sql = pool
-            .sql("UPDATE gb_device_channel SET sub_count = 0, update_time = ? WHERE id = ?")
+            .sql(&format!("UPDATE gb_device_channel SET sub_count = 0, update_time = ? WHERE id = ? AND {NOT_CATALOG_REGION}"))
             .into_owned();
 
         crate::dispatch_exec!(pool, |p| {
@@ -105,7 +105,7 @@ pub async fn reset(pool: &Pool, id: i64, now: &str) -> sqlx::Result<u64> {
         })?
     } else if pool.dialect().is_postgres() {
         let sql = pool
-            .sql("UPDATE gb_device_channel SET sub_count = 0, update_time = $1 WHERE id = $2")
+            .sql(&format!("UPDATE gb_device_channel SET sub_count = 0, update_time = $1 WHERE id = $2 AND {NOT_CATALOG_REGION}"))
             .into_owned();
 
         crate::dispatch_exec!(pool, |p| {
@@ -113,7 +113,7 @@ pub async fn reset(pool: &Pool, id: i64, now: &str) -> sqlx::Result<u64> {
         })?
     } else {
         let sql = pool
-            .sql("UPDATE gb_device_channel SET sub_count = 0, update_time = ? WHERE id = ?")
+            .sql(&format!("UPDATE gb_device_channel SET sub_count = 0, update_time = ? WHERE id = ? AND {NOT_CATALOG_REGION}"))
             .into_owned();
 
         crate::dispatch_exec!(pool, |p| {
@@ -233,7 +233,7 @@ pub async fn get_unusual_civilcode(
 ) -> sqlx::Result<Vec<DeviceChannel>> {
     let offset = crate::pagination::offset(page, count);
     let sql = pool
-        .sql("SELECT {} FROM gb_device_channel WHERE civil_code IS NULL OR civil_code = '' ORDER BY id LIMIT ? OFFSET ?")
+        .sql(&format!("SELECT {{}} FROM gb_device_channel WHERE (civil_code IS NULL OR civil_code = '') AND {NOT_CATALOG_REGION} ORDER BY id LIMIT ? OFFSET ?"))
         .replace("{}", DEVICE_CHANNEL_SELECT_COLUMNS);
     return crate::dispatch!(pool, |p| {
         sqlx::query_as::<_, DeviceChannel>(&sql)
@@ -245,7 +245,7 @@ pub async fn get_unusual_civilcode(
 
 pub async fn count_unusual_civilcode(pool: &Pool) -> sqlx::Result<i64> {
     let sql = pool
-        .sql("SELECT COUNT(*) FROM gb_device_channel WHERE civil_code IS NULL OR civil_code = ''")
+        .sql(&format!("SELECT COUNT(*) FROM gb_device_channel WHERE (civil_code IS NULL OR civil_code = '') AND {NOT_CATALOG_REGION}"))
         .into_owned();
     return crate::dispatch!(pool, |p| {
         sqlx::query_scalar::<_, i64>(&sql).fetch_one(p)
@@ -257,10 +257,7 @@ pub async fn count_unusual_civilcode(pool: &Pool) -> sqlx::Result<i64> {
 /// 供 `/api/region/sync` 按行政区划补齐区域表使用。
 pub async fn list_distinct_civil_codes(pool: &Pool) -> sqlx::Result<Vec<String>> {
     let sql = pool
-        .sql(
-            "SELECT DISTINCT civil_code FROM gb_device_channel \
-         WHERE civil_code IS NOT NULL AND civil_code <> '' ORDER BY civil_code",
-        )
+        .sql(&format!("SELECT DISTINCT civil_code FROM gb_device_channel WHERE civil_code IS NOT NULL AND civil_code <> '' AND {NOT_CATALOG_REGION} ORDER BY civil_code"))
         .into_owned();
     return crate::dispatch!(pool, |p| {
         sqlx::query_scalar::<_, String>(&sql).fetch_all(p)
@@ -274,7 +271,7 @@ pub async fn get_unusual_parent(
 ) -> sqlx::Result<Vec<DeviceChannel>> {
     let offset = crate::pagination::offset(page, count);
     let sql = pool
-        .sql("SELECT {} FROM gb_device_channel WHERE parent_id IS NULL OR parent_id = '0' ORDER BY id LIMIT ? OFFSET ?")
+        .sql(&format!("SELECT {{}} FROM gb_device_channel WHERE (parent_id IS NULL OR parent_id = '0') AND {NOT_CATALOG_REGION} ORDER BY id LIMIT ? OFFSET ?"))
         .replace("{}", DEVICE_CHANNEL_SELECT_COLUMNS);
     return crate::dispatch!(pool, |p| {
         sqlx::query_as::<_, DeviceChannel>(&sql)
@@ -286,7 +283,7 @@ pub async fn get_unusual_parent(
 
 pub async fn count_unusual_parent(pool: &Pool) -> sqlx::Result<i64> {
     let sql = pool
-        .sql("SELECT COUNT(*) FROM gb_device_channel WHERE parent_id IS NULL OR parent_id = '0'")
+        .sql(&format!("SELECT COUNT(*) FROM gb_device_channel WHERE (parent_id IS NULL OR parent_id = '0') AND {NOT_CATALOG_REGION}"))
         .into_owned();
     return crate::dispatch!(pool, |p| {
         sqlx::query_scalar::<_, i64>(&sql).fetch_one(p)
@@ -295,7 +292,7 @@ pub async fn count_unusual_parent(pool: &Pool) -> sqlx::Result<i64> {
 
 pub async fn clear_unusual_civilcode(pool: &Pool, id: i64) -> sqlx::Result<u64> {
     let sql = pool
-        .sql("UPDATE gb_device_channel SET civil_code = NULL WHERE id = ?")
+        .sql(&format!("UPDATE gb_device_channel SET civil_code = NULL WHERE id = ? AND {NOT_CATALOG_REGION}"))
         .into_owned();
     let r = crate::dispatch_exec!(pool, |p| { sqlx::query(&sql).bind(id).execute(p) })?;
     Ok(r.rows_affected())
@@ -303,7 +300,7 @@ pub async fn clear_unusual_civilcode(pool: &Pool, id: i64) -> sqlx::Result<u64> 
 
 pub async fn clear_unusual_parent(pool: &Pool, id: i64) -> sqlx::Result<u64> {
     let sql = pool
-        .sql("UPDATE gb_device_channel SET parent_id = '0' WHERE id = ?")
+        .sql(&format!("UPDATE gb_device_channel SET parent_id = '0' WHERE id = ? AND {NOT_CATALOG_REGION}"))
         .into_owned();
     let r = crate::dispatch_exec!(pool, |p| { sqlx::query(&sql).bind(id).execute(p) })?;
     Ok(r.rows_affected())
@@ -320,7 +317,7 @@ pub async fn get_parent_channels(
     let offset = crate::pagination::offset(page, count);
     let cols = DEVICE_CHANNEL_SELECT_COLUMNS;
     let sql = pool
-        .sql("SELECT {} FROM gb_device_channel WHERE parent_id IS NOT NULL AND parent_id != '0' ORDER BY id LIMIT ? OFFSET ?")
+        .sql(&format!("SELECT {{}} FROM gb_device_channel WHERE parent_id IS NOT NULL AND parent_id != '0' AND {NOT_CATALOG_REGION} ORDER BY id LIMIT ? OFFSET ?"))
         .replace("{}", cols);
     return crate::dispatch!(pool, |p| {
         sqlx::query_as::<_, DeviceChannel>(&sql)
@@ -336,9 +333,7 @@ pub async fn count_parent_channels(
     _online: Option<bool>,
     _channel_type: Option<i32>,
 ) -> sqlx::Result<i64> {
-    let sql = pool.sql(
-        "SELECT COUNT(*) FROM gb_device_channel WHERE parent_id IS NOT NULL AND parent_id != '0'",
-    )
+    let sql = pool.sql(&format!("SELECT COUNT(*) FROM gb_device_channel WHERE parent_id IS NOT NULL AND parent_id != '0' AND {NOT_CATALOG_REGION}"))
     .into_owned();
     return crate::dispatch!(pool, |p| {
         sqlx::query_scalar::<_, i64>(&sql).fetch_one(p)
@@ -352,7 +347,7 @@ pub async fn update_civil_code(
     now: &str,
 ) -> sqlx::Result<u64> {
     let sql = pool
-        .sql("UPDATE gb_device_channel SET civil_code = ?, update_time = ? WHERE id = ?")
+        .sql(&format!("UPDATE gb_device_channel SET civil_code = ?, update_time = ? WHERE id = ? AND {NOT_CATALOG_REGION}"))
         .into_owned();
     let r = crate::dispatch_exec!(pool, |p| {
         sqlx::query(&sql)
@@ -367,7 +362,7 @@ pub async fn update_civil_code(
 pub async fn clear_civil_code(pool: &Pool, id: i64, now: &str) -> sqlx::Result<u64> {
     let r = if pool.dialect().is_mysql() {
         let sql = pool
-            .sql("UPDATE gb_device_channel SET civil_code = NULL, update_time = ? WHERE id = ?")
+            .sql(&format!("UPDATE gb_device_channel SET civil_code = NULL, update_time = ? WHERE id = ? AND {NOT_CATALOG_REGION}"))
             .into_owned();
 
         crate::dispatch_exec!(pool, |p| {
@@ -375,7 +370,7 @@ pub async fn clear_civil_code(pool: &Pool, id: i64, now: &str) -> sqlx::Result<u
         })?
     } else if pool.dialect().is_postgres() {
         let sql = pool
-            .sql("UPDATE gb_device_channel SET civil_code = NULL, update_time = $1 WHERE id = $2")
+            .sql(&format!("UPDATE gb_device_channel SET civil_code = NULL, update_time = $1 WHERE id = $2 AND {NOT_CATALOG_REGION}"))
             .into_owned();
 
         crate::dispatch_exec!(pool, |p| {
@@ -383,7 +378,7 @@ pub async fn clear_civil_code(pool: &Pool, id: i64, now: &str) -> sqlx::Result<u
         })?
     } else {
         let sql = pool
-            .sql("UPDATE gb_device_channel SET civil_code = NULL, update_time = ? WHERE id = ?")
+            .sql(&format!("UPDATE gb_device_channel SET civil_code = NULL, update_time = ? WHERE id = ? AND {NOT_CATALOG_REGION}"))
             .into_owned();
 
         crate::dispatch_exec!(pool, |p| {
@@ -400,7 +395,7 @@ pub async fn update_device_civil_code(
     now: &str,
 ) -> sqlx::Result<u64> {
     let sql = pool
-        .sql("UPDATE gb_device_channel SET civil_code = ?, update_time = ? WHERE device_id = ?")
+        .sql(&format!("UPDATE gb_device_channel SET civil_code = ?, update_time = ? WHERE device_id = ? AND {NOT_CATALOG_REGION}"))
         .into_owned();
     let r = crate::dispatch_exec!(pool, |p| {
         sqlx::query(&sql)
@@ -414,7 +409,7 @@ pub async fn update_device_civil_code(
 
 pub async fn clear_device_civil_code(pool: &Pool, device_id: &str, now: &str) -> sqlx::Result<u64> {
     let sql = pool
-        .sql("UPDATE gb_device_channel SET civil_code = NULL, update_time = ? WHERE device_id = ?")
+        .sql(&format!("UPDATE gb_device_channel SET civil_code = NULL, update_time = ? WHERE device_id = ? AND {NOT_CATALOG_REGION}"))
         .into_owned();
     let r = crate::dispatch_exec!(pool, |p| {
         sqlx::query(&sql).bind(now).bind(device_id).execute(p)
@@ -429,7 +424,7 @@ pub async fn update_group(
     business_group: &str,
     now: &str,
 ) -> sqlx::Result<u64> {
-    let sql = pool.sql("UPDATE gb_device_channel SET parent_id = ?, business_group_id = ?, update_time = ? WHERE id = ?").into_owned();
+    let sql = pool.sql(&format!("UPDATE gb_device_channel SET parent_id = ?, business_group_id = ?, update_time = ? WHERE id = ? AND {NOT_CATALOG_REGION}")).into_owned();
     let r = crate::dispatch_exec!(pool, |p| {
         sqlx::query(&sql)
             .bind(parent_id)
@@ -442,7 +437,7 @@ pub async fn update_group(
 }
 
 pub async fn clear_group(pool: &Pool, id: i64, now: &str) -> sqlx::Result<u64> {
-    let sql = pool.sql("UPDATE gb_device_channel SET parent_id = '0', business_group_id = NULL, update_time = ? WHERE id = ?").into_owned();
+    let sql = pool.sql(&format!("UPDATE gb_device_channel SET parent_id = '0', business_group_id = NULL, update_time = ? WHERE id = ? AND {NOT_CATALOG_REGION}")).into_owned();
     let r = crate::dispatch_exec!(pool, |p| {
         sqlx::query(&sql).bind(now).bind(id).execute(p)
     })?;
@@ -456,7 +451,7 @@ pub async fn update_device_group(
     business_group: &str,
     now: &str,
 ) -> sqlx::Result<u64> {
-    let sql = pool.sql("UPDATE gb_device_channel SET parent_id = ?, business_group_id = ?, update_time = ? WHERE device_id = ?").into_owned();
+    let sql = pool.sql(&format!("UPDATE gb_device_channel SET parent_id = ?, business_group_id = ?, update_time = ? WHERE device_id = ? AND {NOT_CATALOG_REGION}")).into_owned();
     let r = crate::dispatch_exec!(pool, |p| {
         sqlx::query(&sql)
             .bind(parent_id)
@@ -469,7 +464,7 @@ pub async fn update_device_group(
 }
 
 pub async fn clear_device_group(pool: &Pool, device_id: &str, now: &str) -> sqlx::Result<u64> {
-    let sql = pool.sql("UPDATE gb_device_channel SET parent_id = '0', business_group_id = NULL, update_time = ? WHERE device_id = ?").into_owned();
+    let sql = pool.sql(&format!("UPDATE gb_device_channel SET parent_id = '0', business_group_id = NULL, update_time = ? WHERE device_id = ? AND {NOT_CATALOG_REGION}")).into_owned();
     let r = crate::dispatch_exec!(pool, |p| {
         sqlx::query(&sql).bind(now).bind(device_id).execute(p)
     })?;
@@ -482,28 +477,8 @@ pub async fn get_channels_for_map(
     _online: Option<bool>,
     _channel_type: Option<i32>,
 ) -> sqlx::Result<Vec<DeviceChannel>> {
-    if pool.dialect().is_mysql() {
-        return crate::dispatch!(pool, |p| {
-            sqlx::query_as::<_, DeviceChannel>(
-                &format!("SELECT {} FROM gb_device_channel WHERE longitude IS NOT NULL AND latitude IS NOT NULL ORDER BY id LIMIT 1000", DEVICE_CHANNEL_SELECT_COLUMNS),
-            )
-            .fetch_all(p)
-        });
-    } else if pool.dialect().is_postgres() {
-        return crate::dispatch!(pool, |p| {
-            sqlx::query_as::<_, DeviceChannel>(
-                &format!("SELECT {} FROM gb_device_channel WHERE longitude IS NOT NULL AND latitude IS NOT NULL ORDER BY id LIMIT 1000", DEVICE_CHANNEL_SELECT_COLUMNS),
-            )
-            .fetch_all(p)
-        });
-    } else {
-        return crate::dispatch!(pool, |p| {
-            sqlx::query_as::<_, DeviceChannel>(
-                &format!("SELECT {} FROM gb_device_channel WHERE longitude IS NOT NULL AND latitude IS NOT NULL ORDER BY id LIMIT 1000", DEVICE_CHANNEL_SELECT_COLUMNS),
-            )
-            .fetch_all(p)
-        });
-    }
+    let sql = format!("SELECT {} FROM gb_device_channel WHERE longitude IS NOT NULL AND latitude IS NOT NULL AND {NOT_CATALOG_REGION} ORDER BY id LIMIT 1000", DEVICE_CHANNEL_SELECT_COLUMNS);
+    crate::dispatch!(pool, |p| { sqlx::query_as::<_, DeviceChannel>(&sql).fetch_all(p) })
 }
 
 pub async fn update_map_level(pool: &Pool, channel_ids: &[i64], level: i32) -> sqlx::Result<u64> {
@@ -528,7 +503,7 @@ pub async fn update_map_level(pool: &Pool, channel_ids: &[i64], level: i32) -> s
         })
         .collect();
     let sql = pool
-        .sql("UPDATE gb_device_channel SET map_level = ?, update_time = ? WHERE id IN ({})")
+        .sql(&format!("UPDATE gb_device_channel SET map_level = ?, update_time = ? WHERE id IN ({{}}) AND {NOT_CATALOG_REGION}"))
         .replace("{}", &placeholders.join(","));
     let r = crate::dispatch_exec!(pool, |p| {
         let mut q = sqlx::query(&sql).bind(level).bind(&now);
@@ -543,7 +518,7 @@ pub async fn update_map_level(pool: &Pool, channel_ids: &[i64], level: i32) -> s
 pub async fn reset_map_level(pool: &Pool) -> sqlx::Result<u64> {
     let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let sql = pool
-        .sql("UPDATE gb_device_channel SET map_level = 0, update_time = ?")
+        .sql(&format!("UPDATE gb_device_channel SET map_level = 0, update_time = ? WHERE {NOT_CATALOG_REGION}"))
         .into_owned();
     let r = crate::dispatch_exec!(pool, |p| { sqlx::query(&sql).bind(&now).execute(p) })?;
     Ok(r.rows_affected())
