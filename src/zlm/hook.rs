@@ -1068,27 +1068,26 @@ async fn decide_idle_stream(state: &AppState, data: &StreamNoneReaderData) -> Id
 /// * **关闭 ZLM 收流端口**（`closeRtpServer`）：`close=true` 只让 ZLM 释放
 ///   media source，`openRtpServer` 开的那个 UDP/TCP 收流端口仍在监听，
 ///   不关就会一直占着端口和线程。
-async fn close_idle_stream(
-    state: &AppState,
-    data: &StreamNoneReaderData,
-    decision: &IdleStreamDecision,
-) {
+async fn close_idle_stream(state: &AppState, decision: &IdleStreamDecision, call_id: &str) -> bool {
     let (Some(device_id), Some(channel_id)) = (
         decision.device_id.as_deref(),
         decision.channel_id.as_deref(),
     ) else {
-        return;
+        return false;
     };
 
     if let Some(ref sip_server) = state.sip_server {
         let sip = sip_server.as_ref();
-        match sip.send_session_bye_by_stream_id(&data.stream).await {
-            Ok(call_id) => tracing::info!(
-                "none_reader: 已向设备发 BYE device={} channel={} call_id={}",
-                device_id,
-                channel_id,
-                call_id
-            ),
+        match sip.send_session_bye_by_call_id(call_id).await {
+            Ok(call_id) => {
+                tracing::info!(
+                    "none_reader: 已向设备发 BYE device={} channel={} call_id={}",
+                    device_id,
+                    channel_id,
+                    call_id
+                );
+                return true;
+            }
             Err(e) => tracing::warn!(
                 "none_reader: 设备 BYE 发送失败 device={} channel={}: {}",
                 device_id,
@@ -1104,17 +1103,7 @@ async fn close_idle_stream(
         );
     }
 
-    if let Some(client) = data
-        .media_server_id
-        .as_deref()
-        .and_then(|id| state.zlm_clients.get(id))
-    {
-        // 先按 hook 载荷里的 stream 关（这是权威流名），
-        // 再按会话记录的 stream_id 兜底（二者在规范流名上一致）。
-        if let Err(e) = client.close_rtp_server(&data.stream).await {
-            tracing::warn!("none_reader: closeRtpServer({}) 失败: {}", data.stream, e);
-        }
-    }
+    false
 }
 
 /// 语义细节：
@@ -1920,7 +1909,43 @@ pub(crate) async fn handle_webhook_inner(
                         data.stream
                     );
 
-                    let decision = decide_idle_stream(state, &data).await;
+                    // Capture the dialog before asynchronous ZLM queries so a
+                    // replacement cannot be selected by stream name afterwards.
+                    let session = if let Some(sip) = state.sip_server.as_ref() {
+                        sip.invite_session_manager()
+                            .get_by_zlm_stream_id(&data.stream)
+                            .await
+                    } else {
+                        None
+                    };
+                    let mut decision = decide_idle_stream(state, &data).await;
+                    if decision.close {
+                        let current = if let Some(sip) = state.sip_server.as_ref() {
+                            sip.invite_session_manager()
+                                .get_by_zlm_stream_id(&data.stream)
+                                .await
+                        } else {
+                            None
+                        };
+                        let primary = state
+                            .zlm_client
+                            .as_ref()
+                            .and_then(|zlm| state.zlm_server_id(zlm));
+                        if !matches!((&session, &current), (Some(old), Some(now)) if old.is_active() && now.is_active() && old.call_id == now.call_id)
+                            || primary.as_deref() != data.media_server_id.as_deref()
+                            || primary.is_none()
+                        {
+                            decision = IdleStreamDecision::keep("媒体会话或节点已变化，保持直播");
+                        }
+                    }
+                    if decision.close {
+                        if let Some(session) = session.as_ref() {
+                            if !close_idle_stream(state, &decision, &session.call_id).await {
+                                decision = IdleStreamDecision::keep("SIP 会话清理失败，保持媒体流");
+                            }
+                        }
+                    }
+
                     tracing::info!(
                         "on_stream_none_reader {} → close={} ({})",
                         data.stream,
@@ -1941,10 +1966,6 @@ pub(crate) async fn handle_webhook_inner(
                             }),
                         )
                         .await;
-
-                    if decision.close {
-                        close_idle_stream(state, &data, &decision).await;
-                    }
 
                     return Json(none_reader_response(&decision));
                 }
@@ -2309,6 +2330,113 @@ mod abl_payload_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn idle_cleanup_fails_closed_if_bye_cannot_be_sent() {
+        use crate::sip::gb28181::invite_session::{InviteSession, InviteSessionStatus, StreamType};
+        let mut state = crate::test_support::app_state().await;
+        let sip = std::sync::Arc::new(crate::sip::SipServer::new(
+            crate::config::SipConfig::default(),
+            state.pool.clone(),
+            None,
+        ));
+        let mut session = InviteSession::new(
+            "old",
+            "dev",
+            "ch",
+            StreamType::Play,
+            "127.0.0.1:5060".parse().unwrap(),
+        );
+        session.status = InviteSessionStatus::Active;
+        sip.invite_session_manager().create(session).await;
+        state.sip_server = Some(sip.clone());
+        let mut decision = IdleStreamDecision::keep("idle");
+        decision.device_id = Some("dev".into());
+        decision.channel_id = Some("ch".into());
+        assert!(!close_idle_stream(&state, &decision, "old").await);
+        assert_eq!(
+            sip.invite_session_manager()
+                .get("old")
+                .await
+                .unwrap()
+                .status,
+            InviteSessionStatus::Active
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn idle_callback_does_not_close_replacement_during_media_query() {
+        use crate::sip::gb28181::invite_session::{InviteSession, InviteSessionStatus, StreamType};
+        use std::sync::Arc;
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (on_query, wait) = (entered.clone(), release.clone());
+        let router = axum::Router::new()
+            .route("/index/api/getMediaInfo", axum::routing::get(move || {
+                let (entered, release) = (on_query.clone(), wait.clone());
+                async move { entered.notify_one(); release.notified().await; axum::Json(serde_json::json!({"code":0,"online":true,"readerCount":0,"totalReaderCount":0})) }
+            }))
+            .route("/index/api/isRecording", axum::routing::get(|| async { axum::Json(serde_json::json!({"code":0,"status":false})) }))
+            .route("/index/api/closeRtpServer", axum::routing::get(|| async { axum::Json(serde_json::json!({"code":0,"hit":1})) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let web = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let mut state = crate::test_support::app_state().await;
+        let sip = Arc::new(crate::sip::SipServer::new(
+            crate::config::SipConfig::default(),
+            state.pool.clone(),
+            None,
+        ));
+        let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        sip.set_test_udp_socket(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap())
+            .await;
+        let manager = sip.invite_session_manager();
+        let stream = "34020000001320000001_34020000001310000001";
+        let make_session = |id| {
+            let mut s = InviteSession::new(
+                id,
+                "34020000001320000001",
+                "34020000001310000001",
+                StreamType::Play,
+                receiver.local_addr().unwrap(),
+            );
+            s.set_zlm_stream(stream, "rtp");
+            s.status = InviteSessionStatus::Active;
+            s
+        };
+        manager.create(make_session("old")).await;
+        let client = Arc::new(crate::zlm::ZlmClient::new("127.0.0.1", port, "secret"));
+        state.zlm_clients.insert("primary".into(), client.clone());
+        state.zlm_client = Some(client);
+        state.sip_server = Some(sip);
+        let event = serde_json::json!({"hook_name":"on_stream_none_reader","schema":"rtsp","app":"rtp","stream":stream,"mediaServerId":"primary"});
+        let task = tokio::spawn(async move { handle_webhook_inner(&state, event, None).await.0 });
+        tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+            .await
+            .unwrap();
+        manager
+            .update_status("old", InviteSessionStatus::Terminated)
+            .await;
+        manager.create(make_session("new")).await;
+        release.notify_one();
+        let response = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response["close"], false);
+        assert_eq!(
+            manager.get("new").await.unwrap().status,
+            InviteSessionStatus::Active
+        );
+        let mut buf = [0u8; 2048];
+        assert!(tokio::time::timeout(
+            std::time::Duration::from_millis(300),
+            receiver.recv(&mut buf)
+        )
+        .await
+        .is_err());
+        web.abort();
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn idle_stream_checks_real_viewer_and_recording_responses() {
