@@ -406,13 +406,23 @@ pub async fn send_sip_out_with_route(
     addr: std::net::SocketAddr,
     message: &str,
 ) -> anyhow::Result<SentSipRoute> {
+    send_sip_out_with_variants(udp, addr, message, message).await
+}
+
+/// Choose the wire form only after the transport route is known.
+pub async fn send_sip_out_with_variants(
+    udp: &tokio::net::UdpSocket,
+    addr: std::net::SocketAddr,
+    udp_message: &str,
+    tcp_message: &str,
+) -> anyhow::Result<SentSipRoute> {
     // 精确地址命中优先
     let exact = {
         let routes = tcp_response_routes();
         routes.get(&addr).map(|r| r.value().clone())
     };
     if let Some(mgr) = exact {
-        match mgr.send_to(&addr, message).await {
+        match mgr.send_to(&addr, tcp_message).await {
             Ok(true) => {
                 tracing::debug!("SIP request sent over TCP to {}", addr);
                 return Ok(SentSipRoute {
@@ -460,7 +470,7 @@ pub async fn send_sip_out_with_route(
         }
     };
     if let Some((mgr, tcp_addr)) = by_ip {
-        match mgr.send_to(&tcp_addr, message).await {
+        match mgr.send_to(&tcp_addr, tcp_message).await {
             Ok(true) => {
                 tracing::debug!("SIP request sent over TCP to {} (按 IP 匹配)", tcp_addr);
                 return Ok(SentSipRoute {
@@ -475,7 +485,7 @@ pub async fn send_sip_out_with_route(
         }
     }
 
-    udp.send_to(message.as_bytes(), addr).await?;
+    udp.send_to(udp_message.as_bytes(), addr).await?;
     Ok(SentSipRoute {
         over_tcp: false,
         peer: addr,
@@ -574,8 +584,8 @@ mod outbound_transport_tests {
         let udp_peer_addr = udp_peer.local_addr().unwrap();
 
         let msg = "BYE sip:dev@127.0.0.1 SIP/2.0\r\nCall-ID: tcp-test\r\n\r\n";
-        let over_tcp = send_sip_out(&udp, listen_addr, msg).await.unwrap();
-        assert!(over_tcp, "存在 TCP 连接时必须走 TCP");
+        let route = send_sip_out_with_variants(&udp, listen_addr, "udp variant", msg).await.unwrap();
+        assert!(route.over_tcp, "存在 TCP 连接时必须走 TCP");
 
         // 设备侧应收到完整消息
         let (mut accepted, _) = listener.accept().await.unwrap();
@@ -615,7 +625,7 @@ mod outbound_transport_tests {
         let peer_addr = peer.local_addr().unwrap();
 
         let msg = "MESSAGE sip:dev@127.0.0.1 SIP/2.0\r\nCall-ID: udp-test\r\n\r\n";
-        let route = send_sip_out_with_route(&udp, peer_addr, msg).await.unwrap();
+        let route = send_sip_out_with_variants(&udp, peer_addr, msg, "tcp variant").await.unwrap();
         assert!(!route.over_tcp, "无 TCP 连接时必须如实报告走了 UDP");
         assert_eq!(route.peer, peer_addr);
 

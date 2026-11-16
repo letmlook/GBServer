@@ -4908,9 +4908,16 @@ impl SipServer {
                                 &call_id,
                                 &ack_cseq,
                             );
-                            if let Err(e) =
-                                crate::sip::transport::tcp::send_sip_out(socket, device_addr, &ack)
-                                    .await
+                            let tcp_ack_via = format!(
+                                "SIP/2.0/TCP {}:{};branch={};rport",
+                                config.ip, config.tcp_port, ack_branch
+                            );
+                            let tcp_ack = Parser::generate_ack(
+                                &ack_uri, &tcp_ack_via, from_header, &to_tagged, &call_id, &ack_cseq,
+                            );
+                            if let Err(e) = crate::sip::transport::tcp::send_sip_out_with_variants(
+                                socket, device_addr, &ack, &tcp_ack,
+                            ).await
                             {
                                 tracing::warn!("Failed to send ACK for call_id={}: {}", call_id, e);
                             } else {
@@ -5599,6 +5606,23 @@ impl SipServer {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("Socket not initialized"))?;
         crate::sip::transport::tcp::send_sip_out(socket, addr, message).await
+    }
+
+    async fn send_request_to_variants(
+        &self,
+        addr: SocketAddr,
+        udp_message: &str,
+        tcp_message: &str,
+    ) -> Result<bool> {
+        let socket = self.socket.read().await;
+        let socket = socket
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Socket not initialized"))?;
+        Ok(crate::sip::transport::tcp::send_sip_out_with_variants(
+            socket, addr, udp_message, tcp_message,
+        )
+        .await?
+        .over_tcp)
     }
 
     async fn send_request_to_with_route(
@@ -6666,7 +6690,6 @@ f=v/1/96/1/2/1/1/0
             device_addr.port()
         );
         let message = Parser::generate_request("BYE", &uri, &headers, None);
-
         self.send_request_to(device_addr, &message).await?;
         tracing::info!(
             "Sent TALK BYE to device {} channel {}",
@@ -7144,8 +7167,17 @@ f=v/1/96/1/2/1/1/0
             device_addr.port()
         );
         let message = Parser::generate_request("BYE", &uri, &headers, None);
-
-        self.send_request_to(device_addr, &message).await?;
+        let tcp_via = format!(
+            "SIP/2.0/TCP {}:{};branch={};rport",
+            self.config.ip, self.config.tcp_port, branch
+        );
+        let tcp_headers: Vec<(&str, &str)> = headers
+            .iter()
+            .map(|(name, value)| (*name, if *name == "Via" { tcp_via.as_str() } else { *value }))
+            .collect();
+        let tcp_message = Parser::generate_request("BYE", &uri, &tcp_headers, None);
+        self.send_request_to_variants(device_addr, &message, &tcp_message)
+            .await?;
         tracing::info!(
             "Sent session BYE to device {} channel {} call_id={}",
             device_id,
@@ -7719,7 +7751,27 @@ f=v/1/96/1/2/1/1/0
             device_addr.port()
         );
         let message = Parser::generate_request("INVITE", &uri, &headers, Some(&sdp));
-        if let Err(error) = self.send_request_to(device_addr, &message).await {
+        let tcp_via = format!(
+            "SIP/2.0/TCP {}:{};branch={};rport",
+            self.config.ip, self.config.tcp_port, branch
+        );
+        let tcp_contact = format!(
+            "<sip:{}@{}:{};transport=tcp>",
+            self.config.device_id, self.config.ip, self.config.tcp_port
+        );
+        let tcp_headers: Vec<(&str, &str)> = headers
+            .iter()
+            .map(|(name, value)| (*name, match *name {
+                "Via" => tcp_via.as_str(),
+                "Contact" => tcp_contact.as_str(),
+                _ => *value,
+            }))
+            .collect();
+        let tcp_message = Parser::generate_request("INVITE", &uri, &tcp_headers, Some(&sdp));
+        if let Err(error) = self
+            .send_request_to_variants(device_addr, &message, &tcp_message)
+            .await
+        {
             self.pending_invites.remove(&call_id);
             self.session_manager.remove(&call_id).await;
             self.invite_session_manager.remove(&call_id).await;
@@ -9892,6 +9944,100 @@ pub fn build_upstream_device_status_response(sn: &str, local_device_id: &str, no
 #[cfg(test)]
 mod dialog_tag_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn live_invite_via_and_contact_match_tcp_signaling_route() {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut device = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server_conn, peer) = listener.accept().await.unwrap();
+        let mut config = SipConfig::default();
+        config.ip = "127.0.0.1".into();
+        config.port = 40500;
+        config.tcp_port = 40501;
+        let server = Arc::new(SipServer::new(
+            config,
+            crate::test_support::sqlite_pool_with_schema().await,
+            None,
+        ));
+        server
+            .set_test_udp_socket(UdpSocket::bind("127.0.0.1:0").await.unwrap())
+            .await;
+        server
+            .tcp_connection_manager
+            .add_connection(peer, server_conn.into_split().1)
+            .await;
+        crate::sip::transport::tcp::tcp_response_routes()
+            .insert(peer, server.tcp_connection_manager.as_ref().clone());
+        server.device_manager.register("device", peer).await;
+        let worker = server.clone();
+        let task = tokio::spawn(async move {
+            worker
+                .send_play_invite_and_wait("device", "channel", 30000, None, "UDP")
+                .await
+        });
+        let mut bytes = [0u8; 4096];
+        let n = tokio::time::timeout(Duration::from_secs(1), device.read(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap();
+        let wire = std::str::from_utf8(&bytes[..n]).unwrap();
+        assert!(wire.contains("Via: SIP/2.0/TCP 127.0.0.1:40501;"), "{wire}");
+        assert!(wire.contains("@127.0.0.1:40501;transport=tcp>"), "{wire}");
+        task.abort();
+        crate::sip::transport::tcp::tcp_response_routes().remove(&peer);
+    }
+
+    #[tokio::test]
+    async fn live_bye_via_matches_tcp_signaling_route() {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut device = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server_conn, peer) = listener.accept().await.unwrap();
+        let mut config = SipConfig::default();
+        config.ip = "127.0.0.1".into();
+        config.port = 40500;
+        config.tcp_port = 40501;
+        let server = SipServer::new(
+            config,
+            crate::test_support::sqlite_pool_with_schema().await,
+            None,
+        );
+        server
+            .set_test_udp_socket(UdpSocket::bind("127.0.0.1:0").await.unwrap())
+            .await;
+        server
+            .tcp_connection_manager
+            .add_connection(peer, server_conn.into_split().1)
+            .await;
+        crate::sip::transport::tcp::tcp_response_routes()
+            .insert(peer, server.tcp_connection_manager.as_ref().clone());
+        let mut session = crate::sip::gb28181::invite_session::InviteSession::new(
+            "tcp-call",
+            "device",
+            "channel",
+            StreamType::Play,
+            peer,
+        );
+        session.status = InviteSessionStatus::Active;
+        server.invite_session_manager.create(session).await;
+        server
+            .send_session_bye_by_call_id("tcp-call")
+            .await
+            .unwrap();
+        let mut bytes = [0u8; 4096];
+        let n = tokio::time::timeout(Duration::from_secs(1), device.read(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap();
+        let wire = std::str::from_utf8(&bytes[..n]).unwrap();
+        assert!(wire.contains("Via: SIP/2.0/TCP 127.0.0.1:40501;"), "{wire}");
+        crate::sip::transport::tcp::tcp_response_routes().remove(&peer);
+    }
 
     #[test]
     fn via_branch_accepts_parameter_spacing_and_case() {
