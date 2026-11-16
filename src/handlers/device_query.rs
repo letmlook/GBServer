@@ -135,12 +135,26 @@ pub async fn device_info(
             })))
             .into_response()
         }
-        _ => (
-            axum::http::StatusCode::NOT_FOUND,
-            Json(ApiResult::<()>::error("Device not found")),
-        )
-            .into_response(),
+        Ok(None) => device_query_not_found(),
+        Err(err) => device_query_database_error(err),
     }
+}
+
+fn device_query_not_found() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(ApiResult::<()>::error("Device not found")),
+    )
+        .into_response()
+}
+
+fn device_query_database_error(err: sqlx::Error) -> Response {
+    tracing::warn!(error = %err, "device query database lookup failed");
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(ApiResult::<()>::error("查询设备失败")),
+    )
+        .into_response()
 }
 
 /// ============================================================================
@@ -218,7 +232,12 @@ pub async fn device_status(
         }
     }
 
-    // 设备离线
+    // Only report cached offline status for a device that actually exists.
+    match crate::db::device::get_device_by_device_id(&state.pool, &device_id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return device_query_not_found(),
+        Err(err) => return device_query_database_error(err),
+    }
     let status = DeviceStatusResponse {
         online: Some("OFF".to_string()),
         status: Some("OFFLINE".to_string()),
@@ -1313,6 +1332,46 @@ pub fn parse_alarm_list(xml: &str) -> Vec<serde_json::Value> {
 #[cfg(test)]
 mod compat_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn offline_device_queries_do_not_invent_or_hide_database_errors() {
+        use axum::{body::to_bytes, http::StatusCode};
+        let state = crate::test_support::app_state().await;
+        let unknown = device_status(State(state.clone()), Path("missing".into()))
+            .await
+            .into_response();
+        assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+        if let crate::db::Pool::Sqlite(pool) = &state.pool {
+            sqlx::query("INSERT INTO gb_device (device_id, on_line) VALUES ('device', 0)")
+                .execute(pool)
+                .await
+                .unwrap();
+        } else {
+            panic!("expected SQLite");
+        }
+        let offline = device_status(State(state.clone()), Path("device".into()))
+            .await
+            .into_response();
+        assert_eq!(offline.status(), StatusCode::OK);
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(offline.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(body["data"]["source"], "cache");
+        if let crate::db::Pool::Sqlite(pool) = &state.pool {
+            sqlx::query("DROP TABLE gb_device")
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+        let status = device_status(State(state.clone()), Path("device".into()))
+            .await
+            .into_response();
+        let info = device_info(State(state), Path("device".into()))
+            .await
+            .into_response();
+        assert_eq!(status.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(info.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
 
     #[tokio::test]
     async fn ssrc_query_reads_active_live_session_without_allocating() {
