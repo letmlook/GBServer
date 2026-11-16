@@ -47,7 +47,7 @@
 
 隔离 Mac GBServer/ZLM 联调已验证 UDP、TCP-ACTIVE、TCP-PASSIVE：仅终止设备编码器、保持 SIP 在线时，平台发出 BYE，RTP 服务释放，重播可解码。直播流注销和 RTP 超时回调仅在主节点匹配且查证 RTP 服务已消失后，按原 Call-ID 原子认领会话；TCP-PASSIVE 发 INVITE 前也会绑定流标识。自动化测试覆盖未知节点、旧会话结束后新会话建立、RTP 服务仍在及重复回调。重现入口：相邻 GBDevice 的 `python3 scripts/smoke_local_tcp.py --skip-build --media-loss --media-loss-mode TCP-ACTIVE`（可将模式改为 TCP-PASSIVE，省略模式使用 UDP）。仍需补充多节点、迟到回调和同名流快速重建的真实环境压力测试；回放等非直播 RTP 超时路径尚未实现相同的节点与代际隔离。X99 未部署本轮修改。
 
-无人观看回调已要求精确匹配节点，并在媒体信息或录像状态不可确认时保持流；兼容 ZLM 顶层媒体信息，分别查询 HLS 与 MP4 录像状态。回调在查询前记录 Call-ID、查询后复核并按原 Call-ID 发 BYE；并发测试覆盖查询期间新会话替换，以及 BYE 发送失败。复核到清理之间仍存在竞态，且 ZLM 回调没有会话代际标识：旧回调在新流建立后才到达仍无法可靠区分。需完善生命周期协调与真实 ZLM 回归，不能将当前保护视为彻底解决。
+无人观看回调已要求精确匹配节点，并在媒体信息或录像状态不可确认时保持流；兼容 ZLM 顶层媒体信息，分别查询 HLS 与 MP4 录像状态。本进程中实时启动、停止和无人观看清理按流名共享有界条带锁；回调遇到同条带操作时立即保留，避免阻塞 ZLM。平台持锁核对并原子认领原 Call-ID、发 BYE 和关闭 RTP，成功后告知 ZLM 不再执行异步关闭，避免其延迟响应关闭后续同名流。自动测试覆盖忙碌时保留、原会话替换和 BYE 失败；条带哈希冲突可能让无关流短暂串行。若 BYE 已发送但 RTP 关闭失败，会保留 ZLM 流并记录告警，尚需可靠重试；锁不覆盖其他进程或所有 SIP 清理路径，且 ZLM 回调没有会话代际标识：旧回调在新流建立后才到达仍无法可靠区分，不能将当前保护视为彻底解决。
 
 本机隔离联调 `gbdevice/scripts/smoke_local_tcp.py --skip-build --idle-cleanup` 在 HLS 开启且显式配置 `GBSERVER__ZLM__IDLE_HLS_IS_RECORDING=false` 时，验证真实无人观看回调、BYE、编码器和 RTP 服务退出及重播解码。`--idle-protect-hls` 验证默认策略保留活动 HLS。配置默认 `true`；设为 `false` 会把所有 HLS 视为临时播放输出，包括通过外部 ZLM API 启动的 HLS，可能使其被无人观看回收；MP4 录像仍受保护。真实 ZLM 的 `getMediaInfo` 可返回带流身份的顶层字段而没有 `online`，已按实测兼容。
 

@@ -501,8 +501,8 @@ impl InviteSessionManager {
         Some(self.sessions.write().await)
     }
 
-    /// Claim exactly one active live dialog for media-loss cleanup.
-    pub async fn claim_live_media_loss(&self, call_id: &str, stream_id: &str) -> Option<InviteSession> {
+    /// Claim exactly one active live dialog for cleanup.
+    pub async fn claim_live_cleanup(&self, call_id: &str, stream_id: &str) -> Option<InviteSession> {
         let mut sessions = self.sessions.write().await;
         let session = sessions.get_mut(call_id)?;
         if session.status != InviteSessionStatus::Active
@@ -517,7 +517,7 @@ impl InviteSessionManager {
         Some(session.clone())
     }
 
-    pub async fn release_live_media_loss(&self, call_id: &str, stream_id: &str) {
+    pub async fn release_live_cleanup(&self, call_id: &str, stream_id: &str) {
         let mut sessions = self.sessions.write().await;
         if let Some(session) = sessions.get_mut(call_id) {
             if session.status == InviteSessionStatus::Terminating
@@ -916,14 +916,14 @@ mod tests {
         session.set_zlm_stream("dev_channel", "rtp");
         session.status = InviteSessionStatus::Active;
         manager.create(session).await;
-        assert!(manager.claim_live_media_loss("old", "wrong").await.is_none());
+        assert!(manager.claim_live_cleanup("old", "wrong").await.is_none());
         let (first, second) = tokio::join!(
-            manager.claim_live_media_loss("old", "dev_channel"),
-            manager.claim_live_media_loss("old", "dev_channel")
+            manager.claim_live_cleanup("old", "dev_channel"),
+            manager.claim_live_cleanup("old", "dev_channel")
         );
         assert_eq!(usize::from(first.is_some()) + usize::from(second.is_some()), 1);
         assert_eq!(manager.get("old").await.unwrap().status, InviteSessionStatus::Terminating);
-        assert!(manager.claim_live_media_loss("missing", "dev_channel").await.is_none());
+        assert!(manager.claim_live_cleanup("missing", "dev_channel").await.is_none());
     }
 
     #[tokio::test]

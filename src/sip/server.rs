@@ -695,6 +695,8 @@ pub struct SipServer {
     device_manager: Arc<DeviceManager>,
     session_manager: Arc<SessionManager>,
     invite_session_manager: Arc<InviteSessionManager>,
+    /// Bounded lock stripes coordinate live stream startup, stop, and idle cleanup.
+    live_stream_locks: [Mutex<()>; 256],
     /// 保证并发回放控制按预留的 CSeq 顺序发出。
     playback_control_send_lock: Mutex<()>,
     talk_manager: Arc<TalkManager>,
@@ -832,6 +834,7 @@ impl SipServer {
             device_manager: Arc::new(DeviceManager::new()),
             session_manager: Arc::new(SessionManager::new()),
             invite_session_manager: Arc::new(InviteSessionManager::new()),
+            live_stream_locks: std::array::from_fn(|_| Mutex::new(())),
             playback_control_send_lock: Mutex::new(()),
             talk_manager: Arc::new(TalkManager::new()),
             broadcast_manager: Arc::new(BroadcastManager::new()),
@@ -900,6 +903,13 @@ impl SipServer {
     /// 供统一流视图 `/api/server/stream/all` 的 "gb" 分类使用。
     pub fn invite_session_manager(&self) -> Arc<InviteSessionManager> {
         self.invite_session_manager.clone()
+    }
+
+    pub(crate) fn live_stream_lock(&self, stream_id: &str) -> &Mutex<()> {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        stream_id.hash(&mut hasher);
+        &self.live_stream_locks[(hasher.finish() as usize) % self.live_stream_locks.len()]
     }
 
     pub fn send_rtp_manager(&self) -> Arc<SendRtpManager> {
@@ -7049,14 +7059,14 @@ f=v/1/96/1/2/1/1/0
         self.send_invite_session_bye_inner(session, true).await
     }
 
-    pub async fn send_bye_for_missing_live_rtp(&self, call_id: &str, stream_id: &str) -> Result<Option<String>> {
-        let Some(session) = self.invite_session_manager.claim_live_media_loss(call_id, stream_id).await else {
+    pub async fn send_bye_for_live_cleanup(&self, call_id: &str, stream_id: &str) -> Result<Option<String>> {
+        let Some(session) = self.invite_session_manager.claim_live_cleanup(call_id, stream_id).await else {
             return Ok(None);
         };
         match self.send_invite_session_bye_inner(session, false).await {
             Ok(id) => Ok(Some(id)),
             Err(error) => {
-                self.invite_session_manager.release_live_media_loss(call_id, stream_id).await;
+                self.invite_session_manager.release_live_cleanup(call_id, stream_id).await;
                 Err(error)
             }
         }

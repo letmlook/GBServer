@@ -305,9 +305,11 @@ pub async fn play_start(
         None => return Json(ApiResult::error("SIP server not available")),
     };
 
+    let stream_id = format!("{}_{}", device_id, channel_id);
+    let _live_guard = sip_server.live_stream_lock(&stream_id).lock().await;
+
     if let Some(ref zlm_client) = state.zlm_client {
         // 创建 ZLM 的流。stream_id 使用规范格式: 设备ID_通道ID
-        let stream_id = format!("{}_{}", device_id, channel_id);
         sip_server
             .stream_reconnect_manager()
             .clear_manual_stop(&stream_id);
@@ -727,6 +729,7 @@ pub async fn play_stop(
     };
 
     let stream_id = format!("{}_{}", device_id, channel_id);
+    let _live_guard = sip_server.live_stream_lock(&stream_id).lock().await;
     sip_server
         .stream_reconnect_manager()
         .mark_manual_stop(&stream_id);
