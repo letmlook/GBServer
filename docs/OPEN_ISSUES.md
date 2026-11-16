@@ -62,7 +62,7 @@ TCP SIP：实时 INVITE、成功应答的 ACK、会话 BYE、通用设备查询 
 
 TCP 重连的同 IP 路由候选按已登记的连接地址计数，而不是重复遍历共享管理器中的连接；管理器同时管理其他 IP 的设备时仍能找到唯一连接。同 IP 存在多个登记连接时继续回退 UDP，避免猜测设备。测试覆盖多 IP 共享管理器的真实 TCP 写入及同 IP 多连接拒绝选择；这不等于解决 NAT 下的设备身份绑定。
 
-本机 `smoke_local_tcp.py --skip-build --strict-tcp-via --reconnect` 联调中，UDP 媒体重连通过；TCP-ACTIVE 媒体停止时返回 `No matching invite session`，后续模式未执行。该次临时环境日志未保留，尚不能判断会话消失的触发路径；需保留日志复现并核对重复停止语义。
+本机 TCP-ACTIVE 重连期间，媒体断开后 ZLM 报告流注销，平台在设备重连前发送原会话 BYE；重连后的停止请求返回 `No matching invite session`，表示当次没有 BYE 可发送。联调脚本必须区分此结果与其他错误，并继续检查 RTP 清理和重新播放；日志证明平台尝试发送 BYE，不证明断线设备已收到。
 
 | # | 类别 | 事项 | 标记 |
 |---|---|---|---|
