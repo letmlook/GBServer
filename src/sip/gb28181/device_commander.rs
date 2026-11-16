@@ -95,6 +95,9 @@ impl DeviceCommander {
 
     /// 解析 DeviceInfo 响应 XML
     pub fn parse_device_info(&self, xml: &str) -> DeviceInfoResult {
+        if query_was_rejected(xml) {
+            return DeviceInfoResult::ParseError("device rejected query".to_string());
+        }
         let result = self.pending.parse_response(PendingCmdType::DeviceInfo, xml);
         match result {
             QueryResult::DeviceInfo(info) => DeviceInfoResult::Ok(DeviceInfoData {
@@ -112,6 +115,9 @@ impl DeviceCommander {
 
     /// 解析 DeviceStatus 响应 XML
     pub fn parse_device_status(&self, xml: &str) -> DeviceStatusResult {
+        if query_was_rejected(xml) {
+            return DeviceStatusResult::ParseError("device rejected query".to_string());
+        }
         let result = self
             .pending
             .parse_response(PendingCmdType::DeviceStatus, xml);
@@ -334,6 +340,13 @@ impl DeviceCommander {
     }
 }
 
+// Preserve compatibility with older devices that omit Result, while treating an
+// explicit failure as a query error. Status=ERROR is a valid device state.
+fn query_was_rejected(xml: &str) -> bool {
+    crate::sip::gb28181::xml_parser::XmlParser::find_first_element(xml, "Result")
+        .is_some_and(|result| result.trim() != "OK")
+}
+
 // ---------------------------------------------------------------------------
 // 解析结果结构（对外暴露的干净类型，不泄露内部实现）
 // ---------------------------------------------------------------------------
@@ -441,6 +454,29 @@ mod tests {
                 assert_eq!(data.record_channel_count, Some(2));
             }
             _ => panic!("Expected Ok"),
+        }
+    }
+
+    #[test]
+    fn device_query_explicit_failure_is_not_success() {
+        let cmd = make_commander();
+        let info = "<Response><CmdType>DeviceInfo</CmdType><Result>ERROR</Result></Response>";
+        let status = "<Response><CmdType>DeviceStatus</CmdType><Result>ERROR</Result></Response>";
+        assert!(matches!(
+            cmd.parse_device_info(info),
+            DeviceInfoResult::ParseError(_)
+        ));
+        assert!(matches!(
+            cmd.parse_device_status(status),
+            DeviceStatusResult::ParseError(_)
+        ));
+        let unhealthy = "<Response><CmdType>DeviceStatus</CmdType><Result>OK</Result><Online>OFFLINE</Online><Status>ERROR</Status></Response>";
+        match cmd.parse_device_status(unhealthy) {
+            DeviceStatusResult::Ok(data) => {
+                assert_eq!(data.online.as_deref(), Some("OFFLINE"));
+                assert_eq!(data.status.as_deref(), Some("ERROR"));
+            }
+            other => panic!("valid fault status was rejected: {:?}", other),
         }
     }
 

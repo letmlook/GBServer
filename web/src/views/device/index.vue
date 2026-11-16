@@ -350,13 +350,19 @@ async function onQueryDevice(device: any) {
   if (info.status === 'fulfilled' && info.value.data.data) {
     channelInfo.value = info.value.data.data
     channelInfoSource.value = info.value.data.source === 'live' ? '设备实时响应' : '平台缓存'
-  } else failed.push('信息')
+  } else failed.push(info.status === 'fulfilled' ? deviceQueryFailure('信息', info.value.data.message) : '信息查询失败')
   if (status.status === 'fulfilled' && status.value.data.data) {
     channelStatus.value = status.value.data.data
     channelStatusSource.value = status.value.data.source === 'live' ? '设备实时响应' : '平台离线状态'
-  } else failed.push('状态')
-  channelQueryError.value = failed.length ? `${failed.join('、')}查询失败，请检查设备在线状态与协议日志` : ''
+  } else failed.push(status.status === 'fulfilled' ? deviceQueryFailure('状态', status.value.data.message) : '状态查询失败')
+  channelQueryError.value = failed.join('；')
   channelQueryLoading.value = false
+}
+
+function deviceQueryFailure(kind: string, message?: string): string {
+  if (message === 'device rejected query') return `${kind}：设备返回查询失败`
+  if (message === 'timeout') return `${kind}：等待设备响应超时`
+  return `${kind}查询失败，请检查设备在线状态与协议日志`
 }
 
 function secrecyText(value: number | null | undefined): string {
