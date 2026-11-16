@@ -2441,24 +2441,144 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn automatic_live_start_preserves_unconfirmed_or_owned_rtp() {
+        use crate::sip::gb28181::invite_session::{InviteSession, InviteSessionStatus, StreamType};
+        use std::sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            Arc,
+        };
+        let fail_query = Arc::new(AtomicBool::new(true));
+        let closes = Arc::new(AtomicUsize::new(0));
+        let opens = Arc::new(AtomicUsize::new(0));
+        let router = axum::Router::new()
+            .route(
+                "/index/api/getMediaList",
+                axum::routing::get({
+                    let fail = fail_query.clone();
+                    move || {
+                        let fail = fail.clone();
+                        async move {
+                            if fail.load(Ordering::SeqCst) {
+                                axum::Json(serde_json::json!({"code":-1,"msg":"unavailable"}))
+                            } else {
+                                axum::Json(serde_json::json!({"code":0,"data":[]}))
+                            }
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/index/api/getRtpInfo",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({"code":0,"exist":true,"local_port":30000}))
+                }),
+            )
+            .route(
+                "/index/api/closeRtpServer",
+                axum::routing::get({
+                    let count = closes.clone();
+                    move || {
+                        let count = count.clone();
+                        async move {
+                            count.fetch_add(1, Ordering::SeqCst);
+                            axum::Json(serde_json::json!({"code":0,"hit":1}))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/index/api/openRtpServer",
+                axum::routing::get({
+                    let count = opens.clone();
+                    move || {
+                        let count = count.clone();
+                        async move {
+                            count.fetch_add(1, Ordering::SeqCst);
+                            axum::Json(serde_json::json!({"code":-1}))
+                        }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let web = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let state = crate::test_support::app_state().await;
+        let mut sip = crate::sip::SipServer::new(
+            crate::config::SipConfig::default(),
+            state.pool.clone(),
+            None,
+        );
+        sip.set_zlm_client(Some(Arc::new(crate::zlm::ZlmClient::new(
+            "127.0.0.1",
+            port,
+            "secret",
+        ))));
+        let peer = "127.0.0.1:5060".parse().unwrap();
+        sip.device_manager().register("device", peer).await;
+        assert!(sip.start_live_stream("device", "channel", 1).await.is_err());
+        assert_eq!(
+            closes.load(Ordering::SeqCst),
+            0,
+            "failed media query closed existing RTP"
+        );
+        assert_eq!(
+            opens.load(Ordering::SeqCst),
+            0,
+            "failed media query attempted new RTP"
+        );
+        fail_query.store(false, Ordering::SeqCst);
+        let mut session = InviteSession::new("live", "device", "channel", StreamType::Play, peer);
+        session.set_zlm_stream("device_channel", "rtp");
+        session.status = InviteSessionStatus::Active;
+        sip.invite_session_manager().create(session).await;
+        assert!(sip.start_live_stream("device", "channel", 1).await.is_err());
+        assert_eq!(
+            closes.load(Ordering::SeqCst),
+            0,
+            "active dialog's RTP was closed"
+        );
+        assert_eq!(
+            opens.load(Ordering::SeqCst),
+            0,
+            "active dialog's RTP was replaced"
+        );
+        web.abort();
+    }
+
+    #[tokio::test]
     async fn automatic_live_start_uses_configured_tcp_passive_mode() {
         use std::sync::{Arc, Mutex};
         let observed = Arc::new(Mutex::new(None::<String>));
         let capture = observed.clone();
-        let router = axum::Router::new().route(
-            "/index/api/openRtpServer",
-            axum::routing::get(
-                move |axum::extract::Query(query): axum::extract::Query<
-                    std::collections::HashMap<String, String>,
-                >| {
-                    let capture = capture.clone();
-                    async move {
-                        *capture.lock().unwrap() = query.get("tcp_mode").cloned();
-                        axum::Json(serde_json::json!({"code":-1,"msg":"stop after checking mode"}))
-                    }
-                },
-            ),
-        );
+        let router = axum::Router::new()
+            .route(
+                "/index/api/getMediaList",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({"code":0,"data":[]}))
+                }),
+            )
+            .route(
+                "/index/api/getRtpInfo",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({"code":0,"exist":false}))
+                }),
+            )
+            .route(
+                "/index/api/openRtpServer",
+                axum::routing::get(
+                    move |axum::extract::Query(query): axum::extract::Query<
+                        std::collections::HashMap<String, String>,
+                    >| {
+                        let capture = capture.clone();
+                        async move {
+                            *capture.lock().unwrap() = query.get("tcp_mode").cloned();
+                            axum::Json(
+                                serde_json::json!({"code":-1,"msg":"stop after checking mode"}),
+                            )
+                        }
+                    },
+                ),
+            );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let web = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });

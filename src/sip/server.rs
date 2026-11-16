@@ -8131,11 +8131,13 @@ f=v/1/96/1/2/1/1/0
         // 时直接复用：否则 `openRtpServer` 会回 `-300 This stream already exists`，
         // 于是「级联点播 / 再次播放」直接失败 —— 实测：上级平台点播一次后，
         // 第二次点播因为上一条流还在而被拒。
-        if zlm
-            .is_stream_online("rtp", &stream_id)
+        let media = zlm
+            .get_media_list(None, Some("rtp"), Some(&stream_id))
             .await
-            .unwrap_or(false)
-        {
+            .map_err(|_| anyhow::anyhow!("无法确认媒体流状态"))?;
+        if media.iter().any(|item| {
+            item.app == "rtp" && item.stream == stream_id && item.vhost == "__defaultVhost__"
+        }) {
             tracing::info!(
                 "start_live_stream: {}/{} 的流已存在于 ZLM，直接复用",
                 device_id,
@@ -8149,15 +8151,22 @@ f=v/1/96/1/2/1/1/0
         // `-300 This stream already exists`，但这次没有任何媒体可复用 ——
         // 必须先把残留的收流 server 关掉再重新申请端口。
         // `get_rtp_info` 返回 Some 即表示该 stream_id 上确实还有一个收流会话。
-        if let Ok(Some(info)) = zlm.get_rtp_info(&stream_id).await {
+        let existing = zlm
+            .get_rtp_info(&stream_id)
+            .await
+            .map_err(|_| anyhow::anyhow!("无法确认 RTP 服务状态"))?;
+        if let Some(info) = existing {
+            if self.invite_session_manager().get_by_zlm_stream_id(&stream_id).await.is_some() {
+                return Err(anyhow::anyhow!("直播会话存在，媒体状态尚未就绪"));
+            }
             tracing::warn!(
                 "start_live_stream: {} 存在残留的 RTP server（端口 {:?}），先关闭再重开",
                 stream_id,
                 info.local_port
             );
-            if let Err(e) = zlm.close_rtp_server(&stream_id).await {
-                tracing::warn!("关闭残留 RTP server {} 失败: {}", stream_id, e);
-            }
+            zlm.close_rtp_server(&stream_id)
+                .await
+                .map_err(|_| anyhow::anyhow!("无法关闭残留 RTP 服务"))?;
         }
 
         // Do not let the previous stream's early notification satisfy this start.

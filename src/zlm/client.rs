@@ -220,6 +220,9 @@ impl ZlmClient {
 
         let resp: ApiResponse<Vec<MediaInfo>> =
             self.request("/index/api/getMediaList", &params).await?;
+        if resp.code != 0 {
+            return Err(anyhow!("getMediaList failed: code={}", resp.code));
+        }
         Ok(resp.data.unwrap_or_default())
     }
 
