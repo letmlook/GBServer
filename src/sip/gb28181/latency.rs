@@ -317,9 +317,10 @@ pub async fn probe_device(
         config.device_id, config.ip, config.port, local_tag
     );
     let to = format!("<sip:{}@{}>", device_id, addr);
-    let message = format!(
-        "MESSAGE {uri} SIP/2.0\r\n\
-         Via: SIP/2.0/UDP {ip}:{port};rport;branch={branch}\r\n\
+    let make_message = |transport: &str, port: u16| {
+        format!(
+            "MESSAGE {uri} SIP/2.0\r\n\
+         Via: SIP/2.0/{transport} {ip}:{port};rport;branch={branch}\r\n\
          From: {from}\r\n\
          To: {to}\r\n\
          Call-ID: {call_id}\r\n\
@@ -329,10 +330,12 @@ pub async fn probe_device(
          Content-Length: {len}\r\n\
          \r\n\
          {body}",
-        ip = config.ip,
-        port = config.port,
-        len = body.len(),
-    );
+            ip = config.ip,
+            len = body.len(),
+        )
+    };
+    let udp_message = make_message("UDP", config.port);
+    let tcp_message = make_message("TCP", config.tcp_port);
 
     // 先登记再发送：局域网上设备的响应可能比登记更快回来，
     // 反过来的话这次样本会因为"没有登记过的 Call-ID"被丢掉。
@@ -340,7 +343,14 @@ pub async fn probe_device(
 
     // 经统一出站口发送：设备以 TCP 注册时，探针必须走同一条 TCP 连接
     // （走 UDP 设备收不到，样本会全变丢包）。
-    if let Err(e) = crate::sip::transport::tcp::send_sip_out(udp, addr, &message).await {
+    if let Err(e) = crate::sip::transport::tcp::send_sip_out_with_variants(
+        udp,
+        addr,
+        &udp_message,
+        &tcp_message,
+    )
+    .await
+    {
         registry().abort(&call_id);
         return Err(e);
     }

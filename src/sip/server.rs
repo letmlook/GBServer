@@ -5967,7 +5967,26 @@ f=v/1/96/1/2/1/1/0
             device_addr.port()
         );
         let message = Parser::generate_request_from_method(method, &uri, &headers, body);
-        let sent_over_tcp = self.send_request_to(device_addr, &message).await?;
+        let tcp_via = format!(
+            "SIP/2.0/TCP {}:{};branch={};rport",
+            self.config.ip, self.config.tcp_port, branch
+        );
+        let tcp_contact = format!(
+            "<sip:{}@{}:{};transport=tcp>",
+            self.config.device_id, self.config.ip, self.config.tcp_port
+        );
+        let tcp_headers: Vec<(&str, &str)> = headers
+            .iter()
+            .map(|&(name, value)| match name {
+                "Via" => (name, tcp_via.as_str()),
+                "Contact" => (name, tcp_contact.as_str()),
+                _ => (name, value),
+            })
+            .collect();
+        let tcp_message = Parser::generate_request_from_method(method, &uri, &tcp_headers, body);
+        let sent_over_tcp = self
+            .send_request_to_variants(device_addr, &message, &tcp_message)
+            .await?;
 
         // 登记客户端事务：未收到响应时由事务层按 RFC 3261 §17 指数退避重传。
         //
@@ -9641,7 +9660,36 @@ fn spawn_device_info_query_after_register(
         let message =
             Parser::generate_request_from_method(SipMethod::Message, &uri, &headers, Some(&body));
 
-        match crate::sip::transport::tcp::send_sip_out(&socket, device_addr, &message).await {
+        let tcp_via = format!(
+            "SIP/2.0/TCP {}:{};branch={};rport",
+            config.ip, config.tcp_port, branch
+        );
+        let tcp_contact = format!(
+            "<sip:{}@{}:{};transport=tcp>",
+            config.device_id, config.ip, config.tcp_port
+        );
+        let tcp_headers: Vec<(&str, &str)> = headers
+            .iter()
+            .map(|&(name, value)| match name {
+                "Via" => (name, tcp_via.as_str()),
+                "Contact" => (name, tcp_contact.as_str()),
+                _ => (name, value),
+            })
+            .collect();
+        let tcp_message = Parser::generate_request_from_method(
+            SipMethod::Message,
+            &uri,
+            &tcp_headers,
+            Some(&body),
+        );
+        match crate::sip::transport::tcp::send_sip_out_with_variants(
+            &socket,
+            device_addr,
+            &message,
+            &tcp_message,
+        )
+        .await
+        {
             Ok(_) => tracing::info!(
                 "注册后自动 DeviceInfo 查询已下发 device={} sn={}",
                 device_id,
@@ -9740,7 +9788,36 @@ fn spawn_catalog_query_after_register(
         let message =
             Parser::generate_request_from_method(SipMethod::Message, &uri, &headers, Some(&body));
 
-        match crate::sip::transport::tcp::send_sip_out(&socket, device_addr, &message).await {
+        let tcp_via = format!(
+            "SIP/2.0/TCP {}:{};branch={};rport",
+            config.ip, config.tcp_port, branch
+        );
+        let tcp_contact = format!(
+            "<sip:{}@{}:{};transport=tcp>",
+            config.device_id, config.ip, config.tcp_port
+        );
+        let tcp_headers: Vec<(&str, &str)> = headers
+            .iter()
+            .map(|&(name, value)| match name {
+                "Via" => (name, tcp_via.as_str()),
+                "Contact" => (name, tcp_contact.as_str()),
+                _ => (name, value),
+            })
+            .collect();
+        let tcp_message = Parser::generate_request_from_method(
+            SipMethod::Message,
+            &uri,
+            &tcp_headers,
+            Some(&body),
+        );
+        match crate::sip::transport::tcp::send_sip_out_with_variants(
+            &socket,
+            device_addr,
+            &message,
+            &tcp_message,
+        )
+        .await
+        {
             Ok(_) => tracing::info!(
                 "注册后自动 Catalog 查询已下发 device={} sn={}",
                 device_id,
