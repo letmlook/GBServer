@@ -4,6 +4,28 @@ use super::status::StatusCode;
 use std::collections::HashMap;
 use std::fmt;
 
+/// Normalize the compact SIP header names used on the wire.
+pub(crate) fn canonical_header_name(name: &str) -> &str {
+    match name {
+        "v" => "via",
+        "f" => "from",
+        "t" => "to",
+        "i" => "call-id",
+        "m" => "contact",
+        "l" => "content-length",
+        "c" => "content-type",
+        "e" => "content-encoding",
+        "s" => "subject",
+        "k" => "supported",
+        "o" => "event",
+        "u" => "allow-events",
+        "r" => "refer-to",
+        "b" => "referred-by",
+        "x" => "session-expires",
+        _ => name,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum SipMessage {
     Request(SipRequest),
@@ -52,11 +74,13 @@ impl SipRequest {
     }
 
     pub fn header(&self, name: &str) -> Option<&String> {
-        self.headers.get(&name.to_lowercase())
+        let name = name.to_ascii_lowercase();
+        self.headers.get(canonical_header_name(&name))
     }
 
     pub fn set_header(&mut self, name: &str, value: &str) {
-        self.headers.insert(name.to_lowercase(), value.to_string());
+        let name = name.to_ascii_lowercase();
+        self.headers.insert(canonical_header_name(&name).to_string(), value.to_string());
     }
 }
 
@@ -102,7 +126,8 @@ impl fmt::Display for SipRequest {
 
 impl SipRequest {
     pub fn remove_header(&mut self, name: &str) -> Option<String> {
-        self.headers.remove(&name.to_lowercase())
+        let name = name.to_ascii_lowercase();
+        self.headers.remove(canonical_header_name(&name))
     }
 
     pub fn from(&self) -> Option<NameAddr> {
@@ -225,11 +250,13 @@ impl SipResponse {
     }
 
     pub fn header(&self, name: &str) -> Option<&String> {
-        self.headers.get(&name.to_lowercase())
+        let name = name.to_ascii_lowercase();
+        self.headers.get(canonical_header_name(&name))
     }
 
     pub fn set_header(&mut self, name: &str, value: &str) {
-        self.headers.insert(name.to_lowercase(), value.to_string());
+        let name = name.to_ascii_lowercase();
+        self.headers.insert(canonical_header_name(&name).to_string(), value.to_string());
     }
 
     pub fn is_success(&self) -> bool {

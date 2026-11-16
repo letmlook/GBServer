@@ -1,4 +1,4 @@
-use super::message::{SipMessage, SipRequest, SipResponse};
+use super::message::{canonical_header_name, SipMessage, SipRequest, SipResponse};
 use super::method::SipMethod;
 use super::status::StatusCode;
 use anyhow::{anyhow, Result};
@@ -75,6 +75,34 @@ impl Parser {
             .join(";")
     }
 
+    fn append_header_line(headers: &mut Vec<(String, String)>, line: &str) {
+        if line.starts_with(' ') || line.starts_with('\t') {
+            if let Some((_, value)) = headers.last_mut() {
+                if !value.is_empty() {
+                    value.push(' ');
+                }
+                value.push_str(line.trim());
+            }
+        } else if let Some((name, value)) = line.split_once(':') {
+            headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
+        }
+    }
+
+    fn header_map(ordered: &[(String, String)]) -> HashMap<String, String> {
+        let mut headers = HashMap::new();
+        for (name, value) in ordered {
+            let name = canonical_header_name(name).to_string();
+            // The first Via is the topmost hop; preserve existing last-value
+            // semantics for other repeated headers.
+            if name == "via" {
+                headers.entry(name).or_insert_with(|| value.clone());
+            } else {
+                headers.insert(name, value.clone());
+            }
+        }
+        headers
+    }
+
     fn decode_xml_message(raw: &[u8]) -> Result<(std::borrow::Cow<'_, str>, bool)> {
         let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
             return Ok((String::from_utf8_lossy(raw), false));
@@ -84,14 +112,15 @@ impl Parser {
             return Ok((String::from_utf8_lossy(raw), false));
         }
         let header = String::from_utf8_lossy(&raw[..split]);
-        let content_type = header
-            .lines()
-            .filter_map(|line| line.split_once(':'))
-            .filter(|(name, _)| {
-                name.eq_ignore_ascii_case("content-type") || name.eq_ignore_ascii_case("c")
-            })
-            .map(|(_, value)| value.trim())
-            .last();
+        let mut ordered = Vec::new();
+        for line in header.split("\r\n").skip(1) {
+            Self::append_header_line(&mut ordered, line);
+        }
+        let content_type = ordered
+            .iter()
+            .rev()
+            .find(|(name, _)| canonical_header_name(name) == "content-type")
+            .map(|(_, value)| value.as_str());
         let header_label = content_type.and_then(|value| {
             let parts = Self::content_type_parts(value);
             let media = parts.first()?.trim().to_ascii_lowercase();
@@ -161,7 +190,7 @@ impl Parser {
             return Err(anyhow!("Unsupported SIP version: {}", version));
         }
 
-        let mut headers = HashMap::new();
+        let mut ordered_headers = Vec::new();
         let mut body = None;
         let mut in_body = false;
         let mut body_content = String::new();
@@ -178,11 +207,7 @@ impl Parser {
                 body_content.push_str(line);
                 continue;
             }
-            if let Some(pos) = line.find(':') {
-                let name = line[..pos].trim().to_lowercase();
-                let value = line[pos + 1..].trim().to_string();
-                headers.insert(name, value);
-            }
+            Self::append_header_line(&mut ordered_headers, line);
         }
 
         if !body_content.is_empty() {
@@ -193,7 +218,7 @@ impl Parser {
             method,
             uri,
             version,
-            headers,
+            headers: Self::header_map(&ordered_headers),
             body,
         })
     }
@@ -217,7 +242,6 @@ impl Parser {
             .map_err(|_| anyhow!("Invalid status code: {}", parts[1]))?;
         let reason = parts[2..].join(" ");
 
-        let mut headers = HashMap::new();
         let mut ordered_headers: Vec<(String, String)> = Vec::new();
         let mut body = None;
         let mut in_body = false;
@@ -235,19 +259,7 @@ impl Parser {
                 body_content.push_str(line);
                 continue;
             }
-            if line.starts_with(' ') || line.starts_with('\t') {
-                if let Some((_, value)) = ordered_headers.last_mut() {
-                    value.push(' ');
-                    value.push_str(line.trim());
-                }
-                continue;
-            }
-            if let Some(pos) = line.find(':') {
-                let name = line[..pos].trim().to_lowercase();
-                let value = line[pos + 1..].trim().to_string();
-                ordered_headers.push((name.clone(), value.clone()));
-                headers.insert(name, value);
-            }
+            Self::append_header_line(&mut ordered_headers, line);
         }
 
         if !body_content.is_empty() {
@@ -259,7 +271,7 @@ impl Parser {
             version,
             status_code: status,
             reason,
-            headers,
+            headers: Self::header_map(&ordered_headers),
             ordered_headers,
             body,
         })
@@ -867,6 +879,71 @@ impl Parser {
 #[cfg(test)]
 mod recovery_header_tests {
     use super::Parser;
+
+    #[test]
+    fn folded_and_compact_headers_are_available_to_request_and_response_handlers() {
+        let request = Parser::parse_request("REGISTER sip:s@example SIP/2.0\r\nv: SIP/2.0/TCP device:5060;\r\n branch=z9hG4bKfirst\r\nVia: SIP/2.0/TCP proxy:5060;branch=z9hG4bKsecond\r\nf: <sip:device@example>;\r\n tag=local\r\nt: <sip:device@example>\r\ni: registration\r\nm: <sip:device@host>\r\nl:\r\n 0\r\n\r\n").unwrap();
+        assert_eq!(
+            request.header("via").map(String::as_str),
+            Some("SIP/2.0/TCP device:5060; branch=z9hG4bKfirst")
+        );
+        assert_eq!(
+            request.header("from").map(String::as_str),
+            Some("<sip:device@example>; tag=local")
+        );
+        assert_eq!(
+            request.header("to").map(String::as_str),
+            Some("<sip:device@example>")
+        );
+        assert_eq!(
+            request.header("call-id").map(String::as_str),
+            Some("registration")
+        );
+        assert_eq!(
+            request.header("contact").map(String::as_str),
+            Some("<sip:device@host>")
+        );
+        assert_eq!(
+            request.header("content-length").map(String::as_str),
+            Some("0")
+        );
+
+        let response = Parser::parse_response("SIP/2.0 200 OK\r\nv: SIP/2.0/TCP device:5060;\r\n branch=z9hG4bKfirst\r\ni: registration\r\nt: <sip:device@example>;\r\n tag=remote\r\nm: <sip:device@host>\r\nl: 0\r\n\r\n").unwrap();
+        assert_eq!(
+            response.header("via").map(String::as_str),
+            Some("SIP/2.0/TCP device:5060; branch=z9hG4bKfirst")
+        );
+        assert_eq!(
+            response.header("to").map(String::as_str),
+            Some("<sip:device@example>; tag=remote")
+        );
+        assert_eq!(
+            response.header("call-id").map(String::as_str),
+            Some("registration")
+        );
+        assert_eq!(
+            response.header("contact").map(String::as_str),
+            Some("<sip:device@host>")
+        );
+        assert_eq!(
+            response.header("content-length").map(String::as_str),
+            Some("0")
+        );
+    }
+
+    #[test]
+    fn folded_content_type_selects_gbk_decoder() {
+        let mut raw = b"MESSAGE sip:s@example SIP/2.0\r\nc: Application/MANSCDP+xml;\r\n charset=GBK\r\nContent-Length: 4\r\n\r\n".to_vec();
+        raw.extend_from_slice(&[0xd6, 0xd0, 0xce, 0xc4]);
+        let super::SipMessage::Request(request) = Parser::parse(&raw).unwrap() else {
+            panic!("expected request");
+        };
+        assert_eq!(request.body.as_deref(), Some("中文"));
+        assert!(request
+            .header("content-type")
+            .unwrap()
+            .contains("charset=UTF-8"));
+    }
 
     #[test]
     fn response_preserves_repeated_route_and_contact_headers_in_wire_order() {
