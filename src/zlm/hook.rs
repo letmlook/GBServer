@@ -2441,6 +2441,59 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn automatic_live_start_uses_configured_tcp_passive_mode() {
+        use std::sync::{Arc, Mutex};
+        let observed = Arc::new(Mutex::new(None::<String>));
+        let capture = observed.clone();
+        let router = axum::Router::new().route(
+            "/index/api/openRtpServer",
+            axum::routing::get(
+                move |axum::extract::Query(query): axum::extract::Query<
+                    std::collections::HashMap<String, String>,
+                >| {
+                    let capture = capture.clone();
+                    async move {
+                        *capture.lock().unwrap() = query.get("tcp_mode").cloned();
+                        axum::Json(serde_json::json!({"code":-1,"msg":"stop after checking mode"}))
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let web = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let state = crate::test_support::app_state().await;
+        crate::db::device::insert_device(
+            &state.pool,
+            "device",
+            &crate::db::device::DeviceWriteFields {
+                stream_mode: Some("TCP-PASSIVE"),
+                transport: Some("UDP"),
+                ..Default::default()
+            },
+            "2026-01-01 00:00:00",
+        )
+        .await
+        .unwrap();
+        let mut sip = crate::sip::SipServer::new(
+            crate::config::SipConfig::default(),
+            state.pool.clone(),
+            None,
+        );
+        sip.set_zlm_client(Some(Arc::new(crate::zlm::ZlmClient::new(
+            "127.0.0.1",
+            port,
+            "secret",
+        ))));
+        sip.device_manager()
+            .register("device", "127.0.0.1:5060".parse().unwrap())
+            .await;
+        assert!(sip.start_live_stream("device", "channel", 1).await.is_err());
+        assert_eq!(observed.lock().unwrap().as_deref(), Some("2"));
+        web.abort();
+    }
+
+    #[tokio::test]
     async fn automatic_live_start_waits_for_existing_stream_operation() {
         let state = crate::test_support::app_state().await;
         let mut sip = crate::sip::SipServer::new(

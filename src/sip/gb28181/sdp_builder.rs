@@ -670,3 +670,10 @@ mod live_transport_tests {
         assert!(passive.contains("a=setup:active"));
     }
 }
+pub(crate) fn live_media_mode(stream_mode: Option<&str>, transport: Option<&str>) -> String {
+    stream_mode
+        .filter(|s| !s.is_empty())
+        .or(transport.filter(|s| !s.is_empty()))
+        .unwrap_or("UDP")
+        .to_ascii_uppercase()
+}

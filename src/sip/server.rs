@@ -8108,7 +8108,23 @@ f=v/1/96/1/2/1/1/0
             .get(device_id)
             .await
             .ok_or_else(|| anyhow::anyhow!("Device {} not registered", device_id))?;
-        let is_tcp = device.transport == crate::sip::gb28181::device::TransportMode::TCP;
+        let stored = db_device::get_device_by_device_id(&self.pool, device_id).await?;
+        let fallback_transport = match device.transport {
+            crate::sip::gb28181::device::TransportMode::TCP => "TCP",
+            crate::sip::gb28181::device::TransportMode::UDP => "UDP",
+        };
+        let transport_mode = crate::sip::gb28181::sdp_builder::live_media_mode(
+            stored.as_ref().and_then(|d| d.stream_mode.as_deref()),
+            stored
+                .as_ref()
+                .and_then(|d| d.transport.as_deref())
+                .or(Some(fallback_transport)),
+        );
+        let passive = transport_mode == "TCP-PASSIVE";
+        let is_tcp = matches!(
+            transport_mode.as_str(),
+            "TCP" | "TCP-ACTIVE" | "TCP-PASSIVE"
+        );
         let ssrc = build_play_ssrc(device_id);
 
         // 该通道的流**已经在 ZLM 上**（上一次点播还没结束、或另一个观看者刚拉起）
@@ -8142,18 +8158,23 @@ f=v/1/96/1/2/1/1/0
             if let Err(e) = zlm.close_rtp_server(&stream_id).await {
                 tracing::warn!("关闭残留 RTP server {} 失败: {}", stream_id, e);
             }
-            // 上一轮遗留的"媒体已就绪"通知必须作废：否则下面的等待方会立刻
-            // 就绪，抢在新媒体到达前返回，导致后续 startSendRtp 找不到源流。
-            self.media_waiter_manager().forget_early_ready(&stream_id);
         }
 
+        // Do not let the previous stream's early notification satisfy this start.
+        self.media_waiter_manager().forget_early_ready(&stream_id);
         let rtp_server = zlm
             .open_rtp_server(&crate::zlm::OpenRtpServerRequest {
                 secret: zlm.secret.clone(),
                 stream_id: stream_id.clone(),
                 port: Some(0),
                 use_tcp: Some(is_tcp),
-                rtp_type: Some(if is_tcp { 1 } else { 0 }),
+                rtp_type: Some(if passive {
+                    2
+                } else if is_tcp {
+                    1
+                } else {
+                    0
+                }),
                 recv_port: None,
             })
             .await?;
@@ -8166,6 +8187,74 @@ f=v/1/96/1/2/1/1/0
             is_tcp
         );
 
+        if passive {
+            let (call_id, response) = match self
+                .send_play_invite_and_wait_for_stream(
+                    device_id,
+                    channel_id,
+                    rtp_server.port,
+                    Some(&ssrc),
+                    &transport_mode,
+                    &stream_id,
+                )
+                .await
+            {
+                Ok(value) => value,
+                Err(error) => {
+                    let _ = zlm.close_rtp_server(&stream_id).await;
+                    return Err(error);
+                }
+            };
+            let result: Result<()> = async {
+                let (host, port) = crate::sip::gb28181::sdp_builder::parse_passive_video_target(
+                    response.body.as_deref().unwrap_or_default(),
+                    device.ip.as_deref(),
+                )
+                .map_err(|error| anyhow::anyhow!(error))?;
+                let waiters = self.media_waiter_manager();
+                let (_, rx) = waiters.register(&call_id, &stream_id, "rtp", timeout_secs);
+                let first = zlm.connect_rtp_server(&stream_id, &host, port, None).await;
+                let connected = if first.is_err() {
+                    if let Some(fallback) = device
+                        .ip
+                        .as_deref()
+                        .filter(|ip| !ip.is_empty() && *ip != host)
+                    {
+                        zlm.connect_rtp_server(&stream_id, fallback, port, None).await
+                    } else {
+                        first
+                    }
+                } else {
+                    first
+                };
+                if let Err(error) = connected {
+                    waiters.cancel_by_call_id(&call_id);
+                    let detail = if zlm.secret.is_empty() {
+                        "ZLM connection failed".to_string()
+                    } else {
+                        error.to_string().replace(&zlm.secret, "[redacted]")
+                    };
+                    return Err(anyhow::anyhow!(detail));
+                }
+                match tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), rx).await {
+                    Ok(Ok(crate::sip::gb28181::media_waiter::MediaWaitResult::MediaReady {
+                        zlm_stream_id, app,
+                    })) if zlm_stream_id == stream_id && app == "rtp" => Ok(()),
+                    _ => {
+                        waiters.cancel_by_call_id(&call_id);
+                        Err(anyhow::anyhow!("TCP-PASSIVE media did not become ready"))
+                    }
+                }
+            }
+            .await;
+            if let Err(error) = result {
+                let _ = zlm.close_rtp_server(&stream_id).await;
+                let _ = self.send_session_bye_by_call_id(&call_id).await;
+                return Err(error);
+            }
+            return Ok(stream_id);
+        }
+
         let result = self
             .send_play_invite_and_wait_media(
                 device_id,
@@ -8174,7 +8263,7 @@ f=v/1/96/1/2/1/1/0
                 &stream_id,
                 Some(&ssrc),
                 timeout_secs,
-                if is_tcp { "TCP-ACTIVE" } else { "UDP" },
+                &transport_mode,
             )
             .await;
 

@@ -6,13 +6,7 @@ use crate::response::ApiResult;
 use crate::sip::gb28181::media_waiter::MediaWaitResult;
 use crate::AppState;
 
-fn live_media_mode(stream_mode: Option<&str>, transport: Option<&str>) -> String {
-    stream_mode
-        .filter(|s| !s.is_empty())
-        .or(transport.filter(|s| !s.is_empty()))
-        .unwrap_or("UDP")
-        .to_ascii_uppercase()
-}
+use crate::sip::gb28181::sdp_builder::live_media_mode;
 
 #[cfg(test)]
 mod live_media_mode_tests {
