@@ -628,6 +628,18 @@ async fn schedule_live_media_loss_check(state: &AppState, data: &StreamChangedDa
     schedule_live_rtp_loss_check(state, &data.stream, data.media_server_id.as_deref()).await;
 }
 
+// GB SIP media sessions currently allocate their RTP server on the primary
+// client. A same-named source on another node cannot confirm media arrival.
+fn is_primary_media_node(state: &AppState, server_id: Option<&str>) -> bool {
+    let Some(client) = state.zlm_client.as_ref() else {
+        return false;
+    };
+    let Some(server_id) = server_id else {
+        return false;
+    };
+    state.zlm_server_id(client).as_deref() == Some(server_id)
+}
+
 async fn schedule_live_rtp_loss_check(
     state: &AppState,
     stream_id: &str,
@@ -773,7 +785,11 @@ async fn sync_stream_changed(state: &AppState, data: &StreamChangedData) {
     // Phase 3.1: 当 RTP 流注册时，通知 media_waiter_manager
     // 让 play_start 等媒体到达的 handler 收到 MediaReady 后返回。
     if data.register && data.app == "rtp" && data.vhost == "__defaultVhost__" {
-        if let Some(ref sip_server) = state.sip_server {
+        if let Some(sip_server) = state
+            .sip_server
+            .as_ref()
+            .filter(|_| is_primary_media_node(state, data.media_server_id.as_deref()))
+        {
             let sip = sip_server.as_ref();
             let resolved = sip
                 .media_waiter_manager()
@@ -1799,7 +1815,11 @@ pub(crate) async fn handle_webhook_inner(
             if let Some(data) = serde_json::from_value::<StreamChangedData>(event.clone()).ok() {
                 tracing::info!("Stream started: app={} stream={}", data.app, data.stream);
                 // 通知 media waiter（通过 call_id 或 stream_id）
-                if data.register && data.app == "rtp" && data.vhost == "__defaultVhost__" {
+                if data.register
+                    && data.app == "rtp"
+                    && data.vhost == "__defaultVhost__"
+                    && is_primary_media_node(state, data.media_server_id.as_deref())
+                {
                     if let Some(ref sip_server) = state.sip_server {
                         let sip = sip_server.as_ref();
                         let resolved = sip
@@ -2932,6 +2952,9 @@ mod tests {
         ));
         let waiter = sip.media_waiter_manager();
         state.sip_server = Some(sip);
+        let zlm = std::sync::Arc::new(crate::zlm::ZlmClient::new("127.0.0.1", 9, "secret"));
+        state.zlm_client = Some(zlm.clone());
+        state.zlm_clients.insert("primary".into(), zlm);
         let (_, mut rx) = waiter.register("play-test", "device_channel", "rtp", 10);
 
         let opened = serde_json::json!({
@@ -2946,15 +2969,43 @@ mod tests {
         ));
         assert_eq!(waiter.active_count(), 1);
 
-        for (hook, app, vhost, registered) in [
-            ("on_stream_started", "rtp", "other", true),
-            ("on_stream_started", "other", "__defaultVhost__", true),
-            ("on_stream_started", "rtp", "__defaultVhost__", false),
-            ("on_stream_changed", "rtp", "other", true),
+        for (hook, app, vhost, registered, node) in [
+            ("on_stream_started", "rtp", "other", true, Some("primary")),
+            (
+                "on_stream_started",
+                "other",
+                "__defaultVhost__",
+                true,
+                Some("primary"),
+            ),
+            (
+                "on_stream_started",
+                "rtp",
+                "__defaultVhost__",
+                false,
+                Some("primary"),
+            ),
+            ("on_stream_changed", "rtp", "other", true, Some("primary")),
+            (
+                "on_stream_started",
+                "rtp",
+                "__defaultVhost__",
+                true,
+                Some("secondary"),
+            ),
+            (
+                "on_stream_changed",
+                "rtp",
+                "__defaultVhost__",
+                true,
+                Some("secondary"),
+            ),
+            ("on_stream_started", "rtp", "__defaultVhost__", true, None),
+            ("on_stream_changed", "rtp", "__defaultVhost__", true, None),
         ] {
             let event = serde_json::json!({
                 "hook_name": hook, "schema": "rtsp", "app": app,
-                "stream": "device_channel", "vhost": vhost, "regist": registered
+                "stream": "device_channel", "vhost": vhost, "regist": registered, "mediaServerId": node
             });
             let _ = handle_webhook_inner(&state, event, None).await;
             assert!(
@@ -2972,11 +3023,29 @@ mod tests {
             "app": "rtp",
             "stream": "device_channel",
             "vhost": "__defaultVhost__",
+            "mediaServerId": "primary",
             "regist": true
         });
         let _ = handle_webhook_inner(&state, arrived, None).await;
         assert!(matches!(
             rx.await,
+            Ok(crate::sip::gb28181::media_waiter::MediaWaitResult::MediaReady { .. })
+        ));
+
+        let mut event = serde_json::json!({"hook_name":"on_stream_changed", "schema":"rtsp", "app":"rtp", "stream":"early", "vhost":"__defaultVhost__", "regist":true, "mediaServerId":"secondary"});
+        let _ = handle_webhook_inner(&state, event.clone(), None).await;
+        let (_, mut early_rx) = waiter.register("early-call", "early", "rtp", 10);
+        assert!(
+            matches!(
+                early_rx.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ),
+            "foreign node created early-ready entry"
+        );
+        event["mediaServerId"] = "primary".into();
+        let _ = handle_webhook_inner(&state, event, None).await;
+        assert!(matches!(
+            early_rx.await,
             Ok(crate::sip::gb28181::media_waiter::MediaWaitResult::MediaReady { .. })
         ));
     }
