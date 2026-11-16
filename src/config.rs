@@ -373,6 +373,9 @@ pub struct ZlmConfig {
     pub stream_timeout: u64,
     pub hook_enabled: bool,
     pub hook_url: String,
+    /// Treat HLS as a recording that prevents no-reader cleanup.
+    #[serde(default = "default_true")]
+    pub idle_hls_is_recording: bool,
     /// Phase 4 follow-up: 节点健康检查配置（可从 [zlm.keepalive] 覆盖）
     #[serde(default)]
     pub keepalive: ZlmKeepaliveConfig,
@@ -396,6 +399,7 @@ impl Default for ZlmConfig {
             stream_timeout: 10,
             hook_enabled: true,
             hook_url: "http://127.0.0.1:18080/api/zlm/hook".to_string(),
+            idle_hls_is_recording: true,
             keepalive: ZlmKeepaliveConfig::default(),
         }
     }

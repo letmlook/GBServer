@@ -49,7 +49,7 @@
 
 无人观看回调已要求精确匹配节点，并在媒体信息或录像状态不可确认时保持流；兼容 ZLM 顶层媒体信息，分别查询 HLS 与 MP4 录像状态。回调在查询前记录 Call-ID、查询后复核并按原 Call-ID 发 BYE；并发测试覆盖查询期间新会话替换，以及 BYE 发送失败。复核到清理之间仍存在竞态，且 ZLM 回调没有会话代际标识：旧回调在新流建立后才到达仍无法可靠区分。需完善生命周期协调与真实 ZLM 回归，不能将当前保护视为彻底解决。
 
-本机隔离联调 `gbdevice/scripts/smoke_local_tcp.py --skip-build --idle-cleanup` 在禁用 HLS 的 ZLM 上验证真实无人观看回调、BYE、编码器和 RTP 服务退出及重播解码。该镜像启用默认 HLS 时报告 `isRecordingHLS=true`，当前判定会保留流；需要明确 HLS 输出和持久录像的策略，不能将禁用 HLS 的结果视为默认配置通过。真实 ZLM 的 `getMediaInfo` 可返回带流身份的顶层字段而没有 `online`，已按实测兼容。
+本机隔离联调 `gbdevice/scripts/smoke_local_tcp.py --skip-build --idle-cleanup` 在 HLS 开启且显式配置 `GBSERVER__ZLM__IDLE_HLS_IS_RECORDING=false` 时，验证真实无人观看回调、BYE、编码器和 RTP 服务退出及重播解码。`--idle-protect-hls` 验证默认策略保留活动 HLS。配置默认 `true`；设为 `false` 会把所有 HLS 视为临时播放输出，包括通过外部 ZLM API 启动的 HLS，可能使其被无人观看回收；MP4 录像仍受保护。真实 ZLM 的 `getMediaInfo` 可返回带流身份的顶层字段而没有 `online`，已按实测兼容。
 
 直播停止 API 已返回 ZLM 清理请求状态，直播页面和通道播放弹窗会提示未确认；
 真实设备上的停止与媒体清理仍需验收。

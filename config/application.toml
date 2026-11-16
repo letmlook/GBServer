@@ -132,6 +132,9 @@ latency_probe_timeout_ms = 5000
 stream_timeout = 10
 hook_enabled = true
 hook_url = "http://127.0.0.1:18080/api/zlm/hook"
+# 默认为 true：无人观看时，HLS 录制也会阻止回收。
+# 若 HLS 仅用于临时播放且不需保留录像，可显式设为 false；MP4 录像仍受保护。
+# idle_hls_is_recording = true
 
 # 节点健康检查配置（Phase 4 follow-up）
 # - timeout_secs：单次 keepalive 超时阈值（默认 30s）

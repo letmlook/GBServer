@@ -1011,10 +1011,21 @@ async fn decide_idle_stream(state: &AppState, data: &StreamNoneReaderData) -> Id
         }
 
         // 3. 正在录像
-        match client
-            .is_recording("__defaultVhost__", &data.app, &data.stream)
-            .await
-        {
+        let protect_hls = state
+            .config
+            .zlm
+            .as_ref()
+            .map_or(true, |zlm| zlm.idle_hls_is_recording);
+        let recording = if protect_hls {
+            client
+                .is_recording("__defaultVhost__", &data.app, &data.stream)
+                .await
+        } else {
+            client
+                .is_mp4_recording("__defaultVhost__", &data.app, &data.stream)
+                .await
+        };
+        match recording {
             Ok(true) => return IdleStreamDecision::keep("ZLM 正在录像"),
             Ok(false) => {}
             Err(e) => {
@@ -2330,6 +2341,44 @@ mod abl_payload_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn idle_hls_policy_preserves_mp4_recording() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let mp4 = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = mp4.clone();
+        let router = axum::Router::new()
+            .route("/index/api/getMediaInfo", axum::routing::get(|| async {
+                axum::Json(serde_json::json!({"code":0,"online":true,"readerCount":0,"totalReaderCount":0}))
+            }))
+            .route("/index/api/isRecording", axum::routing::get(move |axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String,String>>| {
+                let flag = flag.clone();
+                async move { axum::Json(serde_json::json!({"code":0,"status": query.get("type").is_some_and(|t| t == "0") || flag.load(Ordering::SeqCst)})) }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let web = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let mut state = crate::test_support::app_state().await;
+        state.zlm_clients.insert(
+            "primary".into(),
+            std::sync::Arc::new(crate::zlm::ZlmClient::new("127.0.0.1", port, "secret")),
+        );
+        let data = StreamNoneReaderData {
+            schema: "rtsp".into(),
+            app: "rtp".into(),
+            stream: "34020000001320000001_34020000001310000001".into(),
+            vhost: None,
+            media_server_id: Some("primary".into()),
+        };
+        assert!(!decide_idle_stream(&state, &data).await.close);
+        let mut config = crate::config::ZlmConfig::default();
+        config.idle_hls_is_recording = false;
+        std::sync::Arc::make_mut(&mut state.config).zlm = Some(config);
+        assert!(decide_idle_stream(&state, &data).await.close);
+        mp4.store(true, Ordering::SeqCst);
+        assert!(!decide_idle_stream(&state, &data).await.close);
+        web.abort();
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn idle_cleanup_fails_closed_if_bye_cannot_be_sent() {

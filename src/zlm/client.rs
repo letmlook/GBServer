@@ -747,6 +747,10 @@ impl ZlmClient {
         Ok(false)
     }
 
+    pub async fn is_mp4_recording(&self, vhost: &str, app: &str, stream: &str) -> Result<bool> {
+        self.is_recording_type(vhost, app, stream, "1").await
+    }
+
     async fn is_recording_type(
         &self,
         vhost: &str,
