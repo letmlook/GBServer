@@ -1949,6 +1949,15 @@ pub(crate) async fn handle_webhook_inner(
                         data.stream
                     );
 
+                    // Live RTP servers are created in ZLM's default vhost.
+                    // A same-named stream in another (or unknown) vhost is
+                    // not evidence that this session has no viewers.
+                    if data.vhost.as_deref() != Some("__defaultVhost__") {
+                        return Json(none_reader_response(&IdleStreamDecision::keep(
+                            "媒体虚拟主机不匹配，保持直播",
+                        )));
+                    }
+
                     let Some(sip) = state.sip_server.as_ref() else {
                         return Json(none_reader_response(&IdleStreamDecision::keep(
                             "SIP 服务不可用，保持媒体流",
@@ -1971,6 +1980,11 @@ pub(crate) async fn handle_webhook_inner(
                     } else {
                         None
                     };
+                    if !session.as_ref().is_some_and(|s| s.zlm_app == data.app) {
+                        return Json(none_reader_response(&IdleStreamDecision::keep(
+                            "媒体应用与直播会话不匹配，保持直播",
+                        )));
+                    }
                     let mut decision = decide_idle_stream(state, &data).await;
                     if decision.close {
                         let current = if let Some(sip) = state.sip_server.as_ref() {
@@ -2435,7 +2449,29 @@ mod tests {
         state.zlm_clients.insert("primary".into(), client.clone());
         state.zlm_client = Some(client);
         state.sip_server = Some(sip.clone());
-        let event = serde_json::json!({"hook_name":"on_stream_none_reader", "schema":"rtsp", "app":"rtp", "stream":stream, "mediaServerId":"primary"});
+        for (app, vhost) in [
+            ("other", Some("__defaultVhost__")),
+            ("rtp", Some("other")),
+            ("rtp", None),
+        ] {
+            let event = serde_json::json!({"hook_name":"on_stream_none_reader", "schema":"rtsp", "app":app, "stream":stream, "vhost":vhost, "mediaServerId":"primary"});
+            let response = handle_webhook_inner(&state, event, None).await;
+            assert_eq!(response.0["close"], false);
+            assert_eq!(
+                closes.load(Ordering::SeqCst),
+                0,
+                "different or unknown stream identity must not close RTP"
+            );
+            assert_eq!(
+                sip.invite_session_manager()
+                    .get("live")
+                    .await
+                    .unwrap()
+                    .status,
+                InviteSessionStatus::Active
+            );
+        }
+        let event = serde_json::json!({"hook_name":"on_stream_none_reader", "schema":"rtsp", "app":"rtp", "stream":stream, "vhost":"__defaultVhost__", "mediaServerId":"primary"});
         let response = handle_webhook_inner(&state, event, None).await;
         assert_eq!(
             response.0["close"], false,
@@ -2498,7 +2534,7 @@ mod tests {
         state.zlm_client = Some(client);
         state.sip_server = Some(sip.clone());
         let _guard = sip.live_stream_lock(stream).lock().await;
-        let event = serde_json::json!({"hook_name":"on_stream_none_reader", "schema":"rtsp", "app":"rtp", "stream":stream, "mediaServerId":"primary"});
+        let event = serde_json::json!({"hook_name":"on_stream_none_reader", "schema":"rtsp", "app":"rtp", "stream":stream, "vhost":"__defaultVhost__", "mediaServerId":"primary"});
         let response = tokio::time::timeout(
             std::time::Duration::from_secs(1),
             handle_webhook_inner(&state, event, None),
@@ -2631,7 +2667,7 @@ mod tests {
         state.zlm_clients.insert("primary".into(), client.clone());
         state.zlm_client = Some(client);
         state.sip_server = Some(sip);
-        let event = serde_json::json!({"hook_name":"on_stream_none_reader","schema":"rtsp","app":"rtp","stream":stream,"mediaServerId":"primary"});
+        let event = serde_json::json!({"hook_name":"on_stream_none_reader","schema":"rtsp","app":"rtp","stream":stream,"vhost":"__defaultVhost__","mediaServerId":"primary"});
         let task = tokio::spawn(async move { handle_webhook_inner(&state, event, None).await.0 });
         tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
             .await
