@@ -45,7 +45,7 @@
 
 ### 🟠 GB 直播 TCP 媒体断开与迟到 hook（2026-11-16）
 
-隔离 GBServer/ZLM 的 TCP-ACTIVE 直播中，仅终止设备编码器、保持 SIP 在线：ZLM 发出流注销事件并移除 RTP 服务，但 35 秒内未观察到平台 BYE。UDP RTP 超时路径已绑定直播会话并完成 BYE 与重播验证；TCP-PASSIVE 尚需专项验证。重现入口：相邻 GBDevice 的 `python3 scripts/smoke_local_tcp.py --skip-build --media-loss --media-loss-mode TCP-ACTIVE`。实现 TCP 断流清理时必须考虑多协议注销事件、旧事件迟到、同名流重建与多 ZLM 节点，避免误关闭新会话；UDP 超时 hook 也需要补充这些并发和节点隔离验证。X99 未部署本轮修改。
+隔离 Mac GBServer/ZLM 联调已验证 UDP、TCP-ACTIVE、TCP-PASSIVE：仅终止设备编码器、保持 SIP 在线时，平台发出 BYE，RTP 服务释放，重播可解码。TCP 注销回调仅在主节点匹配且查证 RTP 服务已消失后，按原 Call-ID 原子认领直播会话，避免重复通知及误关闭同名新流；TCP-PASSIVE 发 INVITE 前也会绑定流标识。重现入口：相邻 GBDevice 的 `python3 scripts/smoke_local_tcp.py --skip-build --media-loss --media-loss-mode TCP-ACTIVE`（可将模式改为 TCP-PASSIVE，省略模式使用 UDP）。仍需补充多节点、旧回调迟到和同名流快速重建的端到端压力测试；现有 UDP 超时 hook 仍需节点与代际隔离。X99 未部署本轮修改。
 
 直播停止 API 已返回 ZLM 清理请求状态，直播页面和通道播放弹窗会提示未确认；
 真实设备上的停止与媒体清理仍需验收。

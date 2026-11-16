@@ -7046,6 +7046,27 @@ f=v/1/96/1/2/1/1/0
         &self,
         session: crate::sip::gb28181::invite_session::InviteSession,
     ) -> Result<String> {
+        self.send_invite_session_bye_inner(session, true).await
+    }
+
+    pub async fn send_bye_for_missing_live_rtp(&self, call_id: &str, stream_id: &str) -> Result<Option<String>> {
+        let Some(session) = self.invite_session_manager.claim_live_media_loss(call_id, stream_id).await else {
+            return Ok(None);
+        };
+        match self.send_invite_session_bye_inner(session, false).await {
+            Ok(id) => Ok(Some(id)),
+            Err(error) => {
+                self.invite_session_manager.release_live_media_loss(call_id, stream_id).await;
+                Err(error)
+            }
+        }
+    }
+
+    async fn send_invite_session_bye_inner(
+        &self,
+        session: crate::sip::gb28181::invite_session::InviteSession,
+        close_rtp: bool,
+    ) -> Result<String> {
         let playback_send_guard = if session.stream_type == StreamType::Playback {
             Some(self.playback_control_send_lock.lock().await)
         } else {
@@ -7127,7 +7148,7 @@ f=v/1/96/1/2/1/1/0
             .await;
         drop(playback_send_guard);
 
-        if let Some(ref stream_id) = session.zlm_stream_id {
+        if let (true, Some(ref stream_id)) = (close_rtp, &session.zlm_stream_id) {
             if let Some(ref zlm) = self.zlm_client {
                 let _ = zlm.close_rtp_server(stream_id).await;
             }
@@ -7557,6 +7578,21 @@ f=v/1/96/1/2/1/1/0
             device_id, channel_id, media_port, ssrc, call_id, media_mode, None,
         )
         .await
+    }
+
+    pub async fn send_play_invite_and_wait_for_stream(
+        &self,
+        device_id: &str,
+        channel_id: &str,
+        media_port: u16,
+        ssrc: Option<&str>,
+        media_mode: &str,
+        stream_id: &str,
+    ) -> Result<(String, SipResponse)> {
+        let call_id = format!("play_{}_{}", device_id, chrono::Utc::now().timestamp_millis());
+        self.send_play_invite_and_wait_with_call_id(
+            device_id, channel_id, media_port, ssrc, call_id, media_mode, Some(stream_id),
+        ).await
     }
 
     async fn send_play_invite_and_wait_with_call_id(

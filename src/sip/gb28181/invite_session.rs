@@ -501,6 +501,36 @@ impl InviteSessionManager {
         Some(self.sessions.write().await)
     }
 
+    /// Claim exactly one active live dialog for media-loss cleanup.
+    pub async fn claim_live_media_loss(&self, call_id: &str, stream_id: &str) -> Option<InviteSession> {
+        let mut sessions = self.sessions.write().await;
+        let session = sessions.get_mut(call_id)?;
+        if session.status != InviteSessionStatus::Active
+            || session.stream_type != StreamType::Play
+            || session.zlm_stream_id.as_deref() != Some(stream_id)
+        {
+            return None;
+        }
+        session.status = InviteSessionStatus::Terminating;
+        session.update_activity();
+        self.sync_to_store(session);
+        Some(session.clone())
+    }
+
+    pub async fn release_live_media_loss(&self, call_id: &str, stream_id: &str) {
+        let mut sessions = self.sessions.write().await;
+        if let Some(session) = sessions.get_mut(call_id) {
+            if session.status == InviteSessionStatus::Terminating
+                && session.stream_type == StreamType::Play
+                && session.zlm_stream_id.as_deref() == Some(stream_id)
+            {
+                session.status = InviteSessionStatus::Active;
+                session.update_activity();
+                self.sync_to_store(session);
+            }
+        }
+    }
+
     pub async fn update(&self, session: &InviteSession) {
         let mut guard = self.sessions.write().await;
         if guard
@@ -878,6 +908,23 @@ pub fn build_playback_sdp(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn media_loss_claim_is_exact_and_single_use() {
+        let manager = InviteSessionManager::new();
+        let mut session = InviteSession::new("old", "dev", "channel", StreamType::Play, "127.0.0.1:5060".parse().unwrap());
+        session.set_zlm_stream("dev_channel", "rtp");
+        session.status = InviteSessionStatus::Active;
+        manager.create(session).await;
+        assert!(manager.claim_live_media_loss("old", "wrong").await.is_none());
+        let (first, second) = tokio::join!(
+            manager.claim_live_media_loss("old", "dev_channel"),
+            manager.claim_live_media_loss("old", "dev_channel")
+        );
+        assert_eq!(usize::from(first.is_some()) + usize::from(second.is_some()), 1);
+        assert_eq!(manager.get("old").await.unwrap().status, InviteSessionStatus::Terminating);
+        assert!(manager.claim_live_media_loss("missing", "dev_channel").await.is_none());
+    }
 
     #[tokio::test]
     async fn original_to_header_requires_matching_tag_and_is_immutable() {

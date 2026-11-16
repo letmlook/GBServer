@@ -619,6 +619,42 @@ fn apply_absolute_stream_count(
     true
 }
 
+/// Capture the original dialog before scheduling the ZLM check: unregister events
+/// carry no generation identifier and can arrive after a replacement stream starts.
+async fn schedule_live_media_loss_check(state: &AppState, data: &StreamChangedData) {
+    if data.register || data.app != "rtp" {
+        return;
+    }
+    let (Some(sip), Some(zlm), Some(server_id)) = (
+        state.sip_server.as_ref(), state.zlm_client.as_ref(), data.media_server_id.as_deref(),
+    ) else { return };
+    if state.zlm_server_id(zlm).as_deref() != Some(server_id) {
+        return;
+    }
+    let Some(session) = sip.invite_session_manager().get_by_zlm_stream_id(&data.stream).await else { return };
+    if session.stream_type != crate::sip::gb28181::invite_session::StreamType::Play
+        || session.status != crate::sip::gb28181::invite_session::InviteSessionStatus::Active
+    {
+        return;
+    }
+    let sip = sip.clone();
+    let zlm = zlm.clone();
+    let stream = data.stream.clone();
+    tokio::spawn(async move {
+        // ZLM can emit unregister before it removes the associated RTP listener.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        match zlm.list_rtp_servers().await {
+            Ok(servers) if !servers.iter().any(|server| server.stream_id == stream) => {
+                if let Err(error) = sip.send_bye_for_missing_live_rtp(&session.call_id, &stream).await {
+                    tracing::warn!("Live media-loss BYE failed stream={}: {}", stream, error);
+                }
+            }
+            Ok(_) => {}
+            Err(error) => tracing::warn!("Cannot verify RTP listener for stream={}: {}", stream, error),
+        }
+    });
+}
+
 async fn sync_stream_changed(state: &AppState, data: &StreamChangedData) {
     let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let media_server_id = data.media_server_id.as_deref();
@@ -1217,6 +1253,7 @@ pub(crate) async fn handle_webhook_inner(
                     data.stream,
                     data.register
                 );
+                schedule_live_media_loss_check(&state, &data).await;
                 sync_stream_changed(&state, &data).await;
 
                 let ws_msg = serde_json::json!({

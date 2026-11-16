@@ -621,6 +621,10 @@ impl ZlmClient {
 
         let resp: ApiResponse<Vec<RtpServerInfo>> =
             self.request("/index/api/listRtpServer", &params).await?;
+        if resp.code != 0 {
+            return Err(anyhow!("listRtpServer failed: code={}", resp.code));
+        }
+        // ZLM master omits `data` when the RTP server list is empty.
         Ok(resp.data.unwrap_or_default())
     }
 
@@ -1429,6 +1433,33 @@ impl ZlmClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn list_rtp_servers_rejects_unreliable_results() {
+        for (body, success) in [
+            (serde_json::json!({"code": -100, "msg": "private-zlm-secret"}), false),
+            (serde_json::json!({"code": 0}), true),
+        ] {
+            let router = axum::Router::new().route(
+                "/index/api/listRtpServer",
+                axum::routing::get(move || {
+                    let body = body.clone();
+                    async move { axum::Json(body) }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            let result = ZlmClient::new("127.0.0.1", port, "private-zlm-secret")
+                .list_rtp_servers().await;
+            if success {
+                assert!(result.unwrap().is_empty());
+            } else {
+                assert!(!result.unwrap_err().to_string().contains("private-zlm-secret"));
+            }
+            server.abort();
+        }
+    }
 
     #[tokio::test]
     async fn close_streams_rejects_zlm_business_error() {

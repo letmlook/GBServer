@@ -472,12 +472,13 @@ pub async fn play_start(
         // 单靠 SIP 200 或 connectRtpServer 成功都不能证明流可播放。
         if is_tcp_passive {
             let (call_id, resp) = match sip
-                .send_play_invite_and_wait(
+                .send_play_invite_and_wait_for_stream(
                     &device_id,
                     &channel_id,
                     rtp_server.port,
                     Some(&ssrc),
                     &transport_mode,
+                    &stream_id,
                 )
                 .await
             {
