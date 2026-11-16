@@ -4153,6 +4153,44 @@ impl SipServer {
 
         tracing::info!("CANCEL received - CallID: {}", call_id);
 
+        // The existing INVITE response cache covers completed normal INVITEs.
+        // A CANCEL arriving after their final response must not tear down the dialog.
+        let mut cseq_parts = cseq.split_whitespace();
+        if let (Some(number), Some(method), None) =
+            (cseq_parts.next(), cseq_parts.next(), cseq_parts.next())
+        {
+            if method.eq_ignore_ascii_case("CANCEL") && number.parse::<u32>().is_ok() {
+                let invite_cseq = format!("{} INVITE", number);
+                let top_via = req.header("via").map(String::as_str).unwrap_or_default();
+                let key = crate::sip::gb28181::invite_txn::InviteTxnKey::new(
+                    &call_id,
+                    top_via,
+                    &invite_cseq,
+                );
+                if crate::sip::gb28181::invite_txn::get_fresh_response(
+                    crate::sip::gb28181::invite_txn::invite_txn_cache(),
+                    &key,
+                )
+                .is_some()
+                {
+                    let response = Parser::generate_response(
+                        200,
+                        "OK",
+                        &[
+                            ("Via", &via),
+                            ("From", &from),
+                            ("To", &to),
+                            ("Call-ID", &call_id),
+                            ("CSeq", &cseq),
+                        ],
+                        None,
+                    );
+                    Self::send_response(socket, addr, &response).await?;
+                    return Ok(());
+                }
+            }
+        }
+
         if let Some(mut session) = invite_session_manager.get(&call_id).await {
             if let Some(ref zlm) = zlm_client {
                 if let Some(ref stream_id) = session.zlm_stream_id {
@@ -10242,6 +10280,57 @@ mod dialog_tag_tests {
             assert!(via.contains("SIP/2.0/UDP device:5060;branch=z9hG4bKdevice"));
             assert!(via.contains(&format!("rport={}", peer.local_addr().unwrap().port())));
         }
+    }
+
+    #[tokio::test]
+    async fn late_cancel_does_not_end_completed_invite() {
+        let state = crate::test_support::app_state().await;
+        let platform = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sessions = Arc::new(SessionManager::new());
+        let call_id = "late-cancel-completed-test";
+        let via = "SIP/2.0/UDP proxy:5060;branch=z9hG4bKlate;rport";
+        sessions.create(call_id, "device", "channel", "Play").await;
+        let key = crate::sip::gb28181::invite_txn::InviteTxnKey::new(call_id, via, "8 INVITE");
+        crate::sip::gb28181::invite_txn::remember_response(
+            crate::sip::gb28181::invite_txn::invite_txn_cache(),
+            key.clone(),
+            "SIP/2.0 200 OK\r\n\r\n".into(),
+        );
+        let raw = format!("CANCEL sip:server@example SIP/2.0\r\nVia: {via}\r\nFrom: <sip:device@example>;tag=1\r\nTo: <sip:server@example>\r\nCall-ID: {call_id}\r\nCSeq: 8 CANCEL\r\nContent-Length: 0\r\n\r\n");
+        let SipMessage::Request(req) = Parser::parse(raw.as_bytes()).unwrap() else {
+            panic!("expected request")
+        };
+        SipServer::handle_cancel(
+            req,
+            peer.local_addr().unwrap(),
+            &Arc::new(SipConfig::default()),
+            &sessions,
+            &Arc::new(InviteSessionManager::new()),
+            &Arc::new(TalkManager::new()),
+            &None,
+            &state.pool,
+            &platform,
+        )
+        .await
+        .unwrap();
+        assert!(
+            sessions.get(call_id).await.is_some(),
+            "late CANCEL removed established session"
+        );
+        let mut buf = [0; 4096];
+        let (n, _) = peer.recv_from(&mut buf).await.unwrap();
+        let SipMessage::Response(response) = Parser::parse(&buf[..n]).unwrap() else {
+            panic!("expected response")
+        };
+        assert_eq!(response.status_code.code(), 200);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), peer.recv_from(&mut buf))
+                .await
+                .is_err(),
+            "late CANCEL generated an additional response"
+        );
+        crate::sip::gb28181::invite_txn::invite_txn_cache().remove(&key);
     }
 
     #[tokio::test]
