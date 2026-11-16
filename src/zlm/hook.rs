@@ -625,13 +625,31 @@ async fn schedule_live_media_loss_check(state: &AppState, data: &StreamChangedDa
     if data.register || data.app != "rtp" {
         return;
     }
+    schedule_live_rtp_loss_check(state, &data.stream, data.media_server_id.as_deref()).await;
+}
+
+async fn schedule_live_rtp_loss_check(
+    state: &AppState,
+    stream_id: &str,
+    media_server_id: Option<&str>,
+) {
     let (Some(sip), Some(zlm), Some(server_id)) = (
-        state.sip_server.as_ref(), state.zlm_client.as_ref(), data.media_server_id.as_deref(),
-    ) else { return };
+        state.sip_server.as_ref(),
+        state.zlm_client.as_ref(),
+        media_server_id,
+    ) else {
+        return;
+    };
     if state.zlm_server_id(zlm).as_deref() != Some(server_id) {
         return;
     }
-    let Some(session) = sip.invite_session_manager().get_by_zlm_stream_id(&data.stream).await else { return };
+    let Some(session) = sip
+        .invite_session_manager()
+        .get_by_zlm_stream_id(stream_id)
+        .await
+    else {
+        return;
+    };
     if session.stream_type != crate::sip::gb28181::invite_session::StreamType::Play
         || session.status != crate::sip::gb28181::invite_session::InviteSessionStatus::Active
     {
@@ -639,18 +657,25 @@ async fn schedule_live_media_loss_check(state: &AppState, data: &StreamChangedDa
     }
     let sip = sip.clone();
     let zlm = zlm.clone();
-    let stream = data.stream.clone();
+    let stream = stream_id.to_owned();
     tokio::spawn(async move {
         // ZLM can emit unregister before it removes the associated RTP listener.
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         match zlm.list_rtp_servers().await {
             Ok(servers) if !servers.iter().any(|server| server.stream_id == stream) => {
-                if let Err(error) = sip.send_bye_for_missing_live_rtp(&session.call_id, &stream).await {
+                if let Err(error) = sip
+                    .send_bye_for_missing_live_rtp(&session.call_id, &stream)
+                    .await
+                {
                     tracing::warn!("Live media-loss BYE failed stream={}: {}", stream, error);
                 }
             }
             Ok(_) => {}
-            Err(error) => tracing::warn!("Cannot verify RTP listener for stream={}: {}", stream, error),
+            Err(error) => tracing::warn!(
+                "Cannot verify RTP listener for stream={}: {}",
+                stream,
+                error
+            ),
         }
     });
 }
@@ -1769,20 +1794,36 @@ pub(crate) async fn handle_webhook_inner(
                     data.stream_id,
                     data.media_server_id.as_deref().unwrap_or("unknown")
                 );
-                // Clean up InviteSession associated with this stream
+                // Live sessions require node and RTP-list verification; the timeout
+                // can arrive after another session has reused the same stream name.
                 if let Some(ref sip_server) = state.sip_server {
                     let sip = sip_server.as_ref();
-                    match sip.send_session_bye_by_stream_id(&data.stream_id).await {
-                        Ok(call_id) => tracing::info!(
-                            "Sent BYE for timed-out RTP session stream={} call_id={}",
-                            data.stream_id,
-                            call_id
-                        ),
-                        Err(error) => tracing::warn!(
-                            "Failed to send BYE for timed-out RTP session stream={}: {}",
-                            data.stream_id,
-                            error
-                        ),
+                    let session = sip
+                        .invite_session_manager()
+                        .get_by_zlm_stream_id(&data.stream_id)
+                        .await;
+                    if session.as_ref().is_some_and(|s| {
+                        s.stream_type == crate::sip::gb28181::invite_session::StreamType::Play
+                    }) {
+                        schedule_live_rtp_loss_check(
+                            &state,
+                            &data.stream_id,
+                            data.media_server_id.as_deref(),
+                        )
+                        .await;
+                    } else if session.is_some() {
+                        match sip.send_session_bye_by_stream_id(&data.stream_id).await {
+                            Ok(call_id) => tracing::info!(
+                                "Sent BYE for timed-out RTP session stream={} call_id={}",
+                                data.stream_id,
+                                call_id
+                            ),
+                            Err(error) => tracing::warn!(
+                                "Failed to send BYE for timed-out RTP session stream={}: {}",
+                                data.stream_id,
+                                error
+                            ),
+                        }
                     }
                 }
             }
@@ -2257,6 +2298,155 @@ mod abl_payload_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn live_loss_callbacks_preserve_replacement_and_send_one_bye() {
+        use crate::sip::gb28181::invite_session::{InviteSession, InviteSessionStatus, StreamType};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let present = Arc::new(AtomicBool::new(false));
+        let flag = present.clone();
+        let router = axum::Router::new().route("/index/api/listRtpServer", axum::routing::get(move || {
+            let flag = flag.clone();
+            async move {
+                if flag.load(Ordering::SeqCst) {
+                    axum::Json(serde_json::json!({"code":0,"data":[{"port":30000,"stream_id":"dev_ch"}]}))
+                } else {
+                    axum::Json(serde_json::json!({"code":0}))
+                }
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let web = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let mut state = crate::test_support::app_state().await;
+        let sip = Arc::new(crate::sip::SipServer::new(
+            crate::config::SipConfig::default(),
+            state.pool.clone(),
+            None,
+        ));
+        let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        sip.set_test_udp_socket(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap())
+            .await;
+        let manager = sip.invite_session_manager();
+        let make_session = |id| {
+            let mut session = InviteSession::new(
+                id,
+                "dev",
+                "ch",
+                StreamType::Play,
+                receiver.local_addr().unwrap(),
+            );
+            session.set_zlm_stream("dev_ch", "rtp");
+            session.status = InviteSessionStatus::Active;
+            session
+        };
+        manager.create(make_session("old")).await;
+        let zlm = Arc::new(crate::zlm::ZlmClient::new("127.0.0.1", port, "secret"));
+        state.zlm_client = Some(zlm.clone());
+        state.zlm_clients.insert("primary".into(), zlm);
+        state.sip_server = Some(sip);
+
+        schedule_live_rtp_loss_check(&state, "dev_ch", Some("primary")).await;
+        manager
+            .update_status("old", InviteSessionStatus::Terminated)
+            .await;
+        manager.create(make_session("new")).await;
+        let mut buf = [0u8; 2048];
+        assert!(tokio::time::timeout(
+            std::time::Duration::from_millis(800),
+            receiver.recv(&mut buf)
+        )
+        .await
+        .is_err());
+        assert_eq!(
+            manager.get("new").await.unwrap().status,
+            InviteSessionStatus::Active
+        );
+
+        present.store(true, Ordering::SeqCst);
+        schedule_live_rtp_loss_check(&state, "dev_ch", Some("primary")).await;
+        assert!(tokio::time::timeout(
+            std::time::Duration::from_millis(800),
+            receiver.recv(&mut buf)
+        )
+        .await
+        .is_err());
+        assert_eq!(
+            manager.get("new").await.unwrap().status,
+            InviteSessionStatus::Active
+        );
+
+        present.store(false, Ordering::SeqCst);
+        for _ in 0..4 {
+            schedule_live_rtp_loss_check(&state, "dev_ch", Some("primary")).await;
+        }
+        let count =
+            tokio::time::timeout(std::time::Duration::from_secs(2), receiver.recv(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+        let message = std::str::from_utf8(&buf[..count]).unwrap();
+        assert!(message.contains("Call-ID: new"));
+        assert!(tokio::time::timeout(
+            std::time::Duration::from_millis(800),
+            receiver.recv(&mut buf)
+        )
+        .await
+        .is_err());
+        assert_eq!(
+            manager.get("new").await.unwrap().status,
+            InviteSessionStatus::Terminated
+        );
+        web.abort();
+    }
+
+    #[tokio::test]
+    async fn rtp_timeout_from_unknown_node_does_not_end_live_dialog() {
+        use crate::sip::gb28181::invite_session::{InviteSession, InviteSessionStatus, StreamType};
+        let mut state = crate::test_support::app_state().await;
+        let sip = std::sync::Arc::new(crate::sip::SipServer::new(
+            crate::config::SipConfig::default(),
+            state.pool.clone(),
+            None,
+        ));
+        let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        sip.set_test_udp_socket(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap())
+            .await;
+        let mut session = InviteSession::new(
+            "live-call",
+            "dev",
+            "ch",
+            StreamType::Play,
+            receiver.local_addr().unwrap(),
+        );
+        session.set_zlm_stream("dev_ch", "rtp");
+        session.status = InviteSessionStatus::Active;
+        sip.invite_session_manager().create(session).await;
+        let zlm = std::sync::Arc::new(crate::zlm::ZlmClient::new("127.0.0.1", 9, "secret"));
+        state.zlm_client = Some(zlm.clone());
+        state.zlm_clients.insert("primary".into(), zlm);
+        state.sip_server = Some(sip.clone());
+
+        let event = serde_json::json!({"hook_name":"on_rtp_server_timeout", "stream_id":"dev_ch", "port":30000, "mediaServerId":"other"});
+        let _ = handle_webhook_inner(&state, event, None).await;
+        let mut buf = [0u8; 2048];
+        assert!(tokio::time::timeout(
+            std::time::Duration::from_millis(800),
+            receiver.recv(&mut buf)
+        )
+        .await
+        .is_err());
+        assert_eq!(
+            sip.invite_session_manager()
+                .get("live-call")
+                .await
+                .unwrap()
+                .status,
+            InviteSessionStatus::Active
+        );
+    }
 
     #[cfg(test)]
     #[tokio::test]
