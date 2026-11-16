@@ -409,6 +409,19 @@ pub async fn send_sip_out_with_route(
     send_sip_out_with_variants(udp, addr, message, message).await
 }
 
+/// Only a single registered connection for this IP is safe to use.
+fn unique_tcp_route(
+    ip: std::net::IpAddr,
+    routes: impl IntoIterator<Item = (SocketAddr, TcpConnectionManager)>,
+) -> Option<(TcpConnectionManager, SocketAddr)> {
+    let mut matches = routes.into_iter().filter(|(peer, _)| peer.ip() == ip);
+    let (peer, manager) = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    Some((manager, peer))
+}
+
 /// Choose the wire form only after the transport route is known.
 pub async fn send_sip_out_with_variants(
     udp: &tokio::net::UdpSocket,
@@ -457,30 +470,12 @@ pub(crate) async fn send_sip_out_with_route_hook(
     // 如果同 IP 有多条连接还硬挑第一条，就会把给 A 设备的 BYE 发到 B 设备
     // 的连接上 —— 比回落到 UDP 更糟（错误地"成功"了）。因此只在
     // 该 IP 恰好只有一条连接时才兜底。
-    let by_ip: Option<(TcpConnectionManager, SocketAddr)> = {
-        let routes: Vec<_> = tcp_response_routes()
+    let by_ip = unique_tcp_route(
+        addr.ip(),
+        tcp_response_routes()
             .iter()
-            .map(|entry| entry.value().clone())
-            .collect();
-        let mut candidates: Vec<(TcpConnectionManager, SocketAddr)> = Vec::new();
-        for manager in routes {
-            if let Some(alt) = manager.find_by_ip(addr.ip()).await {
-                candidates.push((manager, alt));
-            }
-        }
-        match candidates.len() {
-            1 => candidates.pop(),
-            n if n > 1 => {
-                tracing::debug!(
-                    "{} 有 {} 条 TCP 连接且精确地址未命中，放弃 IP 兜底改走 UDP（避免发错设备）",
-                    addr.ip(),
-                    n
-                );
-                None
-            }
-            _ => None,
-        }
-    };
+            .map(|entry| (*entry.key(), entry.value().clone())),
+    );
     if let Some((mgr, tcp_addr)) = by_ip {
         before_send(SentSipRoute { over_tcp: true, peer: tcp_addr })?;
         match mgr.send_to(&tcp_addr, tcp_message).await {
@@ -509,6 +504,27 @@ pub(crate) async fn send_sip_out_with_route_hook(
 #[cfg(test)]
 mod outbound_transport_tests {
     use super::*;
+
+    #[test]
+    fn unique_route_counts_connections_instead_of_managers() {
+        let manager = TcpConnectionManager::new();
+        let device: SocketAddr = "192.0.2.1:5000".parse().unwrap();
+        let other: SocketAddr = "192.0.2.2:5001".parse().unwrap();
+        let same_ip: SocketAddr = "192.0.2.1:5002".parse().unwrap();
+        let selected = unique_tcp_route(
+            device.ip(),
+            vec![(device, manager.clone()), (other, manager.clone())],
+        );
+        assert_eq!(selected.map(|(_, peer)| peer), Some(device));
+        let ambiguous = unique_tcp_route(
+            device.ip(),
+            vec![(device, manager.clone()), (same_ip, manager)],
+        );
+        assert!(
+            ambiguous.is_none(),
+            "same IP with multiple connections must not be guessed"
+        );
+    }
 
     #[tokio::test]
     async fn failed_old_send_preserves_replacement_route() {
@@ -604,7 +620,10 @@ mod outbound_transport_tests {
         // 设备侧应收到完整消息
         let (mut accepted, _) = listener.accept().await.unwrap();
         let mut buf = vec![0u8; msg.len()];
-        accepted.read_exact(&mut buf).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), accepted.read_exact(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(String::from_utf8_lossy(&buf), msg);
 
         // UDP 侧不应有任何数据
@@ -620,13 +639,25 @@ mod outbound_transport_tests {
             Ok(Err(e)) => panic!("UDP 探测失败: {}", e),
         }
 
+        // 同一管理器还有另一 IP 的设备时，不能重复计数目标连接。
+        let other_addr: SocketAddr = "192.0.2.123:5060".parse().unwrap();
+        let other_client = TokioTcpStream::connect(listen_addr).await.unwrap();
+        mgr.add_connection(other_addr, other_client.into_split().1).await;
+        tcp_response_routes().insert(other_addr, mgr.clone());
+
         // 精确地址未命中时按 IP 兜底：换一个端口仍应命中同 IP 的连接
         let alt_addr: SocketAddr = format!("127.0.0.1:1").parse().unwrap();
         let route = send_sip_out_with_route(&udp, alt_addr, msg).await.unwrap();
         assert!(route.over_tcp);
         assert_eq!(route.peer, listen_addr);
+        tokio::time::timeout(std::time::Duration::from_secs(2), accepted.read_exact(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&buf), msg);
 
         tcp_response_routes().remove(&listen_addr);
+        tcp_response_routes().remove(&other_addr);
         let _ = udp_peer_addr;
     }
 
