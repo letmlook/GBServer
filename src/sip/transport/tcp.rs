@@ -1,4 +1,4 @@
-use bytes::BytesMut;
+use bytes::{Buf, BytesMut};
 use dashmap::DashMap;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -86,6 +86,10 @@ pub const MAX_SIP_BUFFER_BYTES: usize = MAX_SIP_MESSAGE_BYTES * 2;
 /// - `Ok(None)`：消息还没收全，等更多字节；
 /// - `Err`：缓冲已不可信（超上限），调用方**必须断开**这条连接。
 pub fn take_sip_message(buf: &mut BytesMut) -> anyhow::Result<Option<(SipMessage, Vec<u8>)>> {
+    // RFC 3261 §7.5: stream transports ignore CRLF before the start line.
+    while buf.starts_with(b"\r\n") {
+        buf.advance(2);
+    }
     if buf.is_empty() {
         return Ok(None);
     }
@@ -102,24 +106,58 @@ pub fn take_sip_message(buf: &mut BytesMut) -> anyhow::Result<Option<(SipMessage
         return Ok(None);
     };
 
-    // 只有头部需要文本化（正文可能是任意字节）
+    if header_end + 4 > MAX_SIP_MESSAGE_BYTES {
+        anyhow::bail!("SIP 头部超过消息大小上限");
+    }
+    // 只有头部需要文本化（正文可能是任意字节）。先展开折行，再对长度头
+    // 做唯一性及数值校验，避免无效长度被当作零导致后续报文错帧。
     let header_text = String::from_utf8_lossy(&buf[..header_end]);
-    let mut content_length: Option<usize> = None;
-    for line in header_text.split("\r\n") {
-        let lower = line.to_lowercase();
-        if lower.starts_with("content-length:") || lower.starts_with("l:") {
-            if let Some(len_str) = line.split(':').nth(1) {
-                content_length = len_str.trim().parse().ok();
-                break;
+    let mut content_length: Option<String> = None;
+    let mut previous_header = false;
+    let mut previous_is_length = false;
+    for line in header_text.split("\r\n").skip(1) {
+        if line.starts_with(' ') || line.starts_with('\t') {
+            if !previous_header {
+                anyhow::bail!("SIP 头部折行没有前置字段");
             }
+            if previous_is_length {
+                if let Some(value) = content_length.as_mut() {
+                    value.push(' ');
+                    value.push_str(line.trim());
+                }
+            }
+            continue;
+        }
+        let (name, value) = line
+            .split_once(':')
+            .ok_or_else(|| anyhow::anyhow!("无效 SIP 头部"))?;
+        let name = name.trim();
+        if name.is_empty() {
+            anyhow::bail!("空 SIP 头部名称");
+        }
+        previous_header = true;
+        previous_is_length =
+            name.eq_ignore_ascii_case("content-length") || name.eq_ignore_ascii_case("l");
+        if previous_is_length {
+            if content_length.is_some() {
+                anyhow::bail!("重复的 SIP Content-Length");
+            }
+            content_length = Some(value.trim().to_owned());
         }
     }
 
     let body_start = header_end + 4;
-    let body_len = content_length.unwrap_or(0);
-    if body_len > MAX_SIP_MESSAGE_BYTES {
+    let length = content_length.ok_or_else(|| anyhow::anyhow!("缺少 SIP Content-Length"))?;
+    let length = length.trim();
+    if length.is_empty() || !length.bytes().all(|b| b.is_ascii_digit()) {
+        anyhow::bail!("无效 SIP Content-Length");
+    }
+    let body_len: usize = length
+        .parse()
+        .map_err(|_| anyhow::anyhow!("SIP Content-Length 超出范围"))?;
+    if body_len > MAX_SIP_MESSAGE_BYTES - body_start {
         anyhow::bail!(
-            "SIP Content-Length {} 超过上限 {}",
+            "SIP Content-Length {} 与头部合计超过上限 {}",
             body_len,
             MAX_SIP_MESSAGE_BYTES
         );
@@ -720,6 +758,75 @@ mod outbound_transport_tests {
 #[cfg(test)]
 mod sip_framing_tests {
     use super::*;
+
+    #[test]
+    fn ignores_leading_crlf_even_when_fragmented() {
+        let mut buf = BytesMut::from(&b"\r"[..]);
+        assert!(take_sip_message(&mut buf).unwrap().is_none());
+        buf.extend_from_slice(b"\n\r\nSIP/2.0 200 OK\r\nContent-Length: 0\r\n\r\n");
+        let (_, wire) = take_sip_message(&mut buf).unwrap().unwrap();
+        assert_eq!(wire, b"SIP/2.0 200 OK\r\nContent-Length: 0\r\n\r\n");
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn rejects_ambiguous_or_invalid_tcp_content_length() {
+        for headers in [
+            "Via: SIP/2.0/TCP host",
+            "Content-Length: abc",
+            "Content-Length: -1",
+            "Content-Length: +1",
+            "Content-Length: 0\r\nl: 3",
+            "Content-Length: 0\r\nContent-Length: 0",
+            "Content-Length: 1\r\n 2",
+        ] {
+            let mut buf = BytesMut::from(
+                format!("MESSAGE sip:s@example SIP/2.0\r\n{}\r\n\r\nbody", headers).as_bytes(),
+            );
+            assert!(take_sip_message(&mut buf).is_err(), "accepted {headers:?}");
+        }
+    }
+
+    #[test]
+    fn message_limit_includes_headers_and_body() {
+        let prefix = format!(
+            "MESSAGE sip:s@example SIP/2.0\r\nContent-Length: 250\r\nX-Fill: {}\r\n\r\n",
+            "x".repeat(MAX_SIP_MESSAGE_BYTES - 200)
+        );
+        assert!(prefix.len() < MAX_SIP_MESSAGE_BYTES);
+        let mut buf = BytesMut::from(prefix.as_bytes());
+        assert!(take_sip_message(&mut buf).is_err());
+    }
+
+    #[test]
+    fn folded_and_compact_lengths_preserve_pipelined_frames() {
+        for header in ["Content-Length:\r\n 4", "l : 4"] {
+            let wire = format!("MESSAGE sip:s@example SIP/2.0\r\n{}\r\n\r\nbodySIP/2.0 200 OK\r\nContent-Length: 0\r\n\r\n", header);
+            let mut buf = BytesMut::from(wire.as_bytes());
+            let (message, first) = take_sip_message(&mut buf).unwrap().unwrap();
+            assert!(first.ends_with(b"\r\n\r\nbody"));
+            let SipMessage::Request(request) = message else {
+                panic!("expected request");
+            };
+            assert_eq!(request.body.as_deref(), Some("body"));
+            let (_, second) = take_sip_message(&mut buf).unwrap().unwrap();
+            assert!(second.starts_with(b"SIP/2.0 200 OK"));
+            assert!(buf.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn tcp_socket_rejects_ambiguous_length_before_following_message() {
+        let listener = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TokioTcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let (read, _) = server.into_split();
+        let mut reader = TcpReader::new(read);
+        client.write_all(b"MESSAGE sip:s@example SIP/2.0\r\nContent-Length: 0\r\nl: 4\r\n\r\nbodySIP/2.0 200 OK\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+        assert!(reader.read_message().await.is_err());
+    }
 
     #[test]
     fn fragmented_gb2312_xml_decodes_and_preserves_raw_wire_bytes() {
