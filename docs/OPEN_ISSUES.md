@@ -64,7 +64,7 @@ TCP 重连的同 IP 路由候选按已登记的连接地址计数，而不是重
 
 TCP SIP 分帧按 [RFC 3261 7.4.2 和 7.5](https://www.rfc-editor.org/rfc/rfc3261.html#section-7.4.2) 要求使用字节长度并忽略报文前的 CRLF；缺失、重复或非法 Content-Length 会使连接处理报错，避免正文被当成下一条消息。支持紧凑 `l` 及长度头折行；测试覆盖 GB2312 正文、粘包、分片和真实 socket。
 
-请求与响应解析器展开 SIP 头部续行，并在字段读取时识别紧凑名称；多个 Via 的事务读取取最上方一项，原始头顺序仍保留，折行 Content-Type 也参与 GBK/GB18030 解码。按 [RFC 3261 8.2.6.2](https://www.rfc-editor.org/rfc/rfc3261.html#section-8.2.6.2)，REGISTER、MESSAGE、BYE、OPTIONS、INVITE、INFO、PRACK、UPDATE、SUBSCRIBE、NOTIFY、REFER、CANCEL 及通用错误应答返回完整有序的 Via 链，注册重传指纹也包含该链；请求重新序列化保留 Via 链。上述方法以本机测试覆盖 Via 保留，完整多代理路由及事务行为仍需核对，不能据此宣称完整代理互通。正常入站 INVITE 的 200 应答仍在缓存中且 Call-ID、顶层 Via、CSeq 匹配时，迟到 CANCEL 返回 200 且不销毁会话。本保护不覆盖缓存过期、对讲或级联；其他 CANCEL 处理仍会发送 CSeq 为 CANCEL 的 487，并可能错误销毁会话。进行中事务、重传和最终应答竞争尚需完整事务层处理。
+请求与响应解析器展开 SIP 头部续行，并在字段读取时识别紧凑名称；多个 Via 的事务读取取最上方一项，原始头顺序仍保留，折行 Content-Type 也参与 GBK/GB18030 解码。按 [RFC 3261 8.2.6.2](https://www.rfc-editor.org/rfc/rfc3261.html#section-8.2.6.2)，REGISTER、MESSAGE、BYE、OPTIONS、INVITE、INFO、PRACK、UPDATE、SUBSCRIBE、NOTIFY、REFER、CANCEL 及通用错误应答返回完整有序的 Via 链，注册重传指纹也包含该链；请求重新序列化保留 Via 链。上述方法以本机测试覆盖 Via 保留，完整多代理路由及事务行为仍需核对，不能据此宣称完整代理互通。正常入站 INVITE 的 200 应答仍在缓存中且 Call-ID、CSeq 及顶层 Via 的 branch 和 sent-by 匹配时，迟到 CANCEL 返回 200 且不销毁会话。此匹配额外要求 Call-ID 和 CSeq 相等，旧式 branch 仅支持原始 Via 完全相同的缓存命中；本保护不覆盖缓存过期、对讲或级联；其他 CANCEL 处理仍会发送 CSeq 为 CANCEL 的 487，并可能错误销毁会话。进行中事务、重传和最终应答竞争尚需完整事务层处理。
 
 Via 分支提取只读取最上层，忽略引号内容中的分隔符，并拒绝重复或不符合 token 格式的 branch；服务端响应关联和客户端事务共用此规则。自动测试覆盖合并 Via、引号和伪造下层分支；这不代表所有 Via 参数均已完整解析。
 

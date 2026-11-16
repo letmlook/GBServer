@@ -101,6 +101,39 @@ pub fn get_fresh_response(
     }
 }
 
+/// Match a cached successful INVITE to a CANCEL using the top Via branch and
+/// sent-by. The cache additionally requires Call-ID and CSeq to agree.
+/// Legacy non-cookie branches retain the existing exact-key behavior only.
+pub fn has_completed_invite_for_cancel(
+    cache: &DashMap<InviteTxnKey, CachedInviteResponse>,
+    key: &InviteTxnKey,
+) -> bool {
+    if get_fresh_response(cache, key).is_some() {
+        return true;
+    }
+    let Some(via) = crate::sip::core::header::ViaHeader::parse(&key.via) else {
+        return false;
+    };
+    let Some(branch) = via.branch().filter(|branch| branch.starts_with("z9hG4bK")) else {
+        return false;
+    };
+    let now = Instant::now();
+    cache.iter().any(|entry| {
+        if !entry.value().is_fresh(now)
+            || entry.key().call_id != key.call_id
+            || entry.key().cseq != key.cseq
+        {
+            return false;
+        }
+        let Some(original) = crate::sip::core::header::ViaHeader::parse(&entry.key().via) else {
+            return false;
+        };
+        original.branch() == Some(branch)
+            && original.host.eq_ignore_ascii_case(&via.host)
+            && original.port == via.port
+    })
+}
+
 /// 记下一条**成功应答**的 INVITE 响应，供后续重传原样重发。
 pub fn remember_response(
     cache: &DashMap<InviteTxnKey, CachedInviteResponse>,
@@ -143,6 +176,47 @@ mod tests {
             "SIP/2.0/UDP 10.0.0.9:5060;branch=z9hG4bKa1",
             "1 INVITE",
         )
+    }
+
+    #[test]
+    fn cancel_matches_only_fresh_top_branch_and_sent_by() {
+        let cache = DashMap::new();
+        let invite = InviteTxnKey::new(
+            "call",
+            "SIP/2.0/UDP Proxy:5060;branch=z9hG4bK1;rport, SIP/2.0/UDP other;branch=z9hG4bK2",
+            "8 INVITE",
+        );
+        remember_response(&cache, invite.clone(), "ok".into());
+        let make = |via: &str| InviteTxnKey::new("call", via, "8 INVITE");
+        assert!(has_completed_invite_for_cancel(
+            &cache,
+            &make("SIP/2.0/UDP proxy;branch=z9hG4bK1")
+        ));
+        assert!(!has_completed_invite_for_cancel(
+            &cache,
+            &make("SIP/2.0/UDP proxy;branch=z9hG4bK2")
+        ));
+        assert!(!has_completed_invite_for_cancel(
+            &cache,
+            &make("SIP/2.0/UDP other;branch=z9hG4bK1")
+        ));
+        assert!(!has_completed_invite_for_cancel(
+            &cache,
+            &make("SIP/2.0/UDP proxy:5061;branch=z9hG4bK1")
+        ));
+        assert!(!has_completed_invite_for_cancel(
+            &cache,
+            &InviteTxnKey::new("other", &invite.via, "8 INVITE")
+        ));
+        assert!(!has_completed_invite_for_cancel(
+            &cache,
+            &InviteTxnKey::new("call", &invite.via, "9 INVITE")
+        ));
+        cache.get_mut(&invite).unwrap().at = Instant::now() - INVITE_TXN_TTL;
+        assert!(!has_completed_invite_for_cancel(
+            &cache,
+            &make("SIP/2.0/UDP proxy;branch=z9hG4bK1")
+        ));
     }
 
     /// **回归**：重传（Call-ID / Via / CSeq 三者相同）必须命中同一条缓存。

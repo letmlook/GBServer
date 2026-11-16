@@ -4167,11 +4167,10 @@ impl SipServer {
                     top_via,
                     &invite_cseq,
                 );
-                if crate::sip::gb28181::invite_txn::get_fresh_response(
+                if crate::sip::gb28181::invite_txn::has_completed_invite_for_cancel(
                     crate::sip::gb28181::invite_txn::invite_txn_cache(),
                     &key,
                 )
-                .is_some()
                 {
                     let response = Parser::generate_response(
                         200,
@@ -10291,7 +10290,8 @@ mod dialog_tag_tests {
         let call_id = "late-cancel-completed-test";
         let via = "SIP/2.0/UDP proxy:5060;branch=z9hG4bKlate;rport";
         sessions.create(call_id, "device", "channel", "Play").await;
-        let key = crate::sip::gb28181::invite_txn::InviteTxnKey::new(call_id, via, "8 INVITE");
+        let invite_via = format!("{via}, SIP/2.0/UDP device:5060;branch=z9hG4bKdevice");
+        let key = crate::sip::gb28181::invite_txn::InviteTxnKey::new(call_id, &invite_via, "8 INVITE");
         crate::sip::gb28181::invite_txn::remember_response(
             crate::sip::gb28181::invite_txn::invite_txn_cache(),
             key.clone(),
