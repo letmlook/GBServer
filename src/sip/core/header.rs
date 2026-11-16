@@ -181,6 +181,67 @@ impl HeaderName {
     }
 }
 
+/// Extract the branch of the topmost Via, ignoring delimiters in quoted values.
+pub(crate) fn top_via_branch(via: &str) -> Option<&str> {
+    let mut fields = Vec::new();
+    let mut start = 0;
+    let mut quoted = false;
+    let mut escaped = false;
+    let mut ended = false;
+    for (index, ch) in via.char_indices() {
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                quoted = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => quoted = true,
+            ';' => {
+                fields.push(&via[start..index]);
+                start = index + 1;
+            }
+            ',' => {
+                fields.push(&via[start..index]);
+                ended = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    if quoted || escaped {
+        return None;
+    }
+    if !ended {
+        fields.push(&via[start..]);
+    }
+    let mut branch = None;
+    for field in fields.into_iter().skip(1) {
+        let (name, value) = match field.split_once('=') {
+            Some(pair) => pair,
+            None if field.trim().eq_ignore_ascii_case("branch") => return None,
+            None => continue,
+        };
+        if name.trim().eq_ignore_ascii_case("branch") {
+            let value = value.trim();
+            if branch.is_some()
+                || value.is_empty()
+                || !value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-.!%*_+`'~".contains(&b))
+            {
+                return None;
+            }
+            branch = Some(value);
+        }
+    }
+    branch
+}
+
 /// Via 头域解析结果
 #[derive(Debug, Clone)]
 pub struct ViaHeader {

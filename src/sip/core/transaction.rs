@@ -135,12 +135,7 @@ impl TransportInfo {
     }
 
     fn extract_branch(via: &str) -> Option<String> {
-        for part in via.split(';') {
-            if part.trim().starts_with("branch=") {
-                return Some(part.trim_start_matches("branch=").to_string());
-            }
-        }
-        None
+        crate::sip::core::header::top_via_branch(via).map(str::to_owned)
     }
 
     pub fn is_invite(&self) -> bool {
@@ -711,6 +706,22 @@ mod retransmit_tests {
             SipMessage::Request(r) => r,
             _ => panic!("expected request"),
         }
+    }
+
+    #[test]
+    fn transaction_branch_must_belong_to_top_via() {
+        let mut req = sample_request("via-chain");
+        req.set_header(
+            "via",
+            "SIP/2.0/UDP host;branch=z9hG4bKtop, SIP/2.0/UDP proxy;branch=z9hG4bKnext",
+        );
+        let info = TransportInfo::from_request(&req, "127.0.0.1:5061").unwrap();
+        assert_eq!(info.via_branch, "z9hG4bKtop");
+        req.set_header(
+            "via",
+            "SIP/2.0/UDP host;rport, SIP/2.0/UDP proxy;branch=z9hG4bKnext",
+        );
+        assert!(TransportInfo::from_request(&req, "127.0.0.1:5061").is_none());
     }
 
     fn fast_timers() -> TimerValues {

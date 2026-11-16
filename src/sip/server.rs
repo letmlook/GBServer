@@ -5726,11 +5726,7 @@ impl SipServer {
     }
 
     fn get_branch(via: &str) -> Option<String> {
-        via.split(';').skip(1).filter_map(|part| part.split_once('='))
-            .find(|(name, _)| name.trim().eq_ignore_ascii_case("branch"))
-            .map(|(_, value)| value.trim())
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned)
+        crate::sip::core::header::top_via_branch(via).map(str::to_owned)
     }
 
     fn parse_sdp(sdp: &str) -> std::collections::HashMap<String, String> {
@@ -10180,6 +10176,33 @@ mod dialog_tag_tests {
         assert_eq!(SipServer::get_branch("SIP/2.0/UDP host;branch=z9hG4bKCase"), Some("z9hG4bKCase".into()));
         assert_eq!(SipServer::get_branch("SIP/2.0/UDP host;other=1"), None);
         assert_eq!(SipServer::get_branch("SIP/2.0/UDP host;branch= "), None);
+    }
+
+    #[test]
+    fn via_branch_uses_only_top_hop_and_ignores_quoted_delimiters() {
+        assert_eq!(
+            SipServer::get_branch(
+                "SIP/2.0/TCP host;branch=z9hG4bKtop, SIP/2.0/TCP next;branch=z9hG4bKnext"
+            ),
+            Some("z9hG4bKtop".into())
+        );
+        assert_eq!(SipServer::get_branch("SIP/2.0/TCP host;note=\"x,;branch=fake\";branch=z9hG4bKtop, SIP/2.0/TCP next;branch=z9hG4bKnext"), Some("z9hG4bKtop".into()));
+        assert_eq!(
+            SipServer::get_branch("SIP/2.0/TCP host;note=\"x\\\";branch=fake\";branch=z9hG4bKtop"),
+            Some("z9hG4bKtop".into())
+        );
+        assert_eq!(
+            SipServer::get_branch("SIP/2.0/TCP host;rport, SIP/2.0/TCP next;branch=z9hG4bKnext"),
+            None
+        );
+        assert_eq!(
+            SipServer::get_branch("SIP/2.0/TCP host;branch=one;branch=two"),
+            None
+        );
+        assert_eq!(
+            SipServer::get_branch("SIP/2.0/TCP host;branch=\"bad\""),
+            None
+        );
     }
 
     #[tokio::test]

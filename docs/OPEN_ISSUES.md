@@ -66,6 +66,8 @@ TCP SIP 分帧按 [RFC 3261 7.4.2 和 7.5](https://www.rfc-editor.org/rfc/rfc326
 
 请求与响应解析器展开 SIP 头部续行，并在字段读取时识别紧凑名称；多个 Via 的事务读取取最上方一项，原始头顺序仍保留，折行 Content-Type 也参与 GBK/GB18030 解码。按 [RFC 3261 8.2.6.2](https://www.rfc-editor.org/rfc/rfc3261.html#section-8.2.6.2)，REGISTER、MESSAGE、BYE、OPTIONS 及通用错误应答返回完整有序的 Via 链，注册重传指纹也包含该链；请求重新序列化保留 Via 链。其他请求类型及 Via 的 received/rport、多代理路由仍需单独核对，不能据此宣称完整代理互通。
 
+Via 分支提取只读取最上层，忽略引号内容中的分隔符，并拒绝重复或不符合 token 格式的 branch；服务端响应关联和客户端事务共用此规则。自动测试覆盖合并 Via、引号和伪造下层分支；这不代表所有 Via 参数均已完整解析。
+
 本机 TCP-ACTIVE 重连期间，媒体断开后 ZLM 报告流注销，平台在设备重连前发送原会话 BYE；重连后的停止请求返回 `No matching invite session`，表示当次没有 BYE 可发送。联调脚本必须区分此结果与其他错误，并继续检查 RTP 清理和重新播放；日志证明平台尝试发送 BYE，不证明断线设备已收到。
 
 | # | 类别 | 事项 | 标记 |
