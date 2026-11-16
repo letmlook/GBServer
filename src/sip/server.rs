@@ -10179,6 +10179,18 @@ mod dialog_tag_tests {
     }
 
     #[test]
+    fn via_transport_accepts_tab_and_ipv6_sent_by() {
+        assert_eq!(
+            SipServer::transport_from_via("SIP/2.0/TCP\t[2001:db8::1]:5061;branch=z9hG4bK1"),
+            Some("TCP")
+        );
+        assert_eq!(
+            SipServer::transport_from_via("SIP/2.0/UDP host:bad;branch=z9hG4bK1"),
+            None
+        );
+    }
+
+    #[test]
     fn via_branch_uses_only_top_hop_and_ignores_quoted_delimiters() {
         assert_eq!(
             SipServer::get_branch(

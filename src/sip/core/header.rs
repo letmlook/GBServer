@@ -181,8 +181,8 @@ impl HeaderName {
     }
 }
 
-/// Extract the branch of the topmost Via, ignoring delimiters in quoted values.
-pub(crate) fn top_via_branch(via: &str) -> Option<&str> {
+/// Split only the top Via, preserving delimiters inside quoted parameters.
+fn top_via_fields(via: &str) -> Option<Vec<&str>> {
     let mut fields = Vec::new();
     let mut start = 0;
     let mut quoted = false;
@@ -219,6 +219,12 @@ pub(crate) fn top_via_branch(via: &str) -> Option<&str> {
     if !ended {
         fields.push(&via[start..]);
     }
+    Some(fields)
+}
+
+/// Extract the branch of the topmost Via, ignoring delimiters in quoted values.
+pub(crate) fn top_via_branch(via: &str) -> Option<&str> {
+    let fields = top_via_fields(via)?;
     let mut branch = None;
     for field in fields.into_iter().skip(1) {
         let (name, value) = match field.split_once('=') {
@@ -253,52 +259,95 @@ pub struct ViaHeader {
 }
 
 impl ViaHeader {
-    /// 解析 Via 头域值
+    /// 解析 Via 头域值（只解析最上方一个）。
     pub fn parse(s: &str) -> Option<Self> {
-        let parts: Vec<&str> = s.split(' ').collect();
-        if parts.len() < 2 {
+        let fields = top_via_fields(s)?;
+        let mut head = fields.first()?.split_whitespace();
+        let protocol = head.next()?.to_string();
+        let sent_by = head.next()?;
+        if head.next().is_some() {
             return None;
         }
-
-        let protocol = parts[0].to_string();
-        let mut rest = parts[1].split(';');
-        let host_port: Vec<&str> = rest.next()?.split(':').collect();
-
-        // 从protocol中提取transport (最后一个部分)
-        let transport = protocol.split('/').last()?.to_string();
-        let (host, port) = if host_port.len() > 1 {
-            (
-                host_port[0].to_string(),
-                host_port[1].parse().unwrap_or(5060),
-            )
-        } else {
-            (host_port[0].to_string(), 5060)
-        };
-
-        let mut params = HashMap::new();
-        for param in rest {
-            if let Some((key, value)) = param.split_once('=') {
-                params.insert(key.trim().to_string(), value.trim().to_string());
-            }
+        let (version, transport) = protocol.rsplit_once('/')?;
+        if !version.eq_ignore_ascii_case("SIP/2.0") || transport.is_empty() {
+            return None;
         }
-
+        let transport = transport.to_string();
+        let (host, port_text) = if let Some(rest) = sent_by.strip_prefix('[') {
+            let (host, suffix) = rest.split_once(']')?;
+            host.parse::<std::net::Ipv6Addr>().ok()?;
+            let port = if suffix.is_empty() {
+                None
+            } else {
+                Some(suffix.strip_prefix(':')?)
+            };
+            (host, port)
+        } else {
+            match sent_by.rsplit_once(':') {
+                Some((host, port)) if !host.contains(':') => (host, Some(port)),
+                Some(_) => return None,
+                None => (sent_by, None),
+            }
+        };
+        if host.is_empty() {
+            return None;
+        }
+        let port = match port_text {
+            Some(value) if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) => {
+                let port: u16 = value.parse().ok()?;
+                if port == 0 {
+                    return None;
+                }
+                port
+            }
+            Some(_) => return None,
+            None => 5060,
+        };
+        let mut params = HashMap::new();
+        for field in fields.iter().skip(1) {
+            let field = field.trim();
+            if field.is_empty() {
+                return None;
+            }
+            let (name, value) = field.split_once('=').unwrap_or((field, ""));
+            let name = name.trim().to_ascii_lowercase();
+            if name.is_empty() || params.contains_key(&name) {
+                return None;
+            }
+            params.insert(name, value.trim().to_string());
+        }
+        if params.contains_key("branch") && top_via_branch(s).is_none() {
+            return None;
+        }
         Some(Self {
             protocol,
             transport,
-            host,
+            host: host.to_string(),
             port,
             params,
         })
     }
 
-    /// 生成 Via 头域字符串
+    /// 生成最上方 Via 头域值。
     pub fn to_string(&self) -> String {
-        let mut s = format!("{} {}:{}", self.protocol, self.transport, self.host);
+        let host = if self.host.contains(':') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        let mut s = format!("{} {}", self.protocol, host);
         if self.port != 5060 {
             s.push_str(&format!(":{}", self.port));
         }
-        for (key, value) in &self.params {
-            s.push_str(&format!(";{}={}", key, value));
+        let mut params: Vec<_> = self.params.iter().collect();
+        params.sort_by(|a, b| a.0.cmp(b.0));
+        for (key, value) in params {
+            s.push(';');
+            s.push_str(key);
+            if !value.is_empty() {
+                s.push('=');
+                s.push_str(value);
+            }
         }
         s
     }
@@ -685,6 +734,46 @@ mod tests {
         assert_eq!(via.protocol, "SIP/2.0/UDP");
         assert_eq!(via.host, "192.168.1.1");
         assert_eq!(via.branch(), Some("z9hG4bK1234"));
+    }
+
+    #[test]
+    fn via_ipv6_folded_parameters_and_roundtrip() {
+        let via = ViaHeader::parse("SIP/2.0/TCP\t[2001:db8::1]:5061;note=\"a,b;c\"; Branch = z9hG4bKtop; rport, SIP/2.0/UDP lower:5060;branch=z9hG4bKother").unwrap();
+        assert_eq!(via.protocol, "SIP/2.0/TCP");
+        assert_eq!(via.transport, "TCP");
+        assert_eq!(via.host, "2001:db8::1");
+        assert_eq!(via.port, 5061);
+        assert_eq!(via.branch(), Some("z9hG4bKtop"));
+        assert!(via.params.contains_key("rport"));
+        assert_eq!(
+            via.params.get("note").map(String::as_str),
+            Some("\"a,b;c\"")
+        );
+        let wire = via.to_string();
+        assert!(wire.starts_with("SIP/2.0/TCP [2001:db8::1]:5061"), "{wire}");
+        let reparsed = ViaHeader::parse(&wire).unwrap();
+        assert_eq!(reparsed.host, via.host);
+        assert_eq!(reparsed.port, via.port);
+        assert_eq!(reparsed.branch(), via.branch());
+        assert!(reparsed.params.contains_key("rport"));
+    }
+
+    #[test]
+    fn via_rejects_invalid_sent_by_and_ambiguous_branch() {
+        for wire in [
+            "SIP/2.0/TCP host:abc;branch=z9hG4bKx",
+            "SIP/2.0/TCP host:0;branch=z9hG4bKx",
+            "SIP/2.0/TCP [::1;branch=z9hG4bKx",
+            "SIP/2.0/TCP host;branch=a;branch=b",
+        ] {
+            assert!(ViaHeader::parse(wire).is_none(), "accepted {wire:?}");
+        }
+        let top =
+            ViaHeader::parse("SIP/2.0/UDP host;rport, SIP/2.0/TCP lower:5060;branch=z9hG4bKlower")
+                .unwrap();
+        assert!(top.branch().is_none());
+        assert!(top.params.contains_key("rport"));
+        assert_eq!(top.port, 5060);
     }
 
     #[test]
