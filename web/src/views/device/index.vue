@@ -105,9 +105,10 @@
             </template>
           </el-table-column>
           <el-table-column prop="channelCount" label="通道数" width="80" />
-          <el-table-column label="操作" width="440" fixed="right">
+          <el-table-column label="操作" width="490" fixed="right">
             <template #default="{ row }">
               <el-button link type="primary" @click="showChannels(row)">通道</el-button>
+              <el-button link type="primary" @click="onQueryDevice(row)">查询信息</el-button>
               <el-button link type="primary" :disabled="!!syncBusy" @click="onSync(row)">同步</el-button>
               <el-button link type="primary" :disabled="!!syncBusy" @click="openRangeSync(row)">筛选同步</el-button>
               <el-button link type="primary" @click="onEdit(row)">编辑</el-button>
@@ -206,10 +207,12 @@
       </el-card>
     </div>
 
-    <el-dialog v-model="channelQueryVisible" title="通道实时查询" width="560px">
+    <el-dialog v-model="channelQueryVisible" :title="channelQueryIsDevice ? '设备信息与状态' : '通道实时查询'" width="560px">
       <div v-loading="channelQueryLoading">
         <el-descriptions :column="1" border>
-          <el-descriptions-item label="通道编号">{{ channelQueryId }}</el-descriptions-item>
+          <el-descriptions-item :label="channelQueryIsDevice ? '设备编号' : '通道编号'">{{ channelQueryId }}</el-descriptions-item>
+          <el-descriptions-item v-if="channelQueryIsDevice" label="信息来源">{{ channelInfoSource }}</el-descriptions-item>
+          <el-descriptions-item v-if="channelQueryIsDevice" label="状态来源">{{ channelStatusSource }}</el-descriptions-item>
           <el-descriptions-item label="名称">{{ channelInfo?.device_name ?? '—' }}</el-descriptions-item>
           <el-descriptions-item label="厂商">{{ channelInfo?.manufacturer ?? '—' }}</el-descriptions-item>
           <el-descriptions-item label="型号">{{ channelInfo?.model ?? '—' }}</el-descriptions-item>
@@ -260,6 +263,7 @@ import {
   queryCatalogRegions,
   type CatalogRegion,
   queryChannelLive,
+  queryDeviceLive,
   type ChannelLiveQueryData,
   updateDeviceTransport,
   queryDeviceLatency,
@@ -297,6 +301,9 @@ const regionTree = computed(() => buildRegionTree(regions.value, channels.value.
 const channelQueryVisible = ref(false)
 const channelQueryLoading = ref(false)
 const channelQueryId = ref('')
+const channelQueryIsDevice = ref(false)
+const channelInfoSource = ref('—')
+const channelStatusSource = ref('—')
 const channelInfo = ref<ChannelLiveQueryData | null>(null)
 const channelStatus = ref<ChannelLiveQueryData | null>(null)
 const channelQueryError = ref('')
@@ -304,6 +311,7 @@ let channelQueryGeneration = 0
 async function onQueryChannel(ch: any) {
   const generation = ++channelQueryGeneration
   const deviceId = currentDeviceId.value
+  channelQueryIsDevice.value = false
   channelQueryId.value = ch.channelId
   channelInfo.value = null
   channelStatus.value = null
@@ -318,6 +326,35 @@ async function onQueryChannel(ch: any) {
   if (info.status === 'fulfilled') channelInfo.value = info.value.data.data
   if (status.status === 'fulfilled') channelStatus.value = status.value.data.data
   const failed = [info.status === 'rejected' ? '信息' : '', status.status === 'rejected' ? '状态' : ''].filter(Boolean)
+  channelQueryError.value = failed.length ? `${failed.join('、')}查询失败，请检查设备在线状态与协议日志` : ''
+  channelQueryLoading.value = false
+}
+
+async function onQueryDevice(device: any) {
+  const generation = ++channelQueryGeneration
+  channelQueryIsDevice.value = true
+  channelQueryId.value = device.deviceId
+  channelInfo.value = null
+  channelStatus.value = null
+  channelInfoSource.value = '—'
+  channelStatusSource.value = '—'
+  channelQueryError.value = ''
+  channelQueryLoading.value = true
+  channelQueryVisible.value = true
+  const [info, status] = await Promise.allSettled([
+    queryDeviceLive(device.deviceId, 'info'),
+    queryDeviceLive(device.deviceId, 'status')
+  ])
+  if (generation !== channelQueryGeneration) return
+  const failed: string[] = []
+  if (info.status === 'fulfilled' && info.value.data.data) {
+    channelInfo.value = info.value.data.data
+    channelInfoSource.value = info.value.data.source === 'live' ? '设备实时响应' : '平台缓存'
+  } else failed.push('信息')
+  if (status.status === 'fulfilled' && status.value.data.data) {
+    channelStatus.value = status.value.data.data
+    channelStatusSource.value = status.value.data.source === 'live' ? '设备实时响应' : '平台离线状态'
+  } else failed.push('状态')
   channelQueryError.value = failed.length ? `${failed.join('、')}查询失败，请检查设备在线状态与协议日志` : ''
   channelQueryLoading.value = false
 }

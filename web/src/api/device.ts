@@ -183,6 +183,22 @@ export interface ChannelLiveQueryData {
   status?: string | null
 }
 
+export interface DeviceLiveQueryResult {
+  deviceId: string
+  source: 'live' | 'cache'
+  data?: ChannelLiveQueryData
+  status?: string
+  message?: string
+}
+
+export function queryDeviceLive(deviceId: string, kind: 'info' | 'status') {
+  return request<ApiResult<DeviceLiveQueryResult>>({
+    method: 'get',
+    url: `/device/query/${kind}/${encodeURIComponent(deviceId)}`,
+    timeout: 20000
+  })
+}
+
 export function queryChannelLive(deviceId: string, channelId: string, kind: 'info' | 'status') {
   return request<ApiResult<{ deviceId: string; channelId: string; source: 'live'; data: ChannelLiveQueryData }>>({
     method: 'get',
