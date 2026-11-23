@@ -56,6 +56,7 @@ impl DeviceManager {
         self.register_inner(device_id, addr, None, None, None).await;
     }
 
+    #[cfg(test)]
     pub(crate) async fn register_authenticated(
         &self,
         device_id: &str,
