@@ -280,13 +280,7 @@ pub(crate) fn channel_to_json(c: &DeviceChannel) -> serde_json::Value {
 /// 把数字 ptz_type 翻译为前端表头用的中文标签。
 /// 与 web/src/views/device/channel/index.vue data().ptzTypes 保持一致。
 fn ptz_type_text(ptz: Option<i32>) -> Option<String> {
-    ptz.map(|v| match v {
-        1 => "球机".to_string(),
-        2 => "半球".to_string(),
-        3 => "固定枪机".to_string(),
-        4 => "遥控枪机".to_string(),
-        _ => "未知".to_string(),
-    })
+    crate::handlers::device_stub::ptz_type_text(ptz)
 }
 
 /// GET /api/common/channel/one?id=
@@ -3612,6 +3606,16 @@ pub struct ChannelDeleteQ {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn camera_type_text_covers_2022_types() {
+        for (value, expected) in [(5, "遥控半球"), (6, "全景通道"), (7, "分割通道")] {
+            assert_eq!(super::ptz_type_text(Some(value)).as_deref(), Some(expected));
+            assert_eq!(
+                crate::handlers::device_stub::ptz_type_text(Some(value)).as_deref(),
+                Some(expected)
+            );
+        }
+    }
     use super::*;
 
     #[test]

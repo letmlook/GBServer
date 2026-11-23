@@ -1183,6 +1183,9 @@ pub(crate) fn ptz_type_text(ptz: Option<i32>) -> Option<String> {
         2 => "半球".to_string(),
         3 => "固定枪机".to_string(),
         4 => "遥控枪机".to_string(),
+        5 => "遥控半球".to_string(),
+        6 => "全景通道".to_string(),
+        7 => "分割通道".to_string(),
         _ => "未知".to_string(),
     })
 }
