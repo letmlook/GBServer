@@ -2427,6 +2427,7 @@ impl SipServer {
                 ("Call-ID", call_id),
                 ("CSeq", cseq),
                 ("WWW-Authenticate", &auth_header),
+                ("X-GB-Ver", "3.0"),
             ],
             None,
         );
@@ -2521,6 +2522,7 @@ impl SipServer {
                     ("To", &to),
                     ("Call-ID", &call_id),
                     ("CSeq", &cseq),
+                    ("X-GB-Ver", "3.0"),
                 ],
                 None,
             );
@@ -2610,6 +2612,7 @@ impl SipServer {
                             ("To", &to),
                             ("Call-ID", &call_id),
                             ("CSeq", &cseq),
+                            ("X-GB-Ver", "3.0"),
                         ],
                         None,
                     );
@@ -2720,6 +2723,7 @@ impl SipServer {
                 ),
                 ("Expires", &expires.to_string()),
                 ("Date", &date),
+                ("X-GB-Ver", "3.0"),
             ],
             None,
         );
@@ -11236,6 +11240,7 @@ mod dialog_tag_tests {
         let (n, _) = device.recv_from(&mut buf).await.unwrap();
         let challenge = Parser::parse_response(std::str::from_utf8(&buf[..n]).unwrap()).unwrap();
         assert_eq!(challenge.status_code(), 401);
+        assert_eq!(challenge.header("x-gb-ver").map(String::as_str), Some("3.0"));
         let nonce =
             SipServer::parse_digest_params(challenge.headers.get("www-authenticate").unwrap())
                 .remove("nonce")
@@ -11280,6 +11285,7 @@ mod dialog_tag_tests {
                     let SipMessage::Response(response) = Parser::parse(&buf[..n]).unwrap() else {
                         panic!("expected REGISTER response");
                     };
+                    assert_eq!(response.header("x-gb-ver").map(String::as_str), Some("3.0"));
                     let date = response.header("date").expect("missing REGISTER Date");
                     let parsed = chrono::NaiveDateTime::parse_from_str(date, "%Y-%m-%dT%H:%M:%S%.3f")
                         .expect("invalid GB28181 REGISTER Date");
