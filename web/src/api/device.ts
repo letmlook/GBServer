@@ -277,6 +277,7 @@ export interface DeviceLatency {
 }
 
 export interface DeviceRecord {
+  gbVersion?: string | null
   id?: number
   deviceId: string
   name?: string

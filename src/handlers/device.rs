@@ -56,7 +56,15 @@ pub async fn query_devices(
         _ => None,
     };
     let total = count_devices(&state.pool, q.query.as_deref(), online).await?;
-    let list = list_devices_paged(&state.pool, page, count, q.query.as_deref(), online).await?;
+    let devices = list_devices_paged(&state.pool, page, count, q.query.as_deref(), online).await?;
+    let manager = state
+        .sip_server
+        .as_ref()
+        .map(|server| server.device_manager());
+    let mut list = Vec::with_capacity(devices.len());
+    for device in devices {
+        list.push(DevicePageItem::from_device(device, manager.as_deref()).await);
+    }
     let out = DevicePage {
         total: total as u64,
         list,
@@ -69,9 +77,34 @@ pub async fn query_devices(
 #[derive(Debug, serde::Serialize)]
 pub struct DevicePage {
     pub total: u64,
-    pub list: Vec<Device>,
+    pub list: Vec<DevicePageItem>,
     pub page: u64,
     pub size: u64,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct DevicePageItem {
+    #[serde(flatten)]
+    pub device: Device,
+    #[serde(rename = "gbVersion")]
+    pub gb_version: Option<String>,
+}
+
+impl DevicePageItem {
+    async fn from_device(
+        device: Device,
+        manager: Option<&crate::sip::gb28181::device::DeviceManager>,
+    ) -> Self {
+        let gb_version = match manager {
+            Some(manager) => manager
+                .get(&device.device_id)
+                .await
+                .filter(|d| d.online)
+                .and_then(|d| d.gb_version),
+            None => None,
+        };
+        Self { device, gb_version }
+    }
 }
 
 /// `GET /api/device/query/latency` 的查询参数。
@@ -310,4 +343,36 @@ pub async fn device_register_statistics(
         "activeDevices": active_devices,
         "inactiveDevices": total_devices - active_devices
     })))
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+    use crate::sip::gb28181::device::DeviceManager;
+    use crate::sip::gb28181::register_nonce::RegistrationIngress;
+
+    #[tokio::test]
+    async fn device_list_reports_only_current_authenticated_version() {
+        let manager = DeviceManager::new();
+        let device = Device {
+            device_id: "device".into(),
+            ..Device::default()
+        };
+        manager
+            .register_authenticated_with_version(
+                "device",
+                "127.0.0.1:5060".parse().unwrap(),
+                60,
+                RegistrationIngress::Udp,
+                Some("3.0".into()),
+            )
+            .await;
+        let row = DevicePageItem::from_device(device.clone(), Some(&manager)).await;
+        let json = serde_json::to_value(row).unwrap();
+        assert_eq!(json["deviceId"], "device");
+        assert_eq!(json["gbVersion"], "3.0");
+        manager.unregister("device").await;
+        let row = DevicePageItem::from_device(device, Some(&manager)).await;
+        assert!(serde_json::to_value(row).unwrap()["gbVersion"].is_null());
+    }
 }

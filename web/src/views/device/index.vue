@@ -42,6 +42,9 @@
           <el-table-column prop="name" label="名称" min-width="140" show-overflow-tooltip />
           <el-table-column prop="manufacturer" label="厂家" width="100" show-overflow-tooltip />
           <el-table-column prop="model" label="型号" width="100" show-overflow-tooltip />
+          <el-table-column label="国标版本" width="105">
+            <template #default="{ row }">{{ row.gbVersion || '—' }}</template>
+          </el-table-column>
           <!-- 不再单列 IP：设备端 IP 已经在下一列「信令地址」里以 ip:port
                的形式给出，单独再放一个 IP 列是重复信息、白占宽度。 -->
           <!-- 信令地址：设备端信令的注册来源 IP:端口。
