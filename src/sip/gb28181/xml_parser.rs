@@ -144,6 +144,7 @@ pub struct ChannelInfo {
     pub manufacturer: Option<String>,
     pub model: Option<String>,
     pub owner: Option<String>,
+    pub management_unit: Option<String>,
     pub civil_code: Option<String>,
     pub address: Option<String>,
     pub status: String,
@@ -169,6 +170,7 @@ impl XmlParser {
         let mut channels = Vec::new();
         let mut sum_num = None;
         let mut in_item = false;
+        let mut in_info = false;
         let mut current_tag = String::new();
         let mut current_channel = ChannelInfo::default();
 
@@ -178,8 +180,10 @@ impl XmlParser {
                     let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
                     if name == "Item" {
                         in_item = true;
+                        in_info = false;
                         current_channel = ChannelInfo::default();
                     }
+                    if name == "Info" && in_item { in_info = true; }
                     current_tag = name;
                 }
                 Ok(Event::Empty(ref e)) => {
@@ -212,6 +216,7 @@ impl XmlParser {
                         "Manufacturer" => current_channel.manufacturer = Some(text),
                         "Model" => current_channel.model = Some(text),
                         "Owner" => current_channel.owner = Some(text),
+                        "ManagementUnit" if in_info => current_channel.management_unit = Some(text),
                         "CivilCode" => current_channel.civil_code = Some(text),
                         "Address" => current_channel.address = Some(text),
                         "Status" => current_channel.status = text,
@@ -242,6 +247,7 @@ impl XmlParser {
                 }
                 Ok(Event::End(ref e)) => {
                     let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                    if name == "Info" { in_info = false; }
                     if name == "Item" && in_item {
                         channels.push(current_channel.clone());
                         in_item = false;
@@ -365,6 +371,16 @@ mod tests {
         assert_eq!(sum, Some(1));
         assert_eq!(channels[0].name, "门口 & <东> &amp;");
         assert_eq!(channels[0].manufacturer.as_deref(), Some("A & B"));
+    }
+
+    #[test]
+    fn catalog_2022_management_unit_is_scoped_to_info() {
+        let xml = r#"<Response><DeviceList><Item><DeviceID>a</DeviceID><ManagementUnit>outside</ManagementUnit><Info><ManagementUnit>单位 &amp; 公司</ManagementUnit></Info></Item><Item><DeviceID>b</DeviceID><Owner>旧单位</Owner><Info><ManagementUnit>新单位</ManagementUnit></Info></Item><Item><DeviceID>c</DeviceID><ManagementUnit>outside</ManagementUnit></Item></DeviceList></Response>"#;
+        let (_, channels) = XmlParser::parse_catalog_channels(xml);
+        assert_eq!(channels[0].management_unit.as_deref(), Some("单位 & 公司"));
+        assert_eq!(channels[1].owner.as_deref(), Some("旧单位"));
+        assert_eq!(channels[1].management_unit.as_deref(), Some("新单位"));
+        assert!(channels[2].management_unit.is_none());
     }
 
     #[test]
