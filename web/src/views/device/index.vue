@@ -176,6 +176,14 @@
             <template #default="{ row: ch }"><span class="mono">{{ ch.channelId }}</span></template>
           </el-table-column>
           <el-table-column prop="name" label="通道名称" min-width="160" show-overflow-tooltip />
+          <el-table-column label="子设备" min-width="100">
+            <template #default="{ row: ch }">
+              <span>{{ ch.parental === 1 ? '有' : ch.parental === 0 ? '无' : '未知' }}</span>
+              <el-tooltip v-if="ch.gbParental != null && ch.gbParental !== ch.parental" :content="`设备上报：${ch.gbParental === 1 ? '有' : '无'}`" placement="top">
+                <el-tag size="small" type="info">设备值不同</el-tag>
+              </el-tooltip>
+            </template>
+          </el-table-column>
           <el-table-column label="保密属性" min-width="125">
             <template #default="{ row: ch }">
               <span>{{ secrecyText(ch.secrecy) }}</span>

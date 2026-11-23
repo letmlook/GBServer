@@ -1157,7 +1157,7 @@ pub(crate) fn channel_to_json(c: &DeviceChannel) -> serde_json::Value {
         "gbOwner": c.owner,
         "gbCivilCode": c.civil_code,
         "gbAddress": c.address,
-        "gbParental": c.parental,
+        "gbParental": c.gb_parental,
         "gbParentId": c.parent_id,
         "gbStatus": c.status,
         "gbLongitude": c.longitude,

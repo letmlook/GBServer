@@ -53,6 +53,59 @@ async fn catalog_writes_satisfy_required_channel_columns() {
     .await;
     single.as_ref().expect("initial catalog upsert");
     let channel_id = "34020000001310009996";
+    let catalog_item = |parental: Option<i32>| gbserver::sip::gb28181::xml_parser::ChannelInfo {
+        device_id: channel_id.into(),
+        name: "Camera".into(),
+        status: "ON".into(),
+        parental,
+        ..Default::default()
+    };
+    let read_parental = || async {
+        sqlx::query_as::<_, (Option<i32>, Option<i32>)>(
+            "SELECT parental, gb_parental FROM gb_device_channel WHERE gb_device_id = ?",
+        )
+        .bind(channel_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    gbserver::sip::gb28181::catalog_sync::persist_catalog_item(
+        &db_pool,
+        device_id,
+        &catalog_item(Some(1)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(read_parental().await, (Some(1), Some(1)));
+    gbserver::sip::gb28181::catalog_sync::persist_catalog_item(
+        &db_pool,
+        device_id,
+        &catalog_item(Some(0)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(read_parental().await, (Some(0), Some(0)));
+    sqlx::query("UPDATE gb_device_channel SET parental = 1 WHERE gb_device_id = ?")
+        .bind(channel_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    gbserver::sip::gb28181::catalog_sync::persist_catalog_item(
+        &db_pool,
+        device_id,
+        &catalog_item(Some(0)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(read_parental().await, (Some(1), Some(0)));
+    gbserver::sip::gb28181::catalog_sync::persist_catalog_item(
+        &db_pool,
+        device_id,
+        &catalog_item(None),
+    )
+    .await
+    .unwrap();
+    assert_eq!(read_parental().await, (Some(1), Some(0)));
     let read = || async {
         sqlx::query_as::<_, (Option<i32>, Option<i32>)>(
             "SELECT secrecy, gb_secrecy FROM gb_device_channel WHERE gb_device_id = ?",

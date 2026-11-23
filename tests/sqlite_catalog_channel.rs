@@ -35,6 +35,56 @@ async fn catalog_writes_use_production_sqlite_schema() {
         .await
         .expect("parent id");
 
+    let (_, entries) = gbserver::sip::gb28181::XmlParser::parse_catalog_channels(
+        "<Response><DeviceList><Item><DeviceID>hierarchy-test</DeviceID><Name>Parent</Name><Parental>1</Parental><Status>ON</Status></Item></DeviceList></Response>",
+    );
+    gbserver::sip::gb28181::catalog_sync::persist_catalog_item(&db_pool, device_id, &entries[0])
+        .await
+        .unwrap();
+    let stored: (Option<i32>, Option<i32>) = sqlx::query_as(
+        "SELECT parental, gb_parental FROM gb_device_channel WHERE gb_device_id = ?",
+    )
+    .bind("hierarchy-test")
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(stored, (Some(1), Some(1)));
+    let (_, changed) = gbserver::sip::gb28181::XmlParser::parse_catalog_channels(
+        "<Response><DeviceList><Item><DeviceID>hierarchy-test</DeviceID><Name>Parent</Name><Parental>0</Parental><Status>ON</Status></Item></DeviceList></Response>",
+    );
+    gbserver::sip::gb28181::catalog_sync::persist_catalog_item(&db_pool, device_id, &changed[0])
+        .await
+        .unwrap();
+    let read = || async {
+        sqlx::query_as::<_, (Option<i32>, Option<i32>)>(
+            "SELECT parental, gb_parental FROM gb_device_channel WHERE gb_device_id = ?",
+        )
+        .bind("hierarchy-test")
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    assert_eq!(read().await, (Some(0), Some(0)));
+    sqlx::query("UPDATE gb_device_channel SET parental = 1 WHERE gb_device_id = ?")
+        .bind("hierarchy-test")
+        .execute(&pool)
+        .await
+        .unwrap();
+    gbserver::sip::gb28181::catalog_sync::persist_catalog_item(&db_pool, device_id, &changed[0])
+        .await
+        .unwrap();
+    assert_eq!(read().await, (Some(1), Some(0)));
+    let (_, missing) = gbserver::sip::gb28181::XmlParser::parse_catalog_channels("<Response><DeviceList><Item><DeviceID>hierarchy-test</DeviceID><Name>Parent</Name><Status>ON</Status></Item></DeviceList></Response>");
+    gbserver::sip::gb28181::catalog_sync::persist_catalog_item(&db_pool, device_id, &missing[0])
+        .await
+        .unwrap();
+    assert_eq!(read().await, (Some(1), Some(0)));
+    sqlx::query("DELETE FROM gb_device_channel WHERE gb_device_id = ?")
+        .bind("hierarchy-test")
+        .execute(&pool)
+        .await
+        .unwrap();
+
     assert!(gbserver::db::device::upsert_channel_from_catalog(
         &db_pool,
         device_id,

@@ -61,7 +61,7 @@ pub const DEVICE_SELECT_COLUMNS: &str = "id, device_id, name, manufacturer, mode
 /// 设备通道完整列名集合,与 [`DeviceChannel`] 字段一一对应。
 /// Phase 4.x: 所有 SELECT DeviceChannel 的查询必须使用该常量,避免
 /// "no column found for name: <field>" 500 错误。
-pub const DEVICE_CHANNEL_SELECT_COLUMNS: &str = "id, device_id, name, manufacturer, model, owner, civil_code, address, parental, parent_id, gb_device_id, status, longitude, latitude, ptz_type, create_time, update_time, sub_count, stream_id, has_audio, stream_identification, channel_type, map_level, gb_name, gb_manufacturer, gb_model, gb_civil_code, gb_address, gb_status, gb_longitude, gb_latitude, record_plan_id, secrecy, gb_secrecy";
+pub const DEVICE_CHANNEL_SELECT_COLUMNS: &str = "id, device_id, name, manufacturer, model, owner, civil_code, address, parental, parent_id, gb_device_id, status, longitude, latitude, ptz_type, create_time, update_time, sub_count, stream_id, has_audio, stream_identification, channel_type, map_level, gb_name, gb_manufacturer, gb_model, gb_civil_code, gb_address, gb_status, gb_longitude, gb_latitude, record_plan_id, secrecy, gb_secrecy, gb_parental";
 pub(crate) const NOT_CATALOG_REGION: &str = "NOT EXISTS (SELECT 1 FROM gb_catalog_region AS r WHERE r.device_id = gb_device_channel.device_id AND r.region_id = gb_device_channel.gb_device_id)";
 
 /// 设备通道完整信息
@@ -76,6 +76,7 @@ pub struct DeviceChannel {
     pub civil_code: Option<String>,
     pub address: Option<String>,
     pub parental: Option<i32>,
+    pub gb_parental: Option<i32>,
     pub parent_id: Option<String>,
     #[serde(rename = "channelId")]
     pub gb_device_id: Option<String>,
@@ -1363,6 +1364,34 @@ pub async fn upsert_channel_from_catalog(
     sub_count: Option<i32>,
     secrecy: Option<i32>,
 ) -> sqlx::Result<bool> {
+    upsert_channel_from_catalog_with_parental(
+        pool, device_id, channel_device_id, name, manufacturer, model, owner, civil_code,
+        address, parent_id, online, longitude, latitude, ptz_type, has_audio, sub_count,
+        secrecy, None,
+    )
+    .await
+}
+
+pub async fn upsert_channel_from_catalog_with_parental(
+    pool: &Pool,
+    device_id: &str,
+    channel_device_id: &str,
+    name: &str,
+    manufacturer: Option<&str>,
+    model: Option<&str>,
+    owner: Option<&str>,
+    civil_code: Option<&str>,
+    address: Option<&str>,
+    parent_id: Option<&str>,
+    online: bool,
+    longitude: Option<f64>,
+    latitude: Option<f64>,
+    ptz_type: Option<i32>,
+    has_audio: Option<bool>,
+    sub_count: Option<i32>,
+    secrecy: Option<i32>,
+    parental: Option<i32>,
+) -> sqlx::Result<bool> {
     let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
 
     crate::dispatch_dialect!(
@@ -1396,6 +1425,8 @@ pub async fn upsert_channel_from_catalog(
                        sub_count = COALESCE($15, sub_count),
                        secrecy = CASE WHEN secrecy IS NULL OR secrecy = gb_secrecy THEN COALESCE($17, secrecy) ELSE secrecy END,
                        gb_secrecy = COALESCE($17, gb_secrecy),
+                       parental = CASE WHEN parental IS NULL OR parental = gb_parental THEN COALESCE($18, parental) ELSE parental END,
+                       gb_parental = COALESCE($18, gb_parental),
                        update_time = $16
                        WHERE device_id = $1 AND gb_device_id = $2"#,
                 )
@@ -1420,6 +1451,7 @@ pub async fn upsert_channel_from_catalog(
                 .bind(sub_count)
                 .bind(&now)
                 .bind(secrecy)
+                .bind(parental)
                 .execute(p)
                 .await?;
                 Ok(false)
@@ -1433,10 +1465,10 @@ pub async fn upsert_channel_from_catalog(
                     r#"INSERT INTO gb_device_channel
                        (device_id, gb_device_id, name, manufacturer, model, owner, civil_code, address,
                         parent_id, status, longitude, latitude, ptz_type, has_audio, sub_count,
-                        create_time, update_time, data_type, data_device_id, secrecy, gb_secrecy)
+                        create_time, update_time, data_type, data_device_id, secrecy, gb_secrecy, parental, gb_parental)
                        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9,
                         CASE WHEN $10 THEN 'ON' ELSE 'OFF' END,
-                        $11, $12, $13, $14, $15, $16, $17, 0, $18, $19, $19)"#,
+                        $11, $12, $13, $14, $15, $16, $17, 0, $18, $19, $19, $20, $20)"#,
                 )
                 .bind(device_id)
                 .bind(channel_device_id)
@@ -1457,6 +1489,7 @@ pub async fn upsert_channel_from_catalog(
                 .bind(&now)
                 .bind(parent_db_id)
                 .bind(secrecy)
+                .bind(parental)
                 .execute(p)
                 .await?;
                 Ok(true)
@@ -1474,10 +1507,10 @@ pub async fn upsert_channel_from_catalog(
                 r#"INSERT INTO gb_device_channel
                    (device_id, gb_device_id, name, manufacturer, model, owner, civil_code, address,
                     parent_id, status, longitude, latitude, ptz_type, has_audio, sub_count,
-                    create_time, update_time, data_type, data_device_id, secrecy, gb_secrecy)
+                    create_time, update_time, data_type, data_device_id, secrecy, gb_secrecy, parental, gb_parental)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?,
                     CASE WHEN ? THEN 'ON' ELSE 'OFF' END,
-                    ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+                    ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
                    ON DUPLICATE KEY UPDATE
                    name = COALESCE(VALUES(name), name),
                    manufacturer = COALESCE(VALUES(manufacturer), manufacturer),
@@ -1488,6 +1521,8 @@ pub async fn upsert_channel_from_catalog(
                    has_audio = COALESCE(VALUES(has_audio), has_audio),
                    sub_count = COALESCE(VALUES(sub_count), sub_count),
                    secrecy = CASE WHEN secrecy IS NULL OR secrecy = gb_secrecy THEN COALESCE(VALUES(gb_secrecy), secrecy) ELSE secrecy END,
+                   parental = CASE WHEN parental IS NULL OR parental = gb_parental THEN COALESCE(VALUES(gb_parental), parental) ELSE parental END,
+                   gb_parental = COALESCE(VALUES(gb_parental), gb_parental),
                    gb_secrecy = COALESCE(VALUES(gb_secrecy), gb_secrecy),
                    update_time = VALUES(update_time)"#,
             ))
@@ -1511,6 +1546,8 @@ pub async fn upsert_channel_from_catalog(
             .bind(parent_db_id)
             .bind(secrecy)
             .bind(secrecy)
+            .bind(parental)
+            .bind(parental)
             .execute(p)
             .await?;
             Ok(true)
@@ -1532,10 +1569,10 @@ pub async fn upsert_channel_from_catalog(
                 r#"INSERT INTO gb_device_channel
                    (device_id, gb_device_id, name, manufacturer, model, owner, civil_code, address,
                     parent_id, status, longitude, latitude, ptz_type, has_audio, sub_count,
-                    create_time, update_time, data_type, data_device_id, secrecy, gb_secrecy)
+                    create_time, update_time, data_type, data_device_id, secrecy, gb_secrecy, parental, gb_parental)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?,
                     CASE WHEN ? THEN 'ON' ELSE 'OFF' END,
-                    ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+                    ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
                    ON CONFLICT(gb_device_id) DO UPDATE SET
                    name = COALESCE(excluded.name, gb_device_channel.name),
                    manufacturer = COALESCE(excluded.manufacturer, gb_device_channel.manufacturer),
@@ -1546,6 +1583,8 @@ pub async fn upsert_channel_from_catalog(
                    has_audio = COALESCE(excluded.has_audio, gb_device_channel.has_audio),
                    sub_count = COALESCE(excluded.sub_count, gb_device_channel.sub_count),
                    secrecy = CASE WHEN gb_device_channel.secrecy IS NULL OR gb_device_channel.secrecy = gb_device_channel.gb_secrecy THEN COALESCE(excluded.gb_secrecy, gb_device_channel.secrecy) ELSE gb_device_channel.secrecy END,
+                   parental = CASE WHEN gb_device_channel.parental IS NULL OR gb_device_channel.parental = gb_device_channel.gb_parental THEN COALESCE(excluded.gb_parental, gb_device_channel.parental) ELSE gb_device_channel.parental END,
+                   gb_parental = COALESCE(excluded.gb_parental, gb_device_channel.gb_parental),
                    gb_secrecy = COALESCE(excluded.gb_secrecy, gb_device_channel.gb_secrecy),
                    update_time = excluded.update_time"#,
             ))
@@ -1569,6 +1608,8 @@ pub async fn upsert_channel_from_catalog(
             .bind(parent_db_id)
             .bind(secrecy)
             .bind(secrecy)
+            .bind(parental)
+            .bind(parental)
             .execute(p)
             .await?;
             Ok(true)

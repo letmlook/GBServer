@@ -317,7 +317,7 @@ pub async fn common_channel_list(
                 "gbOwner": c.owner,
                 "gbCivilCode": c.civil_code,
                 "gbAddress": c.address,
-                "gbParental": c.parental,
+                "gbParental": c.gb_parental,
                 "gbParentId": c.parent_id,
                 "gbStatus": c.status,
                 "gbLongitude": c.longitude,

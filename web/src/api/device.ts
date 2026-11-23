@@ -320,7 +320,8 @@ export interface ChannelRecord {
   status?: string
   secrecy?: number | null
   gbSecrecy?: number | null
-  parental?: string
+  parental?: number | null
+  gbParental?: number | null
   longitude?: number
   latitude?: number
   streamIdentification?: string
