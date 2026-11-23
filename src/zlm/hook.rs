@@ -1097,6 +1097,23 @@ async fn decide_idle_stream(state: &AppState, data: &StreamNoneReaderData) -> Id
 /// * **关闭 ZLM 收流端口**（`closeRtpServer`）：`close=true` 只让 ZLM 释放
 ///   media source，`openRtpServer` 开的那个 UDP/TCP 收流端口仍在监听，
 ///   不关就会一直占着端口和线程。
+async fn close_idle_rtp_with_retry(
+    client: &crate::zlm::ZlmClient,
+    stream_id: &str,
+) -> anyhow::Result<()> {
+    for attempt in 0..3 {
+        match client.close_rtp_server(stream_id).await {
+            Ok(()) => return Ok(()),
+            Err(error) if attempt < 2 && error.is::<crate::zlm::client::CloseRtpRejected>() => {
+                tracing::warn!(%stream_id, attempt = attempt + 1, %error, "ZLM 明确拒绝关闭 RTP，稍后重试");
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!("retry loop always returns")
+}
+
 async fn close_idle_stream(
     state: &AppState,
     decision: &IdleStreamDecision,
@@ -1131,7 +1148,7 @@ async fn close_idle_stream(
                     call_id
                 );
                 if let Some(client) = state.zlm_client.as_ref() {
-                    return match client.close_rtp_server(stream_id).await {
+                    return match close_idle_rtp_with_retry(client, stream_id).await {
                         Ok(()) => true,
                         Err(error) => {
                             tracing::warn!(
@@ -2439,6 +2456,73 @@ mod abl_payload_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn idle_rtp_cleanup_retries_explicit_rejection() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let router = axum::Router::new().route(
+            "/index/api/closeRtpServer",
+            axum::routing::get(
+                move |axum::extract::Query(query): axum::extract::Query<
+                    std::collections::HashMap<String, String>,
+                >| {
+                    let seen = seen.clone();
+                    async move {
+                        let n = seen.fetch_add(1, Ordering::SeqCst);
+                        axum::Json(
+                            if n == 0 || query.get("stream_id").is_some_and(|id| id == "always") {
+                                serde_json::json!({"code":-1,"msg":"temporary"})
+                            } else {
+                                serde_json::json!({"code":0,"hit":1})
+                            },
+                        )
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = crate::zlm::ZlmClient::new("127.0.0.1", port, "secret");
+        assert!(close_idle_rtp_with_retry(&client, "test").await.is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        calls.store(0, Ordering::SeqCst);
+        assert!(close_idle_rtp_with_retry(&client, "always").await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn idle_rtp_cleanup_does_not_retry_ambiguous_response() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let router = axum::Router::new().route(
+            "/index/api/closeRtpServer",
+            axum::routing::get(move || {
+                let seen = seen.clone();
+                async move {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    "not-json"
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = crate::zlm::ZlmClient::new("127.0.0.1", port, "secret");
+        assert!(close_idle_rtp_with_retry(&client, "test").await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
 
     #[tokio::test]
     async fn automatic_live_start_preserves_unconfirmed_or_owned_rtp() {

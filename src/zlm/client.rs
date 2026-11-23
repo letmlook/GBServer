@@ -6,6 +6,15 @@ use std::collections::HashMap;
 use super::types::*;
 use crate::config::ZlmServerConfig;
 
+/// A completed ZLM response explicitly rejected an RTP close request.
+/// Transport failures are deliberately distinct: the request might have
+/// reached ZLM even if its response was lost.
+#[derive(Debug, thiserror::Error)]
+#[error("ZLM error: {message}")]
+pub(crate) struct CloseRtpRejected {
+    message: String,
+}
+
 fn request_error_kind(error: &reqwest::Error) -> &'static str {
     if error.is_connect() {
         "connect error"
@@ -618,7 +627,10 @@ impl ZlmClient {
         let resp: Resp = self.request("/index/api/closeRtpServer", &params).await?;
 
         if resp.code != 0 {
-            return Err(anyhow!("ZLM error: {}", resp.msg.unwrap_or_default()));
+            return Err(CloseRtpRejected {
+                message: resp.msg.unwrap_or_default(),
+            }
+            .into());
         }
         Ok(resp.hit > 0)
     }
