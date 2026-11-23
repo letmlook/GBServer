@@ -263,6 +263,62 @@ pub async fn play_start(
     State(state): State<AppState>,
     Path((device_id, channel_id)): Path<(String, String)>,
 ) -> Json<ApiResult<serde_json::Value>> {
+    // A disconnected HTTP caller must not cancel an in-flight ZLM allocation
+    // or SIP transaction. The worker owns the per-stream lock until it either
+    // delivers the response or cleans up a newly created, abandoned session.
+    let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let sip = state.sip_server.clone();
+        let stream_id = format!("{}_{}", device_id, channel_id);
+        let _guard = match sip.as_ref() {
+            Some(server) => Some(server.live_stream_lock(&stream_id).lock().await),
+            None => None,
+        };
+        if result_tx.is_closed() {
+            return;
+        }
+        let mut created = false;
+        let result = play_start_inner(
+            state.clone(),
+            device_id.clone(),
+            channel_id.clone(),
+            &mut created,
+        )
+        .await;
+        let succeeded = result.0.code == 0;
+        let (delivered_tx, delivered_rx) = tokio::sync::oneshot::channel();
+        let received = result_tx.send((result, delivered_tx)).is_ok() && delivered_rx.await.is_ok();
+        if !received && created && succeeded {
+            let _ = cleanup_live_media(state.zlm_client.as_deref(), &stream_id).await;
+            if let Some(server) = sip.as_ref() {
+                if let Err(error) = server
+                    .send_session_bye_by_type(
+                        &device_id,
+                        &channel_id,
+                        crate::sip::gb28181::invite_session::StreamType::Play,
+                    )
+                    .await
+                {
+                    tracing::warn!(%stream_id, "取消点播后结束会话失败: {error}");
+                }
+            }
+        }
+    });
+    match result_rx.await {
+        Ok((result, delivered)) => {
+            let _ = delivered.send(());
+            result
+        }
+        Err(_) => Json(ApiResult::error("直播任务异常结束")),
+    }
+}
+
+async fn play_start_inner(
+    state: AppState,
+    device_id: String,
+    channel_id: String,
+    created: &mut bool,
+) -> Json<ApiResult<serde_json::Value>> {
     tracing::info!("Play request: device={}, channel={}", device_id, channel_id);
 
     let device = match db_device::get_device_by_device_id(&state.pool, &device_id).await {
@@ -300,7 +356,6 @@ pub async fn play_start(
     };
 
     let stream_id = format!("{}_{}", device_id, channel_id);
-    let _live_guard = sip_server.live_stream_lock(&stream_id).lock().await;
 
     if let Some(ref zlm_client) = state.zlm_client {
         // 创建 ZLM 的流。stream_id 使用规范格式: 设备ID_通道ID
@@ -454,6 +509,8 @@ pub async fn play_start(
                 }
             }
         };
+
+        *created = true;
 
         tracing::info!(
             "ZLM RTP server opened on port {} (transport={})",
@@ -1139,6 +1196,82 @@ mod passive_media_tests {
 #[cfg(test)]
 mod live_audio_tests {
     #[tokio::test]
+    async fn cancelled_live_start_finishes_allocated_port_cleanup() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use tokio::sync::Notify;
+
+        let entered = Arc::new(Notify::new());
+        let proceed = Arc::new(Notify::new());
+        let closed = Arc::new(AtomicUsize::new(0));
+        let (open_entered, open_proceed, close_count) =
+            (entered.clone(), proceed.clone(), closed.clone());
+        let router = axum::Router::new()
+            .route(
+                "/index/api/openRtpServer",
+                axum::routing::get(move || {
+                    let (entered, proceed) = (open_entered.clone(), open_proceed.clone());
+                    async move {
+                        entered.notify_one();
+                        proceed.notified().await;
+                        axum::Json(serde_json::json!({"code":0,"port":30001}))
+                    }
+                }),
+            )
+            .route(
+                "/index/api/closeRtpServer",
+                axum::routing::get(move || {
+                    let count = close_count.clone();
+                    async move {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        axum::Json(serde_json::json!({"code":0,"hit":1}))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let web = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let mut state = crate::test_support::app_state().await;
+        let crate::db::Pool::Sqlite(pool) = &state.pool else {
+            panic!("expected SQLite")
+        };
+        sqlx::query("INSERT INTO gb_device (device_id,on_line) VALUES ('device',1)")
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO gb_device_channel (device_id,gb_device_id,name,create_time,update_time,data_type,data_device_id) VALUES ('device','channel','camera','2026','2026',0,0)").execute(pool).await.unwrap();
+        state.sip_server = Some(Arc::new(crate::sip::SipServer::new(
+            crate::config::SipConfig::default(),
+            state.pool.clone(),
+            None,
+        )));
+        state.zlm_client = Some(Arc::new(crate::zlm::ZlmClient::new(
+            "127.0.0.1",
+            port,
+            "secret",
+        )));
+        let operation = tokio::spawn(super::play_start(
+            axum::extract::State(state),
+            axum::extract::Path(("device".into(), "channel".into())),
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(3), entered.notified())
+            .await
+            .unwrap();
+        operation.abort();
+        proceed.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while closed.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("cancelled start leaked RTP allocation");
+        web.abort();
+    }
+
+    #[tokio::test]
     async fn existing_rtp_requires_matching_dialog_and_query_failures_do_not_close_it() {
         use crate::sip::gb28181::invite_session::{InviteSession, InviteSessionStatus, StreamType};
         use std::sync::{
@@ -1147,8 +1280,11 @@ mod live_audio_tests {
         };
         let query_state = Arc::new(AtomicUsize::new(0));
         let closes = Arc::new(AtomicUsize::new(0));
+        let blocked = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
         let query_flag = query_state.clone();
         let close_count = closes.clone();
+        let (query_blocked, query_resume) = (blocked.clone(), resume.clone());
         let router = axum::Router::new()
             .route(
                 "/index/api/openRtpServer",
@@ -1160,7 +1296,12 @@ mod live_audio_tests {
                 "/index/api/getRtpInfo",
                 axum::routing::get(move || {
                     let flag = query_flag.clone();
+                    let (blocked, resume) = (query_blocked.clone(), query_resume.clone());
                     async move {
+                        if flag.load(Ordering::SeqCst) == 3 {
+                            blocked.notify_one();
+                            resume.notified().await;
+                        }
                         if flag.load(Ordering::SeqCst) == 0 {
                             (
                                 axum::http::StatusCode::SERVICE_UNAVAILABLE,
@@ -1258,6 +1399,29 @@ mod live_audio_tests {
         .0;
         assert_eq!(result.code, 0, "active dialog with RTP should be reused");
         assert_eq!(closes.load(Ordering::SeqCst), 0);
+        query_state.store(3, Ordering::SeqCst);
+        let cancelled = tokio::spawn(super::play_start(
+            axum::extract::State(state.clone()),
+            axum::extract::Path(("device".into(), "channel".into())),
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(3), blocked.notified())
+            .await
+            .unwrap();
+        cancelled.abort();
+        resume.notify_one();
+        let _guard = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            sip.live_stream_lock("device_channel").lock(),
+        )
+        .await
+        .expect("cancelled reused stream request did not finish");
+        assert_eq!(
+            closes.load(Ordering::SeqCst),
+            0,
+            "cancelled viewer closed a reused stream"
+        );
+        drop(_guard);
+        query_state.store(2, Ordering::SeqCst);
         sip.invite_session_manager()
             .update_status("call", InviteSessionStatus::Terminated)
             .await;
