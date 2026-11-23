@@ -1,5 +1,36 @@
 #![cfg(feature = "mysql")]
 
+#[tokio::test]
+#[ignore = "requires TEST_MYSQL_URL and an isolated MySQL database"]
+async fn catalog_point_type_migrates_old_mysql_table() {
+    let url = std::env::var("TEST_MYSQL_URL").expect("TEST_MYSQL_URL is required");
+    let pool = sqlx::mysql::MySqlPoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await
+        .unwrap();
+    sqlx::query("CREATE TEMPORARY TABLE gb_device_channel (id INTEGER PRIMARY KEY)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let db = gbserver::db::Pool::MySql(pool.clone());
+    gbserver::db::device::ensure_catalog_point_type(&db)
+        .await
+        .unwrap();
+    gbserver::db::device::ensure_catalog_point_type(&db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO gb_device_channel (id, point_type) VALUES (1, 3)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let value: i32 = sqlx::query_scalar("SELECT point_type FROM gb_device_channel WHERE id = 1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(value, 3);
+}
+
 /// Run against an isolated MySQL database initialized from init-mysql-2.7.4.sql.
 #[tokio::test]
 #[ignore = "requires TEST_MYSQL_URL and an isolated MySQL database"]
@@ -9,6 +40,12 @@ async fn catalog_writes_satisfy_required_channel_columns() {
     // `db::device::*` 现在接受运行期多态的 `db::Pool`
     // （原生 MySqlPool 仍用于直连 sqlx 查询）。
     let db_pool = gbserver::db::Pool::MySql(pool.clone());
+    gbserver::db::device::ensure_catalog_point_type(&db_pool)
+        .await
+        .unwrap();
+    gbserver::db::device::ensure_catalog_point_type(&db_pool)
+        .await
+        .unwrap();
     let device_id = "34020000001320009996";
     sqlx::query("DELETE FROM gb_device_channel WHERE device_id = ?")
         .bind(device_id)
@@ -58,8 +95,40 @@ async fn catalog_writes_satisfy_required_channel_columns() {
         name: "Camera".into(),
         status: "ON".into(),
         parental,
+        point_type: parental.map(|value| if value == 1 { 3 } else { 9 }),
         ..Default::default()
     };
+    let read_point = || async {
+        sqlx::query_scalar::<_, Option<i32>>(
+            "SELECT point_type FROM gb_device_channel WHERE gb_device_id = ?",
+        )
+        .bind(channel_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    let inserted = gbserver::sip::gb28181::xml_parser::ChannelInfo {
+        device_id: format!("{}-point", channel_id),
+        name: "point".into(),
+        status: "ON".into(),
+        point_type: Some(3),
+        ..Default::default()
+    };
+    gbserver::sip::gb28181::catalog_sync::persist_catalog_item(&db_pool, device_id, &inserted)
+        .await
+        .unwrap();
+    let inserted_value: Option<i32> =
+        sqlx::query_scalar("SELECT point_type FROM gb_device_channel WHERE gb_device_id = ?")
+            .bind(&inserted.device_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(inserted_value, Some(3));
+    sqlx::query("DELETE FROM gb_device_channel WHERE gb_device_id = ?")
+        .bind(&inserted.device_id)
+        .execute(&pool)
+        .await
+        .unwrap();
     let read_parental = || async {
         sqlx::query_as::<_, (Option<i32>, Option<i32>)>(
             "SELECT parental, gb_parental FROM gb_device_channel WHERE gb_device_id = ?",
@@ -77,6 +146,7 @@ async fn catalog_writes_satisfy_required_channel_columns() {
     .await
     .unwrap();
     assert_eq!(read_parental().await, (Some(1), Some(1)));
+    assert_eq!(read_point().await, Some(3));
     gbserver::sip::gb28181::catalog_sync::persist_catalog_item(
         &db_pool,
         device_id,
@@ -85,6 +155,7 @@ async fn catalog_writes_satisfy_required_channel_columns() {
     .await
     .unwrap();
     assert_eq!(read_parental().await, (Some(0), Some(0)));
+    assert_eq!(read_point().await, Some(9));
     sqlx::query("UPDATE gb_device_channel SET parental = 1 WHERE gb_device_id = ?")
         .bind(channel_id)
         .execute(&pool)
@@ -106,6 +177,7 @@ async fn catalog_writes_satisfy_required_channel_columns() {
     .await
     .unwrap();
     assert_eq!(read_parental().await, (Some(1), Some(0)));
+    assert_eq!(read_point().await, Some(9));
     let read = || async {
         sqlx::query_as::<_, (Option<i32>, Option<i32>)>(
             "SELECT secrecy, gb_secrecy FROM gb_device_channel WHERE gb_device_id = ?",

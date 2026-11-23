@@ -198,6 +198,7 @@ create table IF NOT EXISTS gb_device_channel
     gb_block                     character varying(255),
     gb_address                   character varying(255),
     gb_parental                  integer,
+    point_type                   integer,
     gb_parent_id                 character varying(255),
     gb_safety_way                integer,
     gb_register_way              integer,

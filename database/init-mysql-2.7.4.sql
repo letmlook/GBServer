@@ -141,6 +141,7 @@ create table IF NOT EXISTS gb_device_channel
     gb_block                     varchar(255) COMMENT 'GB区域',
     gb_address                   varchar(255) COMMENT 'GB地址',
     gb_parental                  integer COMMENT 'GB子节点标识',
+    point_type                   integer COMMENT '监控点类型',
     gb_parent_id                 varchar(255) COMMENT 'GB父通道',
     gb_safety_way                integer COMMENT 'GB安全防范',
     gb_register_way              integer COMMENT 'GB注册方式',

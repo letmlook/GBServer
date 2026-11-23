@@ -1,6 +1,31 @@
 #![cfg(feature = "sqlite")]
 
 #[tokio::test]
+async fn catalog_point_type_migration_upgrades_existing_database() {
+    let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::query("CREATE TABLE gb_device_channel (id INTEGER PRIMARY KEY)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let db = gbserver::db::Pool::Sqlite(pool.clone());
+    gbserver::db::device::ensure_catalog_point_type(&db)
+        .await
+        .unwrap();
+    gbserver::db::device::ensure_catalog_point_type(&db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO gb_device_channel (id, point_type) VALUES (1, 3)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let value: i32 = sqlx::query_scalar("SELECT point_type FROM gb_device_channel WHERE id = 1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(value, 3);
+}
+
+#[tokio::test]
 async fn catalog_writes_use_production_sqlite_schema() {
     let pool = sqlx::SqlitePool::connect("sqlite::memory:")
         .await
@@ -36,7 +61,7 @@ async fn catalog_writes_use_production_sqlite_schema() {
         .expect("parent id");
 
     let (_, entries) = gbserver::sip::gb28181::XmlParser::parse_catalog_channels(
-        "<Response><DeviceList><Item><DeviceID>hierarchy-test</DeviceID><Name>Parent</Name><Parental>1</Parental><Status>ON</Status></Item></DeviceList></Response>",
+        "<Response><DeviceList><Item><DeviceID>hierarchy-test</DeviceID><Name>Parent</Name><Parental>1</Parental><Status>ON</Status><Info><PointType>3</PointType></Info></Item></DeviceList></Response>",
     );
     gbserver::sip::gb28181::catalog_sync::persist_catalog_item(&db_pool, device_id, &entries[0])
         .await
@@ -49,12 +74,37 @@ async fn catalog_writes_use_production_sqlite_schema() {
     .await
     .unwrap();
     assert_eq!(stored, (Some(1), Some(1)));
+    let point: Option<i32> =
+        sqlx::query_scalar("SELECT point_type FROM gb_device_channel WHERE gb_device_id = ?")
+            .bind("hierarchy-test")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(point, Some(3));
+    let channels = gbserver::db::device::list_channels_paged(&db_pool, device_id, 1, 20)
+        .await
+        .unwrap();
+    assert_eq!(
+        channels
+            .iter()
+            .find(|c| c.gb_device_id.as_deref() == Some("hierarchy-test"))
+            .unwrap()
+            .point_type,
+        Some(3)
+    );
     let (_, changed) = gbserver::sip::gb28181::XmlParser::parse_catalog_channels(
-        "<Response><DeviceList><Item><DeviceID>hierarchy-test</DeviceID><Name>Parent</Name><Parental>0</Parental><Status>ON</Status></Item></DeviceList></Response>",
+        "<Response><DeviceList><Item><DeviceID>hierarchy-test</DeviceID><Name>Parent</Name><Parental>0</Parental><Status>ON</Status><Info><PointType>9</PointType></Info></Item></DeviceList></Response>",
     );
     gbserver::sip::gb28181::catalog_sync::persist_catalog_item(&db_pool, device_id, &changed[0])
         .await
         .unwrap();
+    let point: Option<i32> =
+        sqlx::query_scalar("SELECT point_type FROM gb_device_channel WHERE gb_device_id = ?")
+            .bind("hierarchy-test")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(point, Some(9));
     let read = || async {
         sqlx::query_as::<_, (Option<i32>, Option<i32>)>(
             "SELECT parental, gb_parental FROM gb_device_channel WHERE gb_device_id = ?",

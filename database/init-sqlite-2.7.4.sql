@@ -112,6 +112,7 @@ CREATE TABLE IF NOT EXISTS gb_device_channel
     gb_block                     VARCHAR(255),
     gb_address                   VARCHAR(255),
     gb_parental                  INTEGER,
+    point_type                   INTEGER,
     gb_parent_id                 VARCHAR(255),
     gb_safety_way                INTEGER,
     gb_register_way              INTEGER,

@@ -471,6 +471,7 @@ sqlx::query_scalar::<_, bool>(
     // 必须在全量建表之后执行，否则全新库上会 ALTER 不存在的表。
     db::alarm::ensure_columns(pool).await?;
     db::common_channel::ensure_columns(pool).await?;
+    db::device::ensure_catalog_point_type(pool).await?;
     // Phase 4.5: 幂等迁移 —— 流状态统一字段。
     // 这两列是 gb_stream_push / gb_stream_proxy 查询的必需列，建列失败
     // 必须如实传播，否则只会推迟成运行期的 "no such column"。

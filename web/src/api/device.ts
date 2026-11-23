@@ -322,6 +322,7 @@ export interface ChannelRecord {
   gbSecrecy?: number | null
   parental?: number | null
   gbParental?: number | null
+  pointType?: number | null
   longitude?: number
   latitude?: number
   streamIdentification?: string

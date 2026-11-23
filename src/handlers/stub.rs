@@ -308,6 +308,7 @@ pub async fn common_channel_list(
                 "subCount": c.sub_count,
                 "hasAudio": c.has_audio,
                 "channelType": c.channel_type,
+                "pointType": c.point_type,
                 "ptzType": ptz_type,
                 "ptzTypeText": ptz_type_text,
                 "gbName": c.name,
