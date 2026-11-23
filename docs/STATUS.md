@@ -4,7 +4,7 @@
 
 此节仅记录本轮实际证据；下方 2026-09-19 的规模和真机数据是历史快照。
 
-2026-11-24：2022 目录监控点类型写入 `gb_device_channel.point_type`，缺少字段时保留旧值；设备通道页及通道 API 展示该值。SQLite、PostgreSQL 和 MySQL 验证了新库写入、更新及旧库迁移，三方言 API 冒烟使用隔离 ZLM 与返回 404 的临时 RTSP 源通过。本机 GBDevice 经 UDP/TCP 信令同步 17 通道并核对 API；一类监控点的其他条件字段仍待补齐，X99 未部署。
+2026-11-24：2022 目录监控点类型写入 `gb_device_channel.point_type`，缺少字段时保留旧值；设备通道页及通道 API 展示该值。SQLite、PostgreSQL 和 MySQL 验证了新库写入、更新及旧库迁移，三方言 API 冒烟使用隔离 ZLM 与返回 404 的临时 RTSP 源通过。本机 GBDevice 经 UDP/TCP 信令同步 17 通道并核对 API；一类监控点的安装时间、联系方式及录像保存天数已支持保存和展示，X99 未部署。
 
 2026-11-15：使用 x99 部署镜像构建隔离 PostgreSQL 16 + Redis 7 + ZLM 环境，
 完整 Playwright **93/93** 通过，WebRTC 实际连接并解码。SIP Mock 分别验证设备

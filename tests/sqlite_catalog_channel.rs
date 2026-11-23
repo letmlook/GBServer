@@ -23,6 +23,11 @@ async fn catalog_point_type_migration_upgrades_existing_database() {
         .await
         .unwrap();
     assert_eq!(value, 3);
+    sqlx::query("UPDATE gb_device_channel SET install_time = '2026-01-02T03:04:05Z', contact_info = 'contact', record_save_days = 0 WHERE id = 1")
+        .execute(&pool).await.unwrap();
+    let details: (String, String, i32) = sqlx::query_as("SELECT install_time, contact_info, record_save_days FROM gb_device_channel WHERE id = 1")
+        .fetch_one(&pool).await.unwrap();
+    assert_eq!(details, ("2026-01-02T03:04:05Z".into(), "contact".into(), 0));
 }
 
 #[tokio::test]
@@ -61,7 +66,7 @@ async fn catalog_writes_use_production_sqlite_schema() {
         .expect("parent id");
 
     let (_, entries) = gbserver::sip::gb28181::XmlParser::parse_catalog_channels(
-        "<Response><DeviceList><Item><DeviceID>hierarchy-test</DeviceID><Name>Parent</Name><Parental>1</Parental><Status>ON</Status><Info><PointType>3</PointType></Info></Item></DeviceList></Response>",
+        "<Response><DeviceList><Item><DeviceID>hierarchy-test</DeviceID><Name>Parent</Name><Parental>1</Parental><Status>ON</Status><Info><PointType>3</PointType><InstallTime>2026-01-02T03:04:05Z</InstallTime><ContactInfo>A &amp; B</ContactInfo><RecordSaveDays>0</RecordSaveDays></Info></Item></DeviceList></Response>",
     );
     gbserver::sip::gb28181::catalog_sync::persist_catalog_item(&db_pool, device_id, &entries[0])
         .await
@@ -81,6 +86,9 @@ async fn catalog_writes_use_production_sqlite_schema() {
             .await
             .unwrap();
     assert_eq!(point, Some(3));
+    let details: (Option<String>, Option<String>, Option<i32>) = sqlx::query_as("SELECT install_time, contact_info, record_save_days FROM gb_device_channel WHERE gb_device_id = ?")
+        .bind("hierarchy-test").fetch_one(&pool).await.unwrap();
+    assert_eq!(details, (Some("2026-01-02T03:04:05Z".into()), Some("A & B".into()), Some(0)));
     let channels = gbserver::db::device::list_channels_paged(&db_pool, device_id, 1, 20)
         .await
         .unwrap();
@@ -129,6 +137,9 @@ async fn catalog_writes_use_production_sqlite_schema() {
         .await
         .unwrap();
     assert_eq!(read().await, (Some(1), Some(0)));
+    let details_after_missing: (Option<String>, Option<String>, Option<i32>) = sqlx::query_as("SELECT install_time, contact_info, record_save_days FROM gb_device_channel WHERE gb_device_id = ?")
+        .bind("hierarchy-test").fetch_one(&pool).await.unwrap();
+    assert_eq!(details_after_missing, details);
     sqlx::query("DELETE FROM gb_device_channel WHERE gb_device_id = ?")
         .bind("hierarchy-test")
         .execute(&pool)

@@ -184,6 +184,9 @@
           <el-table-column label="监控点类型" min-width="110">
             <template #default="{ row: ch }">{{ ch.pointType === 1 ? '一类' : ch.pointType === 2 ? '二类' : ch.pointType === 3 ? '三类' : ch.pointType === 9 ? '其他' : '未上报' }}</template>
           </el-table-column>
+          <el-table-column prop="installTime" label="安装时间" min-width="180" show-overflow-tooltip />
+          <el-table-column prop="contactInfo" label="联系方式" min-width="150" show-overflow-tooltip />
+          <el-table-column prop="recordSaveDays" label="录像保存天数" min-width="130" />
           <el-table-column label="子设备" min-width="100">
             <template #default="{ row: ch }">
               <span>{{ ch.parental === 1 ? '有' : ch.parental === 0 ? '无' : '未知' }}</span>

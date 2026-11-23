@@ -146,6 +146,9 @@ pub struct ChannelInfo {
     pub owner: Option<String>,
     pub management_unit: Option<String>,
     pub point_type: Option<i32>,
+    pub install_time: Option<String>,
+    pub contact_info: Option<String>,
+    pub record_save_days: Option<i32>,
     pub civil_code: Option<String>,
     pub address: Option<String>,
     pub status: String,
@@ -219,6 +222,9 @@ impl XmlParser {
                         "Owner" => current_channel.owner = Some(text),
                         "ManagementUnit" if in_info => current_channel.management_unit = Some(text),
                         "PointType" if in_info => current_channel.point_type = text.parse::<i32>().ok().filter(|v| matches!(v, 1 | 2 | 3 | 9)),
+                        "InstallTime" if in_info => current_channel.install_time = Some(text),
+                        "ContactInfo" if in_info => current_channel.contact_info = Some(text),
+                        "RecordSaveDays" if in_info => current_channel.record_save_days = text.parse::<i32>().ok().filter(|v| *v >= 0),
                         "CivilCode" => current_channel.civil_code = Some(text),
                         "Address" => current_channel.address = Some(text),
                         "Status" => current_channel.status = text,
@@ -373,6 +379,17 @@ mod tests {
         assert_eq!(sum, Some(1));
         assert_eq!(channels[0].name, "门口 & <东> &amp;");
         assert_eq!(channels[0].manufacturer.as_deref(), Some("A & B"));
+    }
+
+    #[test]
+    fn catalog_2022_installation_details_are_scoped_and_validated() {
+        let xml = r#"<Response><DeviceList><Item><DeviceID>a</DeviceID><ContactInfo>outside</ContactInfo><Info><InstallTime>2026-01-02T03:04:05Z</InstallTime><ContactInfo>A &amp; B</ContactInfo><RecordSaveDays>0</RecordSaveDays></Info></Item><Item><DeviceID>b</DeviceID><RecordSaveDays>4</RecordSaveDays><Info><RecordSaveDays>-1</RecordSaveDays></Info></Item></DeviceList></Response>"#;
+        let (_, channels) = XmlParser::parse_catalog_channels(xml);
+        assert_eq!(channels[0].install_time.as_deref(), Some("2026-01-02T03:04:05Z"));
+        assert_eq!(channels[0].contact_info.as_deref(), Some("A & B"));
+        assert_eq!(channels[0].record_save_days, Some(0));
+        assert_eq!(channels[1].record_save_days, None);
+        assert!(channels[1].contact_info.is_none());
     }
 
     #[test]

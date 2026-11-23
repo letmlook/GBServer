@@ -70,7 +70,7 @@ pub async fn persist_catalog_item(pool: &Pool, device_id: &str, ch: &crate::sip:
     }
     let status = ch.status == "ON" || ch.status.eq_ignore_ascii_case("online");
     let parent_id = ch.parent_id.as_deref().unwrap_or(device_id);
-    db_device::upsert_channel_from_catalog_with_point_type(pool, device_id, &ch.device_id, &ch.name, ch.manufacturer.as_deref(), ch.model.as_deref(), ch.owner.as_deref().or(ch.management_unit.as_deref()), ch.civil_code.as_deref(), ch.address.as_deref(), Some(parent_id), status, ch.longitude, ch.latitude, ch.ptz_type, ch.has_audio, ch.sub_count, ch.secrecy, ch.parental, ch.point_type).await?;
+    db_device::upsert_channel_from_catalog_with_point_type(pool, device_id, &ch.device_id, &ch.name, ch.manufacturer.as_deref(), ch.model.as_deref(), ch.owner.as_deref().or(ch.management_unit.as_deref()), ch.civil_code.as_deref(), ch.address.as_deref(), Some(parent_id), status, ch.longitude, ch.latitude, ch.ptz_type, ch.has_audio, ch.sub_count, ch.secrecy, ch.parental, ch.point_type, ch.install_time.as_deref(), ch.contact_info.as_deref(), ch.record_save_days).await?;
     Ok(())
 }
 

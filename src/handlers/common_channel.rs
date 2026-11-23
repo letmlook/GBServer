@@ -251,6 +251,9 @@ pub(crate) fn channel_to_json(c: &DeviceChannel) -> serde_json::Value {
         "hasAudio": c.has_audio,
         "channelType": c.channel_type,
         "pointType": c.point_type,
+        "installTime": c.install_time,
+        "contactInfo": c.contact_info,
+        "recordSaveDays": c.record_save_days,
         "ptzType": c.ptz_type.map(|t| t.to_string()).unwrap_or_default(),
         // —— gb_* 兼容字段 ——
         "gbName": c.name,

@@ -323,6 +323,9 @@ export interface ChannelRecord {
   parental?: number | null
   gbParental?: number | null
   pointType?: number | null
+  installTime?: string | null
+  contactInfo?: string | null
+  recordSaveDays?: number | null
   longitude?: number
   latitude?: number
   streamIdentification?: string
