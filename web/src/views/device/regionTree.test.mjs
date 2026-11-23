@@ -22,3 +22,9 @@ test('unmatched and incomplete inputs do not invent region ownership', () => {
   assert.equal(tree[0].children.length, 0)
   assert.equal(tree[1].key, 'unassigned')
 })
+
+test('visible catalog retains the device itself while excluding region entries', async () => {
+  const { visibleCatalogChannels } = await import('./regionTree.ts')
+  const rows = [{channelId:'34020000001320000001'}, {channelId:'34020000001310000001'}, {channelId:'340201'}, {channelId:'legacy-region'}]
+  assert.deepEqual(visibleCatalogChannels(rows, [{regionId:'legacy-region',name:'区域'}]).map(row => row.channelId), ['34020000001320000001', '34020000001310000001'])
+})

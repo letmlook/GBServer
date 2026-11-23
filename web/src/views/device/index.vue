@@ -173,7 +173,12 @@
           </el-table-column>
           <el-table-column type="index" label="#" width="50" />
           <el-table-column prop="channelId" label="通道ID" min-width="180">
-            <template #default="{ row: ch }"><span class="mono">{{ ch.channelId }}</span></template>
+            <template #default="{ row: ch }">
+              <span class="mono">{{ ch.channelId }}</span>
+              <el-tooltip v-if="ch.channelId === currentDeviceId" content="设备自身目录项，是否支持播放取决于设备" placement="top">
+                <el-tag size="small" type="info">设备自身</el-tag>
+              </el-tooltip>
+            </template>
           </el-table-column>
           <el-table-column prop="name" label="通道名称" min-width="160" show-overflow-tooltip />
           <el-table-column label="子设备" min-width="100">
@@ -289,7 +294,7 @@ import GbDateTimeRange from '@/components/GbDateTimeRange/index.vue'
 import DeviceEditDialog from './EditDialog.vue'
 import SnapPreview from '@/components/SnapPreview/index.vue'
 import ChannelPlayDialog from '@/components/ChannelPlayDialog/index.vue'
-import { buildRegionTree } from './regionTree'
+import { buildRegionTree, visibleCatalogChannels } from './regionTree'
 
 const loading = ref(false)
 const guardPending = ref('')
@@ -304,13 +309,7 @@ const channels = ref<any[]>([])
 const regions = ref<CatalogRegion[]>([])
 // Preserve legacy rows in storage, while keeping migrated region entries out
 // of the playable channel table.
-const visibleChannels = computed(() => {
-  const regionIds = new Set(regions.value.map((region) => region.regionId))
-  return channels.value.filter((channel) => {
-    const id = String(channel.channelId ?? '')
-    return id !== currentDeviceId.value && !regionIds.has(id) && !/^(?:\d{2}|\d{4}|\d{6}|\d{8})$/.test(id)
-  })
-})
+const visibleChannels = computed(() => visibleCatalogChannels(channels.value, regions.value))
 const regionTree = computed(() => buildRegionTree(regions.value, channels.value.filter((channel) => !/^(?:\d{2}|\d{4}|\d{6}|\d{8})$/.test(String(channel.channelId ?? ''))), currentDeviceId.value))
 const channelQueryVisible = ref(false)
 const channelQueryLoading = ref(false)

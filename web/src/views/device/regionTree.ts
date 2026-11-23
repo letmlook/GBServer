@@ -9,6 +9,15 @@ export interface RegionTreeNode {
   channel?: ChannelRecord
 }
 
+// Keep device-self entries: some standalone cameras play on their own ID.
+export function visibleCatalogChannels(channels: ChannelRecord[], regions: Region[]): ChannelRecord[] {
+  const regionIds = new Set(regions.map((region) => region.regionId))
+  return channels.filter((channel) => {
+    const id = String(channel.channelId ?? '')
+    return !regionIds.has(id) && !/^(?:\d{2}|\d{4}|\d{6}|\d{8})$/.test(id)
+  })
+}
+
 // Link only explicit region IDs and the reported civil code. Missing
 // intermediate regions are not invented and ambiguous finer levels remain
 // unassigned to that finer level.
