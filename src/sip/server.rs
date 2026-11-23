@@ -2666,8 +2666,22 @@ impl SipServer {
             {
                 tracing::warn!("补齐设备 {} 的信令/流模式失败: {}", device_id, e);
             }
+            let versions: Vec<_> = req.ordered_headers.iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("x-gb-ver"))
+                .map(|(_, value)| value.as_str()).collect();
+            let gb_version = match versions.as_slice() {
+                [version] if version.len() <= 16 => {
+                    let mut parts = version.split('.');
+                    match (parts.next(), parts.next(), parts.next()) {
+                        (Some(a), Some(b), None) if !a.is_empty() && !b.is_empty()
+                            && a.bytes().chain(b.bytes()).all(|c| c.is_ascii_digit()) => Some((*version).to_owned()),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
             device_manager
-                .register_authenticated(&device_id, addr, expires, ingress)
+                .register_authenticated_with_version(&device_id, addr, expires, ingress, gb_version)
                 .await;
             if let Some(ref ws) = ws_state {
                 ws.broadcast(
@@ -11221,7 +11235,7 @@ mod dialog_tag_tests {
         let addr = device.local_addr().unwrap();
         let device_id = "34020000001320000001";
         let uri = "sip:platform@127.0.0.1:5060";
-        let base = format!("REGISTER {uri} SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bKtest;rport\r\nFrom: <sip:{device_id}@example.test>;tag=x\r\nTo: <sip:{device_id}@example.test>\r\nCall-ID: nonce-flow-test\r\nCSeq: 1 REGISTER\r\nExpires: 3600\r\nContent-Length: 0\r\n\r\n");
+        let base = format!("REGISTER {uri} SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bKtest;rport\r\nFrom: <sip:{device_id}@example.test>;tag=x\r\nTo: <sip:{device_id}@example.test>\r\nCall-ID: nonce-flow-test\r\nX-GB-Ver: 3.0\r\nCSeq: 1 REGISTER\r\nExpires: 3600\r\nContent-Length: 0\r\n\r\n");
         SipServer::handle_register(
             Parser::parse_request(&base).unwrap(),
             addr,
@@ -11286,6 +11300,7 @@ mod dialog_tag_tests {
                         panic!("expected REGISTER response");
                     };
                     assert_eq!(response.header("x-gb-ver").map(String::as_str), Some("3.0"));
+                    assert_eq!(manager.get(device_id).await.unwrap().gb_version.as_deref(), Some("3.0"));
                     let date = response.header("date").expect("missing REGISTER Date");
                     let parsed = chrono::NaiveDateTime::parse_from_str(date, "%Y-%m-%dT%H:%M:%S%.3f")
                         .expect("invalid GB28181 REGISTER Date");

@@ -11,6 +11,8 @@ use tokio::sync::RwLock;
 #[derive(Debug, Clone)]
 pub struct Device {
     pub device_id: String,
+    /// Version from the current authenticated REGISTER; not persisted across restart.
+    pub gb_version: Option<String>,
     pub name: Option<String>,
     pub manufacturer: Option<String>,
     pub model: Option<String>,
@@ -51,7 +53,7 @@ impl DeviceManager {
     }
 
     pub async fn register(&self, device_id: &str, addr: SocketAddr) {
-        self.register_inner(device_id, addr, None, None).await;
+        self.register_inner(device_id, addr, None, None, None).await;
     }
 
     pub(crate) async fn register_authenticated(
@@ -61,9 +63,21 @@ impl DeviceManager {
         expires: u64,
         ingress: RegistrationIngress,
     ) {
+        self.register_authenticated_with_version(device_id, addr, expires, ingress, None)
+            .await;
+    }
+
+    pub(crate) async fn register_authenticated_with_version(
+        &self,
+        device_id: &str,
+        addr: SocketAddr,
+        expires: u64,
+        ingress: RegistrationIngress,
+        gb_version: Option<String>,
+    ) {
         // Recovery proof is deliberately bounded even if a peer requests a very long registration.
         let until = Instant::now().checked_add(Duration::from_secs(expires.min(86_400)));
-        self.register_inner(device_id, addr, until, Some(ingress))
+        self.register_inner(device_id, addr, until, Some(ingress), gb_version)
             .await;
     }
 
@@ -73,11 +87,13 @@ impl DeviceManager {
         addr: SocketAddr,
         authenticated_until: Option<Instant>,
         authenticated_ingress: Option<RegistrationIngress>,
+        gb_version: Option<String>,
     ) {
         let mut guard = self.devices.write().await;
         let now = Utc::now();
         let device = Device {
             device_id: device_id.to_string(),
+            gb_version,
             name: None,
             manufacturer: None,
             model: None,
@@ -103,6 +119,7 @@ impl DeviceManager {
         let mut guard = self.devices.write().await;
         if let Some(d) = guard.get_mut(device_id) {
             d.online = false;
+            d.gb_version = None;
             d.authenticated_until = None;
             d.authenticated_ingress = None;
         }
@@ -121,6 +138,7 @@ impl DeviceManager {
         };
         let dev = Device {
             device_id: device.device_id.clone(),
+            gb_version: None,
             name: device.name.clone(),
             manufacturer: device.manufacturer.clone(),
             model: device.model.clone(),
