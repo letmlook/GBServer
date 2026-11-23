@@ -59,6 +59,8 @@
 
 本机隔离回归：`python3 scripts/smoke_local_tcp.py --skip-build --include-udp --platform-client --live-reuse` 在相邻 GBDevice 仓库运行，UDP、TCP-ACTIVE 和 TCP-PASSIVE 均完成注册、目录同步、模拟器平台客户端点播解码及停流；三种模式重复点播均复用已有编码进程并解码。该命令未注入取消请求，不替代上述取消路径联调。
 
+按需拉流的 `on_stream_not_found` 通知现在立即返回，设备拉流在后台继续；排队任务取得流锁后再次检查手动停流标记，避免停止后被旧任务重新拉起。自动测试覆盖通知不等待媒体启动和排队期间手动停止；相邻 GBDevice 的 `python3 scripts/smoke_local_tcp.py --skip-build --on-demand` 在真实隔离 ZLM 验证 UDP、TCP-ACTIVE、TCP-PASSIVE 按需播放解码及 RTP 释放。后台任务与多节点所有权、通知丢失及长时间网络故障仍需分别验证；X99 尚未部署。
+
 直播停止 API 已返回 ZLM 清理请求状态，直播页面和通道播放弹窗会提示未确认；
 真实设备上的停止与媒体清理仍需验收。
 

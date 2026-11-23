@@ -8146,6 +8146,27 @@ f=v/1/96/1/2/1/1/0
         channel_id: &str,
         timeout_secs: u64,
     ) -> Result<String> {
+        self.start_live_stream_inner(device_id, channel_id, timeout_secs, false)
+            .await
+    }
+
+    pub(crate) async fn start_live_stream_for_on_demand(
+        &self,
+        device_id: &str,
+        channel_id: &str,
+        timeout_secs: u64,
+    ) -> Result<String> {
+        self.start_live_stream_inner(device_id, channel_id, timeout_secs, true)
+            .await
+    }
+
+    async fn start_live_stream_inner(
+        &self,
+        device_id: &str,
+        channel_id: &str,
+        timeout_secs: u64,
+        respect_manual_stop: bool,
+    ) -> Result<String> {
         let zlm = self
             .zlm_client
             .clone()
@@ -8155,6 +8176,10 @@ f=v/1/96/1/2/1/1/0
         // Share the same per-stream guard as manual play/stop and cleanup.
         // Concurrent reconnects must not close or replace each other's RTP server.
         let _live_guard = self.live_stream_lock(&stream_id).lock().await;
+        // A manual stop can win the lock after the hook scheduled this start.
+        if respect_manual_stop && self.stream_reconnect_manager.is_suppressed(&stream_id) {
+            return Err(anyhow::anyhow!("直播已由用户停止"));
+        }
         let device = self
             .device_manager
             .get(device_id)

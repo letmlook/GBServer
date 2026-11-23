@@ -257,7 +257,7 @@ impl StreamReconnectManager {
                     // SDP 里就是 `m=video 0`（表示禁用媒体），设备无处可推，
                     // "自动重连"实际上永远不会成功。
                     let result = sip
-                        .start_live_stream(&entry.device_id, &entry.channel_id, 15)
+                        .start_live_stream_for_on_demand(&entry.device_id, &entry.channel_id, 15)
                         .await;
 
                     match result {

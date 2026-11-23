@@ -1409,32 +1409,44 @@ pub(crate) async fn handle_webhook_inner(
                     if should_pull {
                         let parsed = crate::sip::gb28181::stream_reconnect::StreamReconnectManager::parse_stream_id(&data.stream);
                         if let Some((device_id, channel_id)) = parsed {
-                            if sip.is_device_online(&device_id).await {
-                                if !reconnect_mgr.is_suppressed(&data.stream) {
-                                    match sip.start_live_stream(&device_id, &channel_id, 15).await {
-                                        Ok(stream_id) => {
-                                            tracing::info!(
+                            let sip = sip_server.clone();
+                            let requested_stream = data.stream.clone();
+                            tokio::spawn(async move {
+                                let reconnect_mgr = sip.stream_reconnect_manager();
+                                if sip.is_device_online(&device_id).await {
+                                    if !reconnect_mgr.is_suppressed(&requested_stream) {
+                                        match sip
+                                            .start_live_stream_for_on_demand(
+                                                &device_id,
+                                                &channel_id,
+                                                15,
+                                            )
+                                            .await
+                                        {
+                                            Ok(stream_id) => {
+                                                tracing::info!(
                                                 "On-demand pull started: stream={} device={} channel={}",
                                                 stream_id, device_id, channel_id
                                             );
-                                            reconnect_mgr.mark_success(&data.stream);
-                                        }
-                                        Err(e) => {
-                                            tracing::warn!(
-                                                "On-demand pull failed for {}/{}: {}",
-                                                device_id,
-                                                channel_id,
-                                                e
-                                            );
+                                                reconnect_mgr.mark_success(&requested_stream);
+                                            }
+                                            Err(e) => {
+                                                tracing::warn!(
+                                                    "On-demand pull failed for {}/{}: {}",
+                                                    device_id,
+                                                    channel_id,
+                                                    e
+                                                );
+                                            }
                                         }
                                     }
+                                } else {
+                                    tracing::debug!(
+                                        "Device {} offline, skip on-demand pull",
+                                        device_id
+                                    );
                                 }
-                            } else {
-                                tracing::debug!(
-                                    "Device {} offline, skip on-demand pull",
-                                    device_id
-                                );
-                            }
+                            });
                         }
                     }
                 }
@@ -2729,6 +2741,91 @@ mod tests {
                 .is_ok(),
             "automatic start did not resume"
         );
+    }
+
+    #[tokio::test]
+    async fn queued_on_demand_start_respects_later_manual_stop() {
+        let state = crate::test_support::app_state().await;
+        let mut sip =
+            crate::sip::SipServer::new(crate::config::SipConfig::default(), state.pool, None);
+        sip.set_zlm_client(Some(std::sync::Arc::new(crate::zlm::ZlmClient::new(
+            "127.0.0.1",
+            9,
+            "secret",
+        ))));
+        let guard = sip.live_stream_lock("device_channel").lock().await;
+        let start = sip.start_live_stream_for_on_demand("device", "channel", 1);
+        tokio::pin!(start);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut start)
+                .await
+                .is_err()
+        );
+        sip.stream_reconnect_manager()
+            .mark_manual_stop("device_channel");
+        drop(guard);
+        let error = tokio::time::timeout(std::time::Duration::from_secs(1), start)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("已由用户停止"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn on_demand_hook_returns_while_media_start_is_pending() {
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let (in_handler, proceed) = (entered.clone(), release.clone());
+        let router = axum::Router::new().route(
+            "/index/api/getMediaList",
+            axum::routing::get(move || {
+                let (entered, release) = (in_handler.clone(), proceed.clone());
+                async move {
+                    entered.notify_one();
+                    release.notified().await;
+                    axum::Json(serde_json::json!({"code":0,"data":[]}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let web = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let mut state = crate::test_support::app_state().await;
+        let config = crate::config::SipConfig {
+            stream_reconnect: Some(crate::config::StreamReconnectConfig::default()),
+            ..Default::default()
+        };
+        let mut server = crate::sip::SipServer::new(config, state.pool.clone(), None);
+        let zlm = Arc::new(crate::zlm::ZlmClient::new("127.0.0.1", port, "secret"));
+        server.set_zlm_client(Some(zlm.clone()));
+        let sip = Arc::new(server);
+        sip.device_manager()
+            .register("dev", "127.0.0.1:5060".parse().unwrap())
+            .await;
+        state.zlm_client = Some(zlm.clone());
+        state.zlm_clients.insert("primary".into(), zlm);
+        state.sip_server = Some(sip);
+        let event = serde_json::json!({"hook_name":"on_stream_not_found", "schema":"rtsp", "app":"rtp", "stream":"dev_ch", "vhost":"__defaultVhost__", "mediaServerId":"primary"});
+        let response = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            handle_webhook_inner(&state, event, None),
+        )
+        .await;
+        release.notify_one();
+        assert!(
+            response.is_ok(),
+            "notification waited for pending media startup"
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+            .await
+            .expect("background media start was not attempted");
+        web.abort();
     }
 
     #[tokio::test]
