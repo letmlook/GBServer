@@ -145,6 +145,7 @@ pub struct ChannelInfo {
     pub model: Option<String>,
     pub owner: Option<String>,
     pub management_unit: Option<String>,
+    pub point_type: Option<i32>,
     pub civil_code: Option<String>,
     pub address: Option<String>,
     pub status: String,
@@ -217,6 +218,7 @@ impl XmlParser {
                         "Model" => current_channel.model = Some(text),
                         "Owner" => current_channel.owner = Some(text),
                         "ManagementUnit" if in_info => current_channel.management_unit = Some(text),
+                        "PointType" if in_info => current_channel.point_type = text.parse::<i32>().ok().filter(|v| matches!(v, 1 | 2 | 3 | 9)),
                         "CivilCode" => current_channel.civil_code = Some(text),
                         "Address" => current_channel.address = Some(text),
                         "Status" => current_channel.status = text,
@@ -375,12 +377,15 @@ mod tests {
 
     #[test]
     fn catalog_2022_management_unit_is_scoped_to_info() {
-        let xml = r#"<Response><DeviceList><Item><DeviceID>a</DeviceID><ManagementUnit>outside</ManagementUnit><Info><ManagementUnit>单位 &amp; 公司</ManagementUnit></Info></Item><Item><DeviceID>b</DeviceID><Owner>旧单位</Owner><Info><ManagementUnit>新单位</ManagementUnit></Info></Item><Item><DeviceID>c</DeviceID><ManagementUnit>outside</ManagementUnit></Item></DeviceList></Response>"#;
+        let xml = r#"<Response><DeviceList><Item><DeviceID>a</DeviceID><ManagementUnit>outside</ManagementUnit><Info><PointType>3</PointType><ManagementUnit>单位 &amp; 公司</ManagementUnit></Info></Item><Item><DeviceID>b</DeviceID><Owner>旧单位</Owner><Info><PointType>8</PointType><ManagementUnit>新单位</ManagementUnit></Info></Item><Item><DeviceID>c</DeviceID><ManagementUnit>outside</ManagementUnit><PointType>1</PointType></Item></DeviceList></Response>"#;
         let (_, channels) = XmlParser::parse_catalog_channels(xml);
         assert_eq!(channels[0].management_unit.as_deref(), Some("单位 & 公司"));
         assert_eq!(channels[1].owner.as_deref(), Some("旧单位"));
         assert_eq!(channels[1].management_unit.as_deref(), Some("新单位"));
         assert!(channels[2].management_unit.is_none());
+        assert_eq!(channels[0].point_type, Some(3));
+        assert_eq!(channels[1].point_type, None);
+        assert_eq!(channels[2].point_type, None);
     }
 
     #[test]
