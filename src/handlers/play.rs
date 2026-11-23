@@ -1196,6 +1196,132 @@ mod passive_media_tests {
 #[cfg(test)]
 mod live_audio_tests {
     #[tokio::test]
+    async fn cancelled_started_live_sends_bye_and_closes_rtp() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use tokio::sync::{Notify, Semaphore};
+
+        let checking_media = Arc::new(Notify::new());
+        let resume = Arc::new(Semaphore::new(0));
+        let closed = Arc::new(AtomicUsize::new(0));
+        let (entered, gate, close_count) = (checking_media.clone(), resume.clone(), closed.clone());
+        let router = axum::Router::new()
+            .route(
+                "/index/api/openRtpServer",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({"code":0,"port":30001}))
+                }),
+            )
+            .route(
+                "/index/api/getMediaList",
+                axum::routing::get(move || {
+                    let (entered, gate) = (entered.clone(), gate.clone());
+                    async move {
+                        entered.notify_one();
+                        let permit = gate.acquire().await.unwrap();
+                        permit.forget();
+                        axum::Json(serde_json::json!({"code":0,"data":[]}))
+                    }
+                }),
+            )
+            .route(
+                "/index/api/closeRtpServer",
+                axum::routing::get(move || {
+                    let count = close_count.clone();
+                    async move {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        axum::Json(serde_json::json!({"code":0,"hit":1}))
+                    }
+                }),
+            )
+            .route(
+                "/index/api/close_streams",
+                axum::routing::get(|| async {
+                    axum::Json(
+                        serde_json::json!({"code":0,"data":{"count_hit":1,"count_closed":1}}),
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let web = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let mut state = crate::test_support::app_state().await;
+        let crate::db::Pool::Sqlite(pool) = &state.pool else {
+            panic!("expected SQLite")
+        };
+        sqlx::query("INSERT INTO gb_device (device_id,on_line) VALUES ('device',1)")
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO gb_device_channel (device_id,gb_device_id,name,create_time,update_time,data_type,data_device_id) VALUES ('device','channel','camera','2026','2026',0,0)").execute(pool).await.unwrap();
+        let remote = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sip = Arc::new(crate::sip::SipServer::new(
+            crate::config::SipConfig::default(),
+            state.pool.clone(),
+            None,
+        ));
+        *sip.socket().write().await = Some(Arc::new(
+            tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+        ));
+        sip.device_manager()
+            .register("device", remote.local_addr().unwrap())
+            .await;
+        let server = sip.clone();
+        let sip_task = tokio::spawn(async move {
+            let _ = server.run().await;
+        });
+        state.sip_server = Some(sip.clone());
+        state.zlm_client = Some(Arc::new(crate::zlm::ZlmClient::new(
+            "127.0.0.1",
+            port,
+            "secret",
+        )));
+        let operation = tokio::spawn(super::play_start(
+            axum::extract::State(state),
+            axum::extract::Path(("device".into(), "channel".into())),
+        ));
+        let mut buf = [0u8; 8192];
+        let (n, peer) = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            remote.recv_from(&mut buf),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let invite =
+            crate::sip::core::Parser::parse_request(std::str::from_utf8(&buf[..n]).unwrap())
+                .unwrap();
+        let answer = format!("SIP/2.0 200 OK\r\nVia: {}\r\nFrom: {}\r\nTo: {};tag=device\r\nCall-ID: {}\r\nCSeq: {}\r\nContact: <sip:channel@{}>\r\nContent-Length: 0\r\n\r\n", invite.header("via").unwrap(), invite.header("from").unwrap(), invite.header("to").unwrap(), invite.header("call-id").unwrap(), invite.header("cseq").unwrap(), remote.local_addr().unwrap());
+        remote.send_to(answer.as_bytes(), peer).await.unwrap();
+        assert!(
+            sip.notify_media_ready_by_stream("device_channel", "rtp")
+                .await
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(3), checking_media.notified())
+            .await
+            .unwrap();
+        operation.abort();
+        resume.add_permits(2);
+        let bye = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                let (n, _) = remote.recv_from(&mut buf).await.unwrap();
+                let message = std::str::from_utf8(&buf[..n]).unwrap();
+                if message.starts_with("BYE ") {
+                    break message.to_string();
+                }
+            }
+        })
+        .await
+        .expect("cancelled live did not send BYE");
+        assert!(bye.contains(invite.header("call-id").unwrap()));
+        assert!(closed.load(Ordering::SeqCst) > 0, "RTP was not closed");
+        sip_task.abort();
+        web.abort();
+    }
+
+    #[tokio::test]
     async fn cancelled_live_start_finishes_allocated_port_cleanup() {
         use std::sync::{
             atomic::{AtomicUsize, Ordering},
