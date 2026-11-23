@@ -183,6 +183,7 @@ export interface ChannelLiveQueryData {
   status?: string | null
   reason?: string | null
   encode?: string | null
+  record?: string | null
   device_time?: string | null
 }
 

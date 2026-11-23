@@ -125,6 +125,7 @@ impl DeviceCommander {
             QueryResult::DeviceStatus(status) => DeviceStatusResult::Ok(DeviceStatusData {
                 online: status.online,
                 encode: status.encode,
+                record: status.record,
                 status: status.status,
                 reason: status.reason,
                 device_time: status.device_time,
@@ -380,6 +381,7 @@ pub struct DeviceStatusData {
     pub reason: Option<String>,
     pub online: Option<String>,
     pub encode: Option<String>,
+    pub record: Option<String>,
     pub status: Option<String>,
     pub device_time: Option<String>,
     pub encode_channel_count: Option<i32>,
@@ -444,6 +446,7 @@ mod tests {
 <DeviceID>34020000001320000001</DeviceID>
 <Online>ONLINE</Online>
 <Status>OK</Status>
+<Record>OFF</Record>
 <DeviceTime>2026-01-01T12:00:00</DeviceTime>
 <EncodeChannel>4</EncodeChannel>
 <RecordChannel>2</RecordChannel>
@@ -454,6 +457,7 @@ mod tests {
             DeviceStatusResult::Ok(data) => {
                 assert_eq!(data.online.as_deref(), Some("ONLINE"));
                 assert_eq!(data.status.as_deref(), Some("OK"));
+                assert_eq!(data.record.as_deref(), Some("OFF"));
                 assert_eq!(data.encode_channel_count, Some(4));
                 assert_eq!(data.record_channel_count, Some(2));
             }
