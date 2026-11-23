@@ -589,6 +589,8 @@ impl ZlmClient {
         Ok(RtpServerInfo {
             port,
             stream_id: req.stream_id.clone(),
+            app: None,
+            vhost: None,
             ssrc: None,
             client_ip: None,
             client_port: None,

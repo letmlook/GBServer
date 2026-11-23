@@ -2547,6 +2547,7 @@ mod tests {
         let fail_rtp_list = Arc::new(AtomicBool::new(true));
         let closes = Arc::new(AtomicUsize::new(0));
         let opens = Arc::new(AtomicUsize::new(0));
+        let namespace = Arc::new(AtomicUsize::new(0));
         let router = axum::Router::new()
             .route(
                 "/index/api/getMediaList",
@@ -2568,13 +2569,21 @@ mod tests {
                 "/index/api/listRtpServer",
                 axum::routing::get({
                     let fail = fail_rtp_list.clone();
+                    let namespace = namespace.clone();
                     move || {
                         let fail = fail.clone();
+                        let namespace = namespace.clone();
                         async move {
                             if fail.load(Ordering::SeqCst) {
                                 axum::Json(serde_json::json!({"code":-1}))
                             } else {
-                                axum::Json(serde_json::json!({"code":0,"data":[{"stream_id":"device_channel","port":30000}]}))
+                                let data = match namespace.load(Ordering::SeqCst) {
+                                    0 => serde_json::json!([{ "stream_id":"device_channel", "port":30000, "app":"other", "vhost":"__defaultVhost__" }]),
+                                    1 => serde_json::json!([{ "stream_id":"device_channel", "port":30000 }]),
+                                    2 => serde_json::json!([{ "stream_id":"device_channel", "port":30000, "app":"rtp", "vhost":"__defaultVhost__" }, { "stream_id":"device_channel", "port":30001, "app":"other", "vhost":"__defaultVhost__" }]),
+                                    _ => serde_json::json!([{ "stream_id":"device_channel", "port":30000, "app":"rtp", "vhost":"__defaultVhost__" }]),
+                                };
+                                axum::Json(serde_json::json!({"code":0,"data":data}))
                             }
                         }
                     }
@@ -2676,6 +2685,21 @@ mod tests {
             .update_status("live", InviteSessionStatus::Terminated)
             .await;
         sip.set_single_node_mode(true);
+        for case in 0..3 {
+            namespace.store(case, Ordering::SeqCst);
+            assert!(sip.start_live_stream("device", "channel", 1).await.is_err());
+            assert_eq!(
+                closes.load(Ordering::SeqCst),
+                0,
+                "ambiguous RTP namespace was closed, case {case}"
+            );
+            assert_eq!(
+                opens.load(Ordering::SeqCst),
+                0,
+                "ambiguous RTP namespace was replaced, case {case}"
+            );
+        }
+        namespace.store(3, Ordering::SeqCst);
         assert!(sip.start_live_stream("device", "channel", 1).await.is_err());
         assert_eq!(
             closes.load(Ordering::SeqCst),

@@ -8253,8 +8253,16 @@ f=v/1/96/1/2/1/1/0
             .await
             .map_err(|_| anyhow::anyhow!("无法确认 RTP 服务状态"))?
             .into_iter()
-            .find(|server| server.stream_id == stream_id);
-        if let Some(info) = existing {
+            .filter(|server| server.stream_id == stream_id)
+            .collect::<Vec<_>>();
+        if !existing.is_empty() {
+            if existing.len() != 1
+                || existing[0].app.as_deref() != Some("rtp")
+                || existing[0].vhost.as_deref() != Some("__defaultVhost__")
+            {
+                return Err(anyhow::anyhow!("无法确认 RTP 服务的应用或虚拟主机归属"));
+            }
+            let info = &existing[0];
             if self.invite_session_manager().get_by_zlm_stream_id(&stream_id).await.is_some() {
                 return Err(anyhow::anyhow!("直播会话存在，媒体状态尚未就绪"));
             }

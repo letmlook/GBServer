@@ -283,6 +283,10 @@ pub struct Mp4RecordPaths {
 pub struct RtpServerInfo {
     pub port: u16,
     pub stream_id: String,
+    #[serde(default)]
+    pub app: Option<String>,
+    #[serde(default)]
+    pub vhost: Option<String>,
     #[serde(default, deserialize_with = "deserialize_optional_ssrc")]
     pub ssrc: Option<String>,
     pub client_ip: Option<String>,
