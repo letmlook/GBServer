@@ -99,6 +99,7 @@ pub enum TransportMode {
 pub struct SdpBuilder {
     ip: String,
     media_port: u16,
+    rtcp_port: Option<u16>,
     stream_type: StreamType,
     ssrc: String,
     direction: SdpDirection,
@@ -124,6 +125,7 @@ impl SdpBuilder {
         Self {
             ip: ip.to_string(),
             media_port,
+            rtcp_port: None,
             stream_type,
             ssrc: ssrc.to_string(),
             direction,
@@ -137,6 +139,11 @@ impl SdpBuilder {
 
     pub fn direction(mut self, direction: SdpDirection) -> Self {
         self.direction = direction;
+        self
+    }
+
+    pub fn rtcp_port(mut self, port: u16) -> Self {
+        self.rtcp_port = Some(port);
         self
     }
 
@@ -213,6 +220,10 @@ impl SdpBuilder {
         }
 
         sdp.push_str(&format!("a={}\r\n", self.direction.as_str()));
+
+        if let Some(port) = self.rtcp_port {
+            sdp.push_str(&format!("a=rtcp:{}\r\n", port));
+        }
 
         if self.transport == TransportMode::Tcp {
             if let Some(ref setup) = self.setup {
@@ -652,7 +663,10 @@ pub fn live_sdp_for_mode(ip: &str, port: u16, ssrc: &str, mode: &str) -> String 
             .transport(TransportMode::Tcp)
             .setup(SdpSetup::Active)
             .build(),
-        _ => builder.build(),
+        _ => match port.checked_add(1).filter(|_| port != 0) {
+            Some(rtcp_port) => builder.rtcp_port(rtcp_port).build(),
+            None => builder.build(),
+        },
     }
 }
 
@@ -663,11 +677,15 @@ mod live_transport_tests {
     fn live_media_modes_produce_matching_sdp() {
         let udp = live_sdp_for_mode("127.0.0.1", 30000, "0000000001", "UDP");
         assert!(udp.contains("m=video 30000 RTP/AVP 96"));
+        assert!(udp.contains("a=rtcp:30001\r\n"));
         let active = live_sdp_for_mode("127.0.0.1", 30000, "0000000001", "TCP-ACTIVE");
         assert!(active.contains("m=video 30000 TCP/RTP/AVP 96"));
         assert!(active.contains("a=setup:passive"));
+        assert!(!active.contains("a=rtcp:"));
         let passive = live_sdp_for_mode("127.0.0.1", 30000, "0000000001", "TCP-PASSIVE");
         assert!(passive.contains("a=setup:active"));
+        assert!(!passive.contains("a=rtcp:"));
+        assert!(!live_sdp_for_mode("127.0.0.1", 65535, "0000000001", "UDP").contains("a=rtcp:"));
     }
 }
 pub(crate) fn live_media_mode(stream_mode: Option<&str>, transport: Option<&str>) -> String {
