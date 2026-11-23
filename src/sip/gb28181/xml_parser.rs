@@ -150,6 +150,7 @@ pub struct ChannelInfo {
     pub longitude: Option<f64>,
     pub latitude: Option<f64>,
     pub parent_id: Option<String>,
+    pub parental: Option<i32>,
     pub secrecy: Option<i32>,
     pub safety_cap: Option<String>,
     pub snapshot_url: Option<String>,
@@ -217,6 +218,10 @@ impl XmlParser {
                         "Longitude" => current_channel.longitude = text.parse().ok(),
                         "Latitude" => current_channel.latitude = text.parse().ok(),
                         "ParentID" => current_channel.parent_id = Some(text),
+                        "Parental" => {
+                            current_channel.parental =
+                                text.parse::<i32>().ok().filter(|v| *v == 0 || *v == 1)
+                        }
                         "Secrecy" => {
                             current_channel.secrecy =
                                 text.parse::<i32>().ok().filter(|v| *v == 0 || *v == 1)
@@ -384,5 +389,12 @@ mod tests {
         let (_, items) = XmlParser::parse_catalog_channels(xml);
         assert_eq!(items[0].secrecy, Some(1));
         assert_eq!(items[1].secrecy, None);
+    }
+
+    #[test]
+    fn catalog_parses_parental_flag_and_rejects_invalid_values() {
+        let xml = "<Response><DeviceList><Item><DeviceID>parent</DeviceID><Parental>1</Parental></Item><Item><DeviceID>camera</DeviceID><Parental>0</Parental></Item><Item><DeviceID>bad</DeviceID><Parental>2</Parental></Item><Item><DeviceID>unknown</DeviceID></Item></DeviceList></Response>";
+        let (_, items) = XmlParser::parse_catalog_channels(xml);
+        assert_eq!(items.iter().map(|item| item.parental).collect::<Vec<_>>(), vec![Some(1), Some(0), None, None]);
     }
 }
