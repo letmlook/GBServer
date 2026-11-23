@@ -1733,6 +1733,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn rtp_server_list_accepts_numeric_and_string_ssrc() {
+        for (value, expected) in [
+            (serde_json::json!(0), "0"),
+            (serde_json::json!("123456"), "123456"),
+        ] {
+            let row = serde_json::json!({"stream_id":"device_channel","port":30162,"ssrc":value});
+            let info: crate::zlm::RtpServerInfo = serde_json::from_value(row).unwrap();
+            assert_eq!(info.ssrc.as_deref(), Some(expected));
+        }
+    }
+
     #[tokio::test]
     async fn close_streams_rejects_zlm_business_error() {
         let router = axum::Router::new().route(

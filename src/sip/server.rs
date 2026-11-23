@@ -731,6 +731,8 @@ pub struct SipServer {
     renewal_failures: Arc<DashMap<String, u32>>,
     /// SQLite 模式下设备数量上限；PG/MySQL 后端忽略
     sqlite_max_devices: Option<usize>,
+    /// Unowned RTP may only be reclaimed when the operator declares one node.
+    single_node_mode: bool,
 }
 
 impl SipServer {
@@ -863,6 +865,7 @@ impl SipServer {
             renewal_failures: Arc::new(DashMap::new()),
             // SQLite 设备数量上限（PG/MySQL 后端忽略）
             sqlite_max_devices,
+            single_node_mode: false,
         }
     }
 
@@ -1077,6 +1080,10 @@ impl SipServer {
 
     pub fn stream_reconnect_manager(&self) -> &StreamReconnectManager {
         &self.stream_reconnect_manager
+    }
+
+    pub fn set_single_node_mode(&mut self, enabled: bool) {
+        self.single_node_mode = enabled;
     }
 
     pub async fn is_device_online(&self, device_id: &str) -> bool {
@@ -8238,19 +8245,26 @@ f=v/1/96/1/2/1/1/0
         // 刚被无人观看关流）：`openRtpServer` 同样会回
         // `-300 This stream already exists`，但这次没有任何媒体可复用 ——
         // 必须先把残留的收流 server 关掉再重新申请端口。
-        // `get_rtp_info` 返回 Some 即表示该 stream_id 上确实还有一个收流会话。
+        // getRtpInfo only reports RTP sources after packets arrive; a listening
+        // server without packets still occupies the stream ID. Inspect the
+        // server list instead, and never infer absence if that query fails.
         let existing = zlm
-            .get_rtp_info(&stream_id)
+            .list_rtp_servers()
             .await
-            .map_err(|_| anyhow::anyhow!("无法确认 RTP 服务状态"))?;
+            .map_err(|_| anyhow::anyhow!("无法确认 RTP 服务状态"))?
+            .into_iter()
+            .find(|server| server.stream_id == stream_id);
         if let Some(info) = existing {
             if self.invite_session_manager().get_by_zlm_stream_id(&stream_id).await.is_some() {
                 return Err(anyhow::anyhow!("直播会话存在，媒体状态尚未就绪"));
             }
+            if !self.single_node_mode {
+                return Err(anyhow::anyhow!("无法确认集群媒体服务归属，请检查其他节点"));
+            }
             tracing::warn!(
                 "start_live_stream: {} 存在残留的 RTP server（端口 {:?}），先关闭再重开",
                 stream_id,
-                info.local_port
+                info.port
             );
             zlm.close_rtp_server(&stream_id)
                 .await

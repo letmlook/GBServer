@@ -821,6 +821,7 @@ pub async fn run(cfg: AppConfig) -> anyhow::Result<()> {
                 pool.clone(),
                 cfg.database.sqlite_max_devices,
             );
+            server.set_single_node_mode(cfg.cluster.single_node_mode);
             let restored = server.restore_playback_ssrcs().await?;
             if restored > 0 {
                 tracing::warn!(restored, "已保留待恢复回放的 SSRC；设备状态仍未确认");

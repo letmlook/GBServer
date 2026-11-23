@@ -283,11 +283,27 @@ pub struct Mp4RecordPaths {
 pub struct RtpServerInfo {
     pub port: u16,
     pub stream_id: String,
+    #[serde(default, deserialize_with = "deserialize_optional_ssrc")]
     pub ssrc: Option<String>,
     pub client_ip: Option<String>,
     pub client_port: Option<u16>,
     pub server_port: Option<u16>,
     pub selectrtp_conn: Option<String>,
+}
+
+fn deserialize_optional_ssrc<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    match value {
+        None => Ok(None),
+        Some(serde_json::Value::String(value)) => Ok(Some(value)),
+        Some(serde_json::Value::Number(value)) if value.as_u64().is_some() => {
+            Ok(Some(value.to_string()))
+        }
+        _ => Err(serde::de::Error::custom("invalid RTP SSRC")),
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

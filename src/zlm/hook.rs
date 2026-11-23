@@ -2544,6 +2544,7 @@ mod tests {
             Arc,
         };
         let fail_query = Arc::new(AtomicBool::new(true));
+        let fail_rtp_list = Arc::new(AtomicBool::new(true));
         let closes = Arc::new(AtomicUsize::new(0));
         let opens = Arc::new(AtomicUsize::new(0));
         let router = axum::Router::new()
@@ -2564,9 +2565,19 @@ mod tests {
                 }),
             )
             .route(
-                "/index/api/getRtpInfo",
-                axum::routing::get(|| async {
-                    axum::Json(serde_json::json!({"code":0,"exist":true,"local_port":30000}))
+                "/index/api/listRtpServer",
+                axum::routing::get({
+                    let fail = fail_rtp_list.clone();
+                    move || {
+                        let fail = fail.clone();
+                        async move {
+                            if fail.load(Ordering::SeqCst) {
+                                axum::Json(serde_json::json!({"code":-1}))
+                            } else {
+                                axum::Json(serde_json::json!({"code":0,"data":[{"stream_id":"device_channel","port":30000}]}))
+                            }
+                        }
+                    }
                 }),
             )
             .route(
@@ -2623,6 +2634,29 @@ mod tests {
             "failed media query attempted new RTP"
         );
         fail_query.store(false, Ordering::SeqCst);
+        assert!(sip.start_live_stream("device", "channel", 1).await.is_err());
+        assert_eq!(
+            closes.load(Ordering::SeqCst),
+            0,
+            "failed RTP list closed an unknown listener"
+        );
+        assert_eq!(
+            opens.load(Ordering::SeqCst),
+            0,
+            "failed RTP list attempted replacement"
+        );
+        fail_rtp_list.store(false, Ordering::SeqCst);
+        assert!(sip.start_live_stream("device", "channel", 1).await.is_err());
+        assert_eq!(
+            closes.load(Ordering::SeqCst),
+            0,
+            "unconfirmed cluster RTP was closed"
+        );
+        assert_eq!(
+            opens.load(Ordering::SeqCst),
+            0,
+            "unconfirmed cluster RTP was replaced"
+        );
         let mut session = InviteSession::new("live", "device", "channel", StreamType::Play, peer);
         session.set_zlm_stream("device_channel", "rtp");
         session.status = InviteSessionStatus::Active;
@@ -2637,6 +2671,21 @@ mod tests {
             opens.load(Ordering::SeqCst),
             0,
             "active dialog's RTP was replaced"
+        );
+        sip.invite_session_manager()
+            .update_status("live", InviteSessionStatus::Terminated)
+            .await;
+        sip.set_single_node_mode(true);
+        assert!(sip.start_live_stream("device", "channel", 1).await.is_err());
+        assert_eq!(
+            closes.load(Ordering::SeqCst),
+            1,
+            "single node did not clean stale RTP"
+        );
+        assert_eq!(
+            opens.load(Ordering::SeqCst),
+            1,
+            "single node did not try reopening RTP"
         );
         web.abort();
     }
@@ -2713,9 +2762,9 @@ mod tests {
                 }),
             )
             .route(
-                "/index/api/getRtpInfo",
+                "/index/api/listRtpServer",
                 axum::routing::get(|| async {
-                    axum::Json(serde_json::json!({"code":0,"exist":false}))
+                    axum::Json(serde_json::json!({"code":0,"data":[]}))
                 }),
             )
             .route(
