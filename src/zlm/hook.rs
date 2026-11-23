@@ -2642,6 +2642,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn automatic_live_reuses_media_only_with_matching_active_live_dialog() {
+        use crate::sip::gb28181::invite_session::{InviteSession, InviteSessionStatus, StreamType};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let closes = Arc::new(AtomicUsize::new(0));
+        let count = closes.clone();
+        let router = axum::Router::new()
+            .route("/index/api/getMediaList", axum::routing::get(|| async {
+                axum::Json(serde_json::json!({"code":0,"data":[{"app":"rtp","stream":"device_channel","schema":"rtsp","vhost":"__defaultVhost__"}]}))
+            }))
+            .route("/index/api/closeRtpServer", axum::routing::get(move || {
+                let count = count.clone();
+                async move { count.fetch_add(1, Ordering::SeqCst); axum::Json(serde_json::json!({"code":0,"hit":1})) }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let web = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let state = crate::test_support::app_state().await;
+        let mut sip =
+            crate::sip::SipServer::new(crate::config::SipConfig::default(), state.pool, None);
+        sip.set_zlm_client(Some(Arc::new(crate::zlm::ZlmClient::new(
+            "127.0.0.1",
+            port,
+            "secret",
+        ))));
+        let peer = "127.0.0.1:5060".parse().unwrap();
+        sip.device_manager().register("device", peer).await;
+        assert!(
+            sip.start_live_stream("device", "channel", 1).await.is_err(),
+            "unowned media was reused"
+        );
+        let mut playback =
+            InviteSession::new("playback", "device", "channel", StreamType::Playback, peer);
+        playback.set_zlm_stream("device_channel", "rtp");
+        playback.status = InviteSessionStatus::Active;
+        sip.invite_session_manager().create(playback).await;
+        assert!(
+            sip.start_live_stream("device", "channel", 1).await.is_err(),
+            "playback dialog was mistaken for live"
+        );
+        let mut live = InviteSession::new("live", "device", "channel", StreamType::Play, peer);
+        live.set_zlm_stream("device_channel", "rtp");
+        live.status = InviteSessionStatus::Active;
+        sip.invite_session_manager().create(live).await;
+        assert_eq!(
+            sip.start_live_stream("device", "channel", 1).await.unwrap(),
+            "device_channel"
+        );
+        assert_eq!(
+            closes.load(Ordering::SeqCst),
+            0,
+            "unowned media was modified"
+        );
+        web.abort();
+    }
+
+    #[tokio::test]
     async fn automatic_live_start_uses_configured_tcp_passive_mode() {
         use std::sync::{Arc, Mutex};
         let observed = Arc::new(Mutex::new(None::<String>));

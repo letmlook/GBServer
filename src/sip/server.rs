@@ -8215,6 +8215,17 @@ f=v/1/96/1/2/1/1/0
         if media.iter().any(|item| {
             item.app == "rtp" && item.stream == stream_id && item.vhost == "__defaultVhost__"
         }) {
+            let owner = self
+                .invite_session_manager()
+                .get_latest_by_device_channel_type(device_id, channel_id, StreamType::Play)
+                .await;
+            if !owner.as_ref().is_some_and(|session| {
+                session.is_active()
+                    && session.zlm_stream_id.as_deref() == Some(stream_id.as_str())
+                    && session.zlm_app == "rtp"
+            }) {
+                return Err(anyhow::anyhow!("无法确认已有媒体与活动直播会话的归属"));
+            }
             tracing::info!(
                 "start_live_stream: {}/{} 的流已存在于 ZLM，直接复用",
                 device_id,
