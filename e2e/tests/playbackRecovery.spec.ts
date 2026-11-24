@@ -64,28 +64,48 @@ test('待清理列表分页和加载失败可见', async ({ page }) => {
   await expect(card).toContainText('待清理会话加载失败，请重试')
 })
 
-test('重启后保留的记录显示待恢复且不能发送重试', async ({ page }) => {
-  let retries = 0
+test('重启后保留的记录说明受阻原因，可重试的直接重试', async ({ page }) => {
+  const reasons = {
+    'persisted-stream': '等待媒体节点可达以清理收流端口',
+    'unverified-stream': 'TCP 信令对话需设备重新注册后才能重试',
+    'shared-stream': '多节点模式下归属未知；重试前请确认该回放不属于其他节点'
+  }
   await page.route('**/user/userInfo', route => route.fulfill({ json: {
     code: 0, msg: '成功', data: { id: 1, username: 'admin', role: { id: 1, name: 'admin', authority: '0' } }
   } }))
   await page.route('**/playback/recovery?*', route => route.fulfill({ json: {
-    code: 0, msg: '成功', data: { total: 2, offset: 0, limit: 20, items: [{
+    code: 0, msg: '成功', data: { total: 3, offset: 0, limit: 20, items: [{
       streamId: 'persisted-stream', deviceId: 'dev', channelId: 'ch', callId: 'call', status: 'recovery_required',
-      deviceResult: 'unconfirmed', retryable: false, retryReason: '已保存的 SIP 对话尚未恢复，暂不能重试', signalingRoute: 'matched'
+      deviceResult: 'unconfirmed', retryable: true, retryReason: reasons['persisted-stream'], signalingRoute: 'matched'
     }, {
       streamId: 'unverified-stream', deviceId: 'dev2', channelId: 'ch2', callId: 'call2', status: 'recovery_required',
-      deviceResult: 'unconfirmed', retryable: false, signalingRoute: 'unverified'
+      deviceResult: 'unconfirmed', retryable: false, retryReason: reasons['unverified-stream'], signalingRoute: 'unverified'
+    }, {
+      streamId: 'shared-stream', deviceId: 'dev3', channelId: 'ch3', callId: 'call3', status: 'recovery_required',
+      deviceResult: 'unconfirmed', retryable: true, retryReason: reasons['shared-stream'], signalingRoute: 'unverified'
     }] }
   } }))
-  await page.route('**/playback/recovery/**/retry', route => { retries++; return route.abort() })
+  const retried: string[] = []
+  await page.route('**/playback/recovery/**/retry', route => {
+    retried.push(decodeURIComponent(new URL(route.request().url()).pathname.split('/recovery/')[1].split('/')[0]))
+    return route.fulfill({ json: { code: 0, msg: '成功', data: {
+      status: 'local_cleanup_complete', deviceResult: 'unconfirmed', message: '本地清理已完成，已按原对话向设备发送 BYE；设备是否执行未确认'
+    } } })
+  })
   await page.goto('/#/operations/systemInfo', { waitUntil: 'domcontentloaded' })
   const card = page.getByTestId('playback-recovery')
   await expect(card).toContainText('persisted-stream')
-  await expect(card).toContainText('待对话恢复')
-  await expect(card).toContainText('信令地址匹配')
-  await expect(card.getByRole('row').filter({ hasText: 'unverified-stream' })).toContainText('未核实')
+  const blocked = card.getByRole('row').filter({ hasText: 'unverified-stream' })
+  await expect(blocked).toContainText('暂不能重试')
+  await expect(blocked).toContainText('未核实')
+  await expect(card.getByRole('row').filter({ hasText: 'persisted-stream' })).toContainText('信令地址匹配')
   await expect(card).toContainText('匹配不代表对话可恢复')
-  await expect(card.getByRole('button', { name: '重试清理' })).toHaveCount(0)
-  expect(retries).toBe(0)
+  // 受阻原因放在悬停提示里；两条可重试的记录各有一个按钮。
+  await expect(card.getByTitle(reasons['unverified-stream'])).toHaveCount(1)
+  await expect(card.getByTitle(reasons['shared-stream'])).toHaveCount(1)
+  await expect(card.getByRole('button', { name: '重试清理' })).toHaveCount(2)
+  expect(retried).toEqual([])
+  await card.getByRole('row').filter({ hasText: 'persisted-stream' }).getByRole('button', { name: '重试清理' }).click()
+  await expect(page.getByText('本地清理已完成，设备执行结果未确认')).toBeVisible()
+  expect(retried).toEqual(['persisted-stream'])
 })
