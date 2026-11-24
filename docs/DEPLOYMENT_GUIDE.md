@@ -80,6 +80,12 @@ GBSERVER__DATABASE__URL="postgres://user:pass@host:5432/gbserver" ./target/relea
 > （脚本里的 `drop table` 与 `INSERT` 种子数据不会重放，避免清库与重复播种）。
 > 下面手动执行初始化 SQL 的步骤**变成可选** —— 仅在需要预置种子数据、
 > 或希望由 DBA 掌控建表时机时使用。
+>
+> ⚠️ **2026-11-24 实测更正**：只有 SQLite 的首次启动自动建表可用。**PostgreSQL / MySQL
+> 在空库上自动建表不完整**：后端打印「初始化完成」后随即退出，报
+> `gb_device_channel` 不存在（见 [`OPEN_ISSUES.md`](OPEN_ISSUES.md) 的 B48）。这两种库
+> 请先执行下面的手工导入步骤，再启动后端。Compose 把初始化脚本挂进了
+> `/docker-entrypoint-initdb.d/`，首次初始化数据目录时由镜像导入，不受影响。
 
 ```bash
 # SQLite：首次启动自动建表（执行 init-sqlite-2.7.4.sql）
