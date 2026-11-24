@@ -8119,6 +8119,8 @@ f=v/1/96/1/2/1/1/0
         session.set_device_info(&device_addr.ip().to_string(), device_addr.port());
         session.set_local_dialog(from_tag, invite_cseq);
         session.media_port = media_port;
+        // 回调里的端口字段要和它对照，见 `zlm::hook::stale_rtp_timeout_reason`。
+        session.set_rtp_port(media_port);
         session.ssrc = ssrc.map(|s| s.to_string());
         if let Some(lease) = lease {
             self.invite_session_manager
@@ -12378,6 +12380,46 @@ mod dialog_tag_tests {
         // 极端值不应溢出 panic
         s.set_local_dialog("tag-local", u32::MAX);
         assert_eq!(s.bye_cseq(), u32::MAX);
+    }
+
+    /// 出站对话登记时记下平台为它打开的收流端口：超时回调靠它分辨新旧对话。
+    #[tokio::test]
+    async fn outbound_dialogs_remember_the_port_opened_for_them() {
+        use crate::sip::gb28181::invite_session::StreamType;
+        let state = crate::test_support::app_state().await;
+        let server = SipServer::new(SipConfig::default(), state.pool.clone(), None);
+        let addr: SocketAddr = "10.1.2.3:5060".parse().unwrap();
+        for (index, stream_type) in [StreamType::Play, StreamType::Playback, StreamType::Download]
+            .into_iter()
+            .enumerate()
+        {
+            let call_id = format!("outbound-{index}");
+            let port = 30000 + index as u16;
+            server
+                .register_outbound_invite(
+                    &call_id,
+                    "dev",
+                    "ch",
+                    stream_type,
+                    addr,
+                    "local-tag",
+                    1,
+                    port,
+                    None,
+                    None,
+                )
+                .await;
+            assert_eq!(
+                server
+                    .invite_session_manager()
+                    .get(&call_id)
+                    .await
+                    .unwrap()
+                    .rtp_port,
+                Some(port),
+                "{call_id}"
+            );
+        }
     }
 
     /// 本地 tag / 对端 tag / 应答 SDP 三者互相独立，不能串味。

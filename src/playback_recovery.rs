@@ -265,6 +265,7 @@ async fn restore_dialog(
     session.set_remote_tag(record.remote_tag.as_deref().unwrap_or_default());
     session.set_zlm_stream(&record.stream_id, &record.app);
     session.media_port = u16::try_from(record.media_port.unwrap_or_default()).unwrap_or_default();
+    session.rtp_port = u16::try_from(record.media_port.unwrap_or_default()).ok();
     session.ssrc = Some(record.ssrc.clone());
     session.signaling_transport = Some(route.transport.clone());
     session.actual_signaling_peer = Some(peer);

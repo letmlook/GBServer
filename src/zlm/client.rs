@@ -32,6 +32,12 @@ pub struct ZlmClient {
     pub ip: String,
     pub http_port: u16,
     http: Client,
+    /// 这个节点上每个收流端口最近一次被平台打开的时刻。
+    ///
+    /// 给 `on_rtp_server_timeout` 判断回调新旧用：ZLM 在端口打开
+    /// `rtp_proxy.timeoutSec` 秒之后才发超时，比这更早到的只可能属于之前
+    /// 用同一个端口的会话。端口被复用时条目被覆盖成最新的时刻。
+    rtp_ports_opened_at: dashmap::DashMap<u16, std::time::Instant>,
 }
 
 /// ZLM `/index/api/openRtpServer` 的真实响应：成功时 `port` / `cookie` 在
@@ -164,6 +170,7 @@ impl ZlmClient {
             secret: secret.to_string(),
             ip: ip.to_string(),
             http_port: port,
+            rtp_ports_opened_at: dashmap::DashMap::new(),
             // ZLM 始终是本机/同网段媒体节点（127.0.0.1 或 LAN IP），永远不应该
             // 走系统 HTTP 代理——本机开发环境的 `http_proxy=192.168.3.88:7892`
             // 会把 127.0.0.1:8080 的调用拦下来并返回 502 Bad Gateway，表现为
@@ -567,6 +574,9 @@ impl ZlmClient {
     }
 
     pub async fn open_rtp_server(&self, req: &OpenRtpServerRequest) -> Result<RtpServerInfo> {
+        // 从发出请求算起：真正的打开时刻不会早于它，所以按它算出的「端口已开多久」
+        // 只会长不会短，不会把当前会话自己的超时回调误判成旧的。
+        let requested_at = std::time::Instant::now();
         let params = open_rtp_server_params(&self.secret, req);
 
         let resp: OpenRtpServerResp = self.request("/index/api/openRtpServer", &params).await?;
@@ -586,6 +596,8 @@ impl ZlmClient {
         // ZLM openRtpServer 不回传 stream_id / ssrc 等字段，从入参回填；
         // 调用方（playback / play / broadcast / cascade）已经持有 stream_id，
         // 这样下游继续用 `RtpServerInfo.stream_id` 不会变 None。
+        self.note_rtp_port_opened_at(port, requested_at);
+
         Ok(RtpServerInfo {
             port,
             stream_id: req.stream_id.clone(),
@@ -597,6 +609,16 @@ impl ZlmClient {
             server_port: None,
             selectrtp_conn: None,
         })
+    }
+
+    /// 记下某个收流端口的打开时刻。每次打开（包括复用同一端口）都会覆盖。
+    pub fn note_rtp_port_opened_at(&self, port: u16, at: std::time::Instant) {
+        self.rtp_ports_opened_at.insert(port, at);
+    }
+
+    /// 某个收流端口最近一次被打开的时刻；这个进程没打开过它就是 `None`。
+    pub fn rtp_port_opened_at(&self, port: u16) -> Option<std::time::Instant> {
+        self.rtp_ports_opened_at.get(&port).map(|at| *at)
     }
 
     /// 关闭 ZLM 上的一路 RTP 收流服务。
@@ -1999,6 +2021,52 @@ mod tests {
             );
             assert!(url.contains("stream_id=push-smoke"), "got: {url}");
             assert!(url.contains("tcp=1"), "got: {url}");
+        }
+
+        /// 开收流端口时记下打开时刻：超时回调靠它分辨「这个端口自己的超时」和
+        /// 「上一个用同一端口的会话迟到的回调」。端口被复用时时刻被覆盖成最新的。
+        #[tokio::test]
+        async fn opening_an_rtp_server_records_when_the_port_was_opened() {
+            let mock_server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/index/api/openRtpServer"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "code": 0,
+                    "port": 30077
+                })))
+                .expect(2)
+                .mount(&mock_server)
+                .await;
+            let client = client_for(&mock_server);
+            let request = OpenRtpServerRequest {
+                secret: "test-secret".into(),
+                stream_id: "probe".into(),
+                port: None,
+                use_tcp: Some(false),
+                rtp_type: Some(0),
+                recv_port: None,
+            };
+            assert!(
+                client.rtp_port_opened_at(30077).is_none(),
+                "没打开过的端口没有记录"
+            );
+
+            let before = std::time::Instant::now();
+            let opened = client.open_rtp_server(&request).await.unwrap();
+            let first = client
+                .rtp_port_opened_at(opened.port)
+                .expect("打开之后要有记录");
+            assert!(
+                first >= before && first <= std::time::Instant::now(),
+                "记录的是这次请求前后的时刻"
+            );
+            assert!(client.rtp_port_opened_at(30078).is_none());
+
+            // 端口被复用：以上一次打开为准。
+            client
+                .note_rtp_port_opened_at(opened.port, before - std::time::Duration::from_secs(60));
+            client.open_rtp_server(&request).await.unwrap();
+            assert!(client.rtp_port_opened_at(opened.port).unwrap() > before);
         }
 
         /// `closeRtpServer` 的 `hit` 在**顶层**（`{"code":0,"hit":1}`），

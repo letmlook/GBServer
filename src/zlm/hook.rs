@@ -232,12 +232,29 @@ pub struct SendRtpStoppedData {
     pub media_server_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// `on_rtp_server_timeout` 的载荷。字段来自 2026-11-25 在真实 ZLM 上抓到的报文：
+/// `app` / `hook_index` / `local_port` / `mediaServerId` / `re_use_port` / `ssrc` /
+/// `stream_id` / `tcp_mode` / `vhost`——没有 `schema`，所以不能复用要求它的
+/// `StreamChangedData`；端口字段叫 `local_port` 而不是 `port`。
+///
+/// ZLM 在收流端口打开 `rtp_proxy.timeoutSec` 秒还没收到 RTP 时发出，发完自己关掉端口。
+/// 投递失败会隔 3 秒重试一次，内容相同；`hook_index` 是全局递增的投递序号，
+/// 不是重试次数，不能用来判断是不是首次投递。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RtpServerTimeoutData {
+    #[serde(default)]
     pub app: Option<String>,
-    pub port: Option<u16>,
+    /// 收流端口。`port` 是早期手写测试用的名字，作为别名保留。
+    #[serde(default, alias = "port")]
+    pub local_port: Option<u16>,
+    #[serde(default)]
+    pub stream_id: Option<String>,
     #[serde(default, alias = "mediaServerId")]
     pub media_server_id: Option<String>,
+    #[serde(default)]
+    pub ssrc: Option<u64>,
+    #[serde(default)]
+    pub tcp_mode: Option<u8>,
 }
 
 // =====================================================================
@@ -627,7 +644,7 @@ async fn schedule_live_media_loss_check(state: &AppState, data: &StreamChangedDa
     if data.register || data.app != "rtp" || data.vhost != "__defaultVhost__" {
         return;
     }
-    schedule_live_rtp_loss_check(state, &data.stream, data.media_server_id.as_deref()).await;
+    schedule_live_rtp_loss_check(state, &data.stream, None, data.media_server_id.as_deref()).await;
 }
 
 // GB SIP media sessions currently allocate their RTP server on the primary
@@ -642,9 +659,52 @@ fn is_primary_media_node(state: &AppState, server_id: Option<&str>) -> bool {
     state.zlm_server_id(client).as_deref() == Some(server_id)
 }
 
+/// 配置的 ZLM 收流超时；配置里没有 `[zlm]` 段时用默认值。
+fn rtp_server_timeout(state: &AppState) -> std::time::Duration {
+    std::time::Duration::from_secs(
+        state
+            .config
+            .zlm
+            .as_ref()
+            .map_or(crate::config::DEFAULT_RTP_SERVER_TIMEOUT_SECS, |zlm| {
+                zlm.rtp_server_timeout_secs
+            }),
+    )
+}
+
+/// 这条超时回调是否属于同一个流名上的**上一个**对话；是则给出原因。
+///
+/// 流名 `{设备}_{通道}` 每个对话都在复用，按流名只会找到新对话。回调里能对上
+/// 当前对话的只有收流端口：它是平台自己申请的，而上一个对话的超时报的一定是
+/// 上一个对话的端口。端口也有可能被新对话原样拿到（端口池只有一百来个），这时
+/// 看时间：ZLM 要在端口打开 `rtp_server_timeout_secs` 秒之后才发超时，更早到的
+/// 只可能是上一个对话留下的。
+///
+/// 判断不了就不拦——回调没带端口，或这个进程没打开过它（比如重启之后）——
+/// 交给后面的监听检查。两道闸都过了也不能百分百确定是当前对话的：端口刚被复用、
+/// 上一个对话的重试又恰好晚于新对话的窗口时仍然分不出来。
+fn stale_rtp_timeout_reason(
+    state: &AppState,
+    session: &crate::sip::gb28181::invite_session::InviteSession,
+    callback_port: Option<u16>,
+    media_server_id: Option<&str>,
+) -> Option<&'static str> {
+    let port = callback_port?;
+    if let Some(own_port) = session.rtp_port {
+        if own_port != port {
+            return Some("回调的收流端口与当前对话的不同");
+        }
+    }
+    let client = state.get_zlm_client(Some(media_server_id?))?;
+    let opened_at = client.rtp_port_opened_at(port)?;
+    (opened_at + rtp_server_timeout(state) > std::time::Instant::now())
+        .then_some("回调到达得比收流超时窗口还早")
+}
+
 async fn schedule_live_rtp_loss_check(
     state: &AppState,
     stream_id: &str,
+    callback_port: Option<u16>,
     media_server_id: Option<&str>,
 ) {
     let (Some(sip), Some(zlm), Some(server_id)) = (
@@ -667,6 +727,17 @@ async fn schedule_live_rtp_loss_check(
     if session.stream_type != crate::sip::gb28181::invite_session::StreamType::Play
         || session.status != crate::sip::gb28181::invite_session::InviteSessionStatus::Active
     {
+        return;
+    }
+    if let Some(reason) = stale_rtp_timeout_reason(state, &session, callback_port, media_server_id)
+    {
+        tracing::info!(
+            stream = %stream_id,
+            callback_port = ?callback_port,
+            dialog_port = ?session.rtp_port,
+            reason,
+            "忽略不属于当前直播对话的 RTP 超时回调"
+        );
         return;
     }
     let sip = sip.clone();
@@ -1890,41 +1961,53 @@ pub(crate) async fn handle_webhook_inner(
         }
 
         "on_rtp_server_timeout" => {
-            if let Some(data) = serde_json::from_value::<RtpServerStartedData>(event.clone()).ok() {
-                tracing::info!(
-                    "RTP server timeout: stream_id={} server={}",
-                    data.stream_id,
-                    data.media_server_id.as_deref().unwrap_or("unknown")
-                );
-                // Live sessions require node and RTP-list verification; the timeout
-                // can arrive after another session has reused the same stream name.
-                if let Some(ref sip_server) = state.sip_server {
-                    let sip = sip_server.as_ref();
-                    let session = sip
-                        .invite_session_manager()
-                        .get_by_zlm_stream_id(&data.stream_id)
-                        .await;
-                    if session.as_ref().is_some_and(|s| {
-                        s.stream_type == crate::sip::gb28181::invite_session::StreamType::Play
-                    }) {
-                        schedule_live_rtp_loss_check(
-                            &state,
-                            &data.stream_id,
-                            data.media_server_id.as_deref(),
-                        )
-                        .await;
-                    } else if session.is_some() {
-                        match sip.send_session_bye_by_stream_id(&data.stream_id).await {
-                            Ok(call_id) => tracing::info!(
-                                "Sent BYE for timed-out RTP session stream={} call_id={}",
-                                data.stream_id,
-                                call_id
-                            ),
-                            Err(error) => tracing::warn!(
-                                "Failed to send BYE for timed-out RTP session stream={}: {}",
-                                data.stream_id,
-                                error
-                            ),
+            // 载荷见 `RtpServerTimeoutData`：端口字段是 `local_port`，没有 `schema`。
+            // 此前按 `RtpServerStartedData` 解析，端口一直取不到。
+            let parsed = serde_json::from_value::<RtpServerTimeoutData>(event.clone());
+            match parsed {
+                Err(error) => {
+                    tracing::warn!("RTP server timeout payload unreadable, ignored: {}", error)
+                }
+                Ok(data) if data.stream_id.as_deref().is_none_or(str::is_empty) => {
+                    tracing::warn!("RTP server timeout payload has no stream_id, ignored");
+                }
+                Ok(data) => {
+                    let stream_id = data.stream_id.as_deref().unwrap_or_default();
+                    tracing::info!(
+                        "RTP server timeout: stream_id={} port={:?} server={}",
+                        stream_id,
+                        data.local_port,
+                        data.media_server_id.as_deref().unwrap_or("unknown")
+                    );
+                    if let Some(ref sip_server) = state.sip_server {
+                        let sip = sip_server.as_ref();
+                        let session = sip
+                            .invite_session_manager()
+                            .get_by_zlm_stream_id(stream_id)
+                            .await;
+                        if session.as_ref().is_some_and(|s| {
+                            s.stream_type == crate::sip::gb28181::invite_session::StreamType::Play
+                        }) {
+                            schedule_live_rtp_loss_check(
+                                &state,
+                                stream_id,
+                                data.local_port,
+                                data.media_server_id.as_deref(),
+                            )
+                            .await;
+                        } else if session.is_some() {
+                            match sip.send_session_bye_by_stream_id(stream_id).await {
+                                Ok(call_id) => tracing::info!(
+                                    "Sent BYE for timed-out RTP session stream={} call_id={}",
+                                    stream_id,
+                                    call_id
+                                ),
+                                Err(error) => tracing::warn!(
+                                    "Failed to send BYE for timed-out RTP session stream={}: {}",
+                                    stream_id,
+                                    error
+                                ),
+                            }
                         }
                     }
                 }
@@ -3406,7 +3489,7 @@ mod tests {
             "foreign vhost stopped live dialog"
         );
 
-        schedule_live_rtp_loss_check(&state, "dev_ch", Some("primary")).await;
+        schedule_live_rtp_loss_check(&state, "dev_ch", None, Some("primary")).await;
         manager
             .update_status("old", InviteSessionStatus::Terminated)
             .await;
@@ -3423,7 +3506,7 @@ mod tests {
         );
 
         present.store(true, Ordering::SeqCst);
-        schedule_live_rtp_loss_check(&state, "dev_ch", Some("primary")).await;
+        schedule_live_rtp_loss_check(&state, "dev_ch", None, Some("primary")).await;
         assert!(tokio::time::timeout(
             std::time::Duration::from_millis(800),
             receiver.recv(&mut buf)
@@ -3437,7 +3520,7 @@ mod tests {
 
         present.store(false, Ordering::SeqCst);
         for _ in 0..4 {
-            schedule_live_rtp_loss_check(&state, "dev_ch", Some("primary")).await;
+            schedule_live_rtp_loss_check(&state, "dev_ch", None, Some("primary")).await;
         }
         let count =
             tokio::time::timeout(std::time::Duration::from_secs(2), receiver.recv(&mut buf))
@@ -3503,6 +3586,272 @@ mod tests {
                 .status,
             InviteSessionStatus::Active
         );
+    }
+
+    /// 一条活动的直播对话（流名 `dev_ch`、Call-ID `live-call`），配一台假 ZLM 和一个
+    /// 能收到出站 SIP 的回环 socket。假 ZLM 上**没有**这条流的收流监听，所以只要
+    /// 超时回调被放行，半秒后就会发出 BYE。
+    struct LiveRig {
+        state: crate::AppState,
+        sip: std::sync::Arc<crate::sip::SipServer>,
+        receiver: tokio::net::UdpSocket,
+        web: tokio::task::JoinHandle<()>,
+    }
+
+    impl LiveRig {
+        /// `opened_ago`：这个进程多久之前打开了 `rtp_port`；`None` 表示没打开过。
+        async fn new(rtp_port: u16, opened_ago: Option<std::time::Duration>) -> Self {
+            use crate::sip::gb28181::invite_session::{
+                InviteSession, InviteSessionStatus, StreamType,
+            };
+            let router = axum::Router::new().route(
+                "/index/api/listRtpServer",
+                axum::routing::get(|| async { axum::Json(serde_json::json!({"code":0})) }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let zlm_port = listener.local_addr().unwrap().port();
+            let web = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            let mut state = crate::test_support::app_state().await;
+            let sip = std::sync::Arc::new(crate::sip::SipServer::new(
+                crate::config::SipConfig::default(),
+                state.pool.clone(),
+                None,
+            ));
+            let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            sip.set_test_udp_socket(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap())
+                .await;
+            let mut session = InviteSession::new(
+                "live-call",
+                "dev",
+                "ch",
+                StreamType::Play,
+                receiver.local_addr().unwrap(),
+            );
+            session.set_zlm_stream("dev_ch", "rtp");
+            session.set_rtp_port(rtp_port);
+            session.status = InviteSessionStatus::Active;
+            sip.invite_session_manager().create(session).await;
+            let zlm =
+                std::sync::Arc::new(crate::zlm::ZlmClient::new("127.0.0.1", zlm_port, "secret"));
+            if let Some(ago) = opened_ago {
+                zlm.note_rtp_port_opened_at(rtp_port, std::time::Instant::now() - ago);
+            }
+            state.zlm_client = Some(zlm.clone());
+            state.zlm_clients.insert("primary".into(), zlm);
+            state.sip_server = Some(sip.clone());
+            Self {
+                state,
+                sip,
+                receiver,
+                web,
+            }
+        }
+
+        /// 2026-11-25 在真实 ZLM 上抓到的 `on_rtp_server_timeout` 载荷，逐字段照抄
+        /// （`hook_name` 是后端自己按请求路径补进去的）。上游的端口字段叫 `local_port`，
+        /// 没有 `port`，也没有 `schema`。
+        fn timeout_event(local_port: serde_json::Value) -> serde_json::Value {
+            serde_json::json!({
+                "hook_name": "on_rtp_server_timeout",
+                "app": "rtp",
+                "hook_index": 0,
+                "local_port": local_port,
+                "mediaServerId": "primary",
+                "re_use_port": false,
+                "ssrc": 0,
+                "stream_id": "dev_ch",
+                "tcp_mode": 0,
+                "vhost": "__defaultVhost__"
+            })
+        }
+
+        /// 投递一条回调，等延迟检查跑完，返回这期间收到的 BYE 条数。
+        async fn deliver(&self, event: serde_json::Value) -> usize {
+            let _ = handle_webhook_inner(&self.state, event, None).await;
+            let mut buf = [0u8; 2048];
+            let mut byes = 0;
+            while let Ok(Ok(count)) = tokio::time::timeout(
+                std::time::Duration::from_millis(900),
+                self.receiver.recv(&mut buf),
+            )
+            .await
+            {
+                assert!(std::str::from_utf8(&buf[..count]).unwrap().contains("BYE"));
+                byes += 1;
+            }
+            byes
+        }
+
+        async fn status(&self) -> crate::sip::gb28181::invite_session::InviteSessionStatus {
+            self.sip
+                .invite_session_manager()
+                .get("live-call")
+                .await
+                .unwrap()
+                .status
+        }
+
+        /// ZLM 的收流超时时长，也就是一条回调最早可能在端口打开多久之后到达。
+        /// 测试用的配置没有 `[zlm]` 段，后端按默认值处理。
+        fn timeout_window() -> std::time::Duration {
+            std::time::Duration::from_secs(crate::config::DEFAULT_RTP_SERVER_TIMEOUT_SECS)
+        }
+    }
+
+    #[tokio::test]
+    async fn rtp_timeout_payload_from_real_zlm_ends_the_live_dialog() {
+        use crate::sip::gb28181::invite_session::InviteSessionStatus;
+        let window = LiveRig::timeout_window();
+        let rig = LiveRig::new(30000, Some(window + std::time::Duration::from_secs(1))).await;
+        // 端口开了比超时窗口还久：这就是当前对话自己的超时。
+        assert_eq!(
+            rig.deliver(LiveRig::timeout_event(serde_json::json!(30000)))
+                .await,
+            1
+        );
+        assert_eq!(rig.status().await, InviteSessionStatus::Terminated);
+        rig.web.abort();
+    }
+
+    /// 流名 `{设备}_{通道}` 每个会话都在复用，迟到的回调按流名只会找到新会话。
+    /// 端口是回调里唯一由平台决定的身份信息：与当前对话的端口不同，就是上一个对话的。
+    #[tokio::test]
+    async fn rtp_timeout_for_the_previous_port_spares_the_replacement() {
+        use crate::sip::gb28181::invite_session::InviteSessionStatus;
+        let window = LiveRig::timeout_window();
+        let rig = LiveRig::new(30001, Some(window * 2)).await;
+        assert_eq!(
+            rig.deliver(LiveRig::timeout_event(serde_json::json!(30000)))
+                .await,
+            0
+        );
+        assert_eq!(rig.status().await, InviteSessionStatus::Active);
+        rig.web.abort();
+    }
+
+    /// 端口池只有一百来个端口，新会话完全可能拿到刚被上一个会话用过的端口。这时
+    /// 靠时间分辨：ZLM 要在端口打开 `rtp_server_timeout_secs` 秒之后才发超时，
+    /// 更早到的只可能是上一个会话留下的。
+    #[tokio::test]
+    async fn rtp_timeout_on_a_just_reopened_port_is_ignored() {
+        use crate::sip::gb28181::invite_session::InviteSessionStatus;
+        let window = LiveRig::timeout_window();
+        let rig = LiveRig::new(30000, Some(window - std::time::Duration::from_secs(1))).await;
+        assert_eq!(
+            rig.deliver(LiveRig::timeout_event(serde_json::json!(30000)))
+                .await,
+            0
+        );
+        assert_eq!(rig.status().await, InviteSessionStatus::Active);
+        rig.web.abort();
+    }
+
+    /// 过了窗口就放行，否则过度拒绝会让真正断流的直播永远收不到 BYE。
+    #[tokio::test]
+    async fn rtp_timeout_on_a_reopened_port_after_the_window_ends_the_dialog() {
+        use crate::sip::gb28181::invite_session::InviteSessionStatus;
+        let window = LiveRig::timeout_window();
+        let rig = LiveRig::new(30000, Some(window)).await;
+        assert_eq!(
+            rig.deliver(LiveRig::timeout_event(serde_json::json!(30000)))
+                .await,
+            1
+        );
+        assert_eq!(rig.status().await, InviteSessionStatus::Terminated);
+        rig.web.abort();
+    }
+
+    /// 载荷里没有端口（或这个进程没打开过它）就无从分辨新旧，退回原有的监听检查。
+    #[tokio::test]
+    async fn rtp_timeout_without_a_usable_port_falls_back_to_the_listener_check() {
+        use crate::sip::gb28181::invite_session::InviteSessionStatus;
+        for opened in [Some(std::time::Duration::from_secs(1)), None] {
+            let rig = LiveRig::new(30000, opened).await;
+            let mut event = LiveRig::timeout_event(serde_json::json!(30000));
+            event.as_object_mut().unwrap().remove("local_port");
+            assert_eq!(
+                rig.deliver(event).await,
+                1,
+                "载荷不带端口: opened={opened:?}"
+            );
+            assert_eq!(rig.status().await, InviteSessionStatus::Terminated);
+            rig.web.abort();
+
+            let rig = LiveRig::new(30001, None).await;
+            // 端口对得上，但这个进程没打开过它（比如重启之后），时间闸不适用。
+            assert_eq!(
+                rig.deliver(LiveRig::timeout_event(serde_json::json!(30001)))
+                    .await,
+                1
+            );
+            assert_eq!(rig.status().await, InviteSessionStatus::Terminated);
+            rig.web.abort();
+        }
+    }
+
+    /// `port` 是早期手写测试用的字段名；真实 ZLM 发的是 `local_port`，两个都认。
+    #[tokio::test]
+    async fn rtp_timeout_accepts_the_port_field_as_an_alias() {
+        use crate::sip::gb28181::invite_session::InviteSessionStatus;
+        let window = LiveRig::timeout_window();
+        let rig = LiveRig::new(30001, Some(window * 2)).await;
+        let alias = |port: u16| {
+            let mut event = LiveRig::timeout_event(serde_json::Value::Null);
+            event.as_object_mut().unwrap().remove("local_port");
+            event["port"] = serde_json::json!(port);
+            event
+        };
+        assert_eq!(rig.deliver(alias(30000)).await, 0);
+        assert_eq!(rig.status().await, InviteSessionStatus::Active);
+        assert_eq!(rig.deliver(alias(30001)).await, 1);
+        assert_eq!(rig.status().await, InviteSessionStatus::Terminated);
+        rig.web.abort();
+    }
+
+    /// 窗口用的是配置里的 `zlm.rtp_server_timeout_secs`，不是写死的默认值。
+    #[tokio::test]
+    async fn rtp_timeout_window_follows_the_configured_zlm_timeout() {
+        use crate::sip::gb28181::invite_session::InviteSessionStatus;
+        let mut rig = LiveRig::new(30000, Some(std::time::Duration::from_secs(20))).await;
+        let configured = |timeout_secs: u64| {
+            let mut config = crate::test_support::app_config();
+            config.zlm = Some(crate::config::ZlmConfig {
+                rtp_server_timeout_secs: timeout_secs,
+                ..Default::default()
+            });
+            std::sync::Arc::new(config)
+        };
+        rig.state.config = configured(60);
+        // 按默认的 15 秒，20 秒前打开的端口早过了窗口；按配置的 60 秒还没有。
+        assert_eq!(
+            rig.deliver(LiveRig::timeout_event(serde_json::json!(30000)))
+                .await,
+            0
+        );
+        assert_eq!(rig.status().await, InviteSessionStatus::Active);
+
+        rig.state.config = configured(10);
+        assert_eq!(
+            rig.deliver(LiveRig::timeout_event(serde_json::json!(30000)))
+                .await,
+            1
+        );
+        assert_eq!(rig.status().await, InviteSessionStatus::Terminated);
+        rig.web.abort();
+    }
+
+    /// 这个进程没打开过的端口不参与时间闸：别把重启后第一个超时也拦掉。
+    #[tokio::test]
+    async fn rtp_timeout_for_a_port_opened_before_this_process_is_not_gated_on_time() {
+        use crate::sip::gb28181::invite_session::InviteSessionStatus;
+        let rig = LiveRig::new(30000, None).await;
+        assert_eq!(
+            rig.deliver(LiveRig::timeout_event(serde_json::json!(30000)))
+                .await,
+            1
+        );
+        assert_eq!(rig.status().await, InviteSessionStatus::Terminated);
+        rig.web.abort();
     }
 
     #[cfg(test)]

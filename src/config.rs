@@ -376,6 +376,14 @@ pub struct ZlmConfig {
     /// Treat HLS as a recording that prevents no-reader cleanup.
     #[serde(default = "default_true")]
     pub idle_hls_is_recording: bool,
+    /// ZLM 的收流超时（节点上的 `rtp_proxy.timeoutSec`）：收流端口开了这么久还没有
+    /// RTP，ZLM 才会发 `on_rtp_server_timeout`。收流超时回调比这更早到，只可能属于
+    /// 之前用同一个端口的会话。
+    ///
+    /// 不能大于节点上实际的超时时长，否则当前会话真正超时的回调会被当成旧的。
+    /// 节点上配得更小的话，健康检查会告警。
+    #[serde(default = "default_rtp_server_timeout_secs")]
+    pub rtp_server_timeout_secs: u64,
     /// Phase 4 follow-up: 节点健康检查配置（可从 [zlm.keepalive] 覆盖）
     #[serde(default)]
     pub keepalive: ZlmKeepaliveConfig,
@@ -400,9 +408,17 @@ impl Default for ZlmConfig {
             hook_enabled: true,
             hook_url: "http://127.0.0.1:18080/api/zlm/hook".to_string(),
             idle_hls_is_recording: true,
+            rtp_server_timeout_secs: default_rtp_server_timeout_secs(),
             keepalive: ZlmKeepaliveConfig::default(),
         }
     }
+}
+
+/// ZLM 收流超时的默认值：ZLMediaKit 的出厂值，也是 `docker/zlm/config.ini` 里的取值。
+pub const DEFAULT_RTP_SERVER_TIMEOUT_SECS: u64 = 15;
+
+fn default_rtp_server_timeout_secs() -> u64 {
+    DEFAULT_RTP_SERVER_TIMEOUT_SECS
 }
 
 pub fn load_config() -> Result<AppConfig> {

@@ -170,6 +170,12 @@ pub struct InviteSession {
     pub zlm_stream_id: Option<String>,
     pub zlm_app: String,
     pub media_port: u16,
+    /// 平台为这个对话在 ZLM 上打开的收流端口，开端口时记下。
+    ///
+    /// `media_port` 的含义不固定（入站 SDP 里它是设备的端口），所以单独用这一列
+    /// 对照回调里的端口：`on_rtp_server_timeout` 报的端口与它不同，这条回调就属于
+    /// 之前用同一个流名的对话。
+    pub rtp_port: Option<u16>,
     pub audio_port: Option<u16>,
     pub status: InviteSessionStatus,
     pub created_at: DateTime<Utc>,
@@ -240,6 +246,7 @@ impl InviteSession {
             zlm_stream_id: None,
             zlm_app: app,
             media_port: 0,
+            rtp_port: None,
             audio_port: None,
             status: InviteSessionStatus::Pending,
             created_at: Utc::now(),
@@ -293,6 +300,11 @@ impl InviteSession {
         // 应答 SDP 里的 c=/m= 是设备侧信息；只记录文本，不覆盖请求侧的
         // media_port/ssrc（请求侧是 ZLM 收流端口与 SSRC，二者语义不同）。
         self.sdp_response = Some(sdp.to_string());
+    }
+
+    /// 记录平台为这个对话打开的 ZLM 收流端口。
+    pub fn set_rtp_port(&mut self, port: u16) {
+        self.rtp_port = Some(port);
     }
 
     pub fn set_zlm_stream(&mut self, stream_id: &str, app: &str) {

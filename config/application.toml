@@ -136,6 +136,11 @@ hook_url = "http://127.0.0.1:18080/api/zlm/hook"
 # 若 HLS 仅用于临时播放且不需保留录像，可显式设为 false；MP4 录像仍受保护。
 # idle_hls_is_recording = true
 
+# ZLM 的收流超时，须与节点上的 rtp_proxy.timeoutSec 一致（出厂值 15）。
+# 收流端口开了这么久还没有 RTP，ZLM 才发 on_rtp_server_timeout；
+# 更早到的回调会被当成之前用同一个端口的会话留下的，不处理。
+# rtp_server_timeout_secs = 15
+
 # 节点健康检查配置（Phase 4 follow-up）
 # - timeout_secs：单次 keepalive 超时阈值（默认 30s）
 # - grace_count：连续 N 次健康检查都判定超时才切 offline（默认 3）

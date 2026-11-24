@@ -858,6 +858,13 @@ pub async fn run(cfg: AppConfig) -> anyhow::Result<()> {
     if !zlm_clients.is_empty() {
         let mut health_checker = zlm::ZlmHealthChecker::new(30);
         health_checker.set_pool(pool.clone());
+        health_checker.set_rtp_server_timeout_secs(
+            cfg.zlm
+                .as_ref()
+                .map_or(crate::config::DEFAULT_RTP_SERVER_TIMEOUT_SECS, |zcfg| {
+                    zcfg.rtp_server_timeout_secs
+                }),
+        );
         // 每个节点的 hook 回调地址：优先用配置里的 hook_url，否则回落到本机地址
         // （容器化部署必须配成容器可达的地址，如 http://host.docker.internal:18080/...）。
         {
