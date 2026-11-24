@@ -36,10 +36,11 @@ use config::AppConfig;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// 启动期建表 / 迁移。**四个阶段严格按序**，顺序搞错会导致全新库起不来：
+/// 启动期建表 / 迁移。**四个阶段严格按序**，顺序搞错了会导致全新库起不来：
 ///
 /// 1. 不依赖任何既有表的幂等建表（`CREATE TABLE IF NOT EXISTS`）。
-/// 2. 核心表缺失时执行 `database/init-*.sql` 全量建表。
+/// 2. 核心表缺失时按 `database/init-*.sql` 建表（PostgreSQL / MySQL 只重放其中
+///    可以安全重放的语句，见 [`db::schema_init`]；SQLite 走自己的增量初始化）。
 /// 3. 依赖表已存在的**列级迁移**（`ALTER TABLE ... ADD COLUMN`）。
 /// 4. 旧库补表（幂等）。
 ///
@@ -49,31 +50,11 @@ use std::sync::Arc;
 /// 旧代码用 `let _ =` 把错误吞掉，所以表面能启动。一旦改为如实传播错误
 /// （见「静默失败」修复），全新部署会**直接启动失败** —— 这正是运行时冒烟
 /// 测试抓到的第一个问题。
-/// 当前 feature 对应的 schema 脚本（与 §2 全量初始化用的是同一份文件）。
-/// 当前方言对应的 schema 脚本。
 ///
-/// 改造前这里是三个 `#[cfg(feature = ...)]` 常量（编译期三选一）；
-/// 现在三种方言**同时编进同一个二进制**，由运行期的 [`db::Dialect`] 决定用哪一份。
-fn schema_sql(dialect: db::Dialect) -> &'static str {
-    match dialect {
-        db::Dialect::Postgres => include_str!("../database/init-postgresql-2.7.4.sql"),
-        db::Dialect::MySql => include_str!("../database/init-mysql-2.7.4.sql"),
-        db::Dialect::Sqlite => include_str!("../database/init-sqlite-2.7.4.sql"),
-    }
-}
-
-/// 取一条 SQL 语句的**首个非注释行**（用于判断语句类型）。
-fn first_sql_keyword(stmt: &str) -> String {
-    for line in stmt.lines() {
-        let l = line.trim();
-        if l.is_empty() || l.starts_with("--") {
-            continue;
-        }
-        return l.to_ascii_uppercase();
-    }
-    String::new()
-}
-
+/// 历史缺陷二（2026-11-24，`OPEN_ISSUES.md` B48）：PostgreSQL / MySQL 分支自己解析
+/// 脚本，筛选区分大小写、跳过以注释开头的语句，还把执行错误吞掉。脚本的语句大多是
+/// 小写的，于是全新库上只建出启动早期的 6 张表，打印完「初始化完成」就在第 3 阶段
+/// 退出。现在解析只有 [`db::schema_init`] 一份，失败如实传播。
 /// 幂等补齐**缺失的表/索引**：把 schema 脚本里所有
 /// `CREATE TABLE / CREATE INDEX … IF NOT EXISTS` 重放一遍。
 ///
@@ -90,26 +71,21 @@ fn first_sql_keyword(stmt: &str) -> String {
 /// `INSERT`（会重复种子数据）与 `ALTER`（列级迁移有专门的 `ensure_columns`）。
 async fn ensure_missing_tables(pool: &db::Pool) -> anyhow::Result<()> {
     let mut replayed = 0usize;
-    for raw in schema_sql(pool.dialect()).split(';') {
-        let stmt = raw.trim();
-        if stmt.is_empty() {
-            continue;
-        }
-        let kw = first_sql_keyword(stmt);
-        let is_safe_ddl = kw.starts_with("CREATE TABLE")
-            || kw.starts_with("CREATE INDEX")
-            || kw.starts_with("CREATE UNIQUE INDEX");
+    for stmt in db::schema_init::split_statements(db::schema_init::init_script(pool.dialect())) {
+        let is_safe_ddl = matches!(
+            db::schema_init::classify(&stmt),
+            db::schema_init::StatementKind::CreateTable
+                | db::schema_init::StatementKind::CreateIndex
+        );
         if !is_safe_ddl {
             continue;
         }
         replayed += 1;
-        let res = crate::dispatch_exec!(pool, |p| { sqlx::query(stmt).execute(p) });
+        let res = crate::dispatch_exec!(pool, |p| { sqlx::query(&stmt).execute(p) });
         if let Err(e) = res {
-            let msg = e.to_string();
             // "already exists" / MySQL 的 "Duplicate key name" 都是幂等重放的正常结果
-            let benign = msg.contains("already exists") || msg.contains("Duplicate key name");
-            if !benign {
-                tracing::warn!("[schema] 建表/建索引语句执行失败（已跳过）: {}", msg);
+            if !db::schema_init::is_already_exists(&e) {
+                tracing::warn!("[schema] 建表/建索引语句执行失败（已跳过）: {}", e);
             }
         }
     }
@@ -335,70 +311,33 @@ async fn init_db_tables(pool: &db::Pool) -> anyhow::Result<()> {
     db::audit_log::ensure_table(pool).await?;
     db::catalog_region::ensure_table(pool).await?;
 
-    // Check if core tables exist; if not, run full schema init
-    // Check if core tables exist; if not, run full schema init
-    // 三个方言的检测方式不同（information_schema / sqlite_master），
-    // 但「缺表就全量初始化」的语义一致 —— 运行期按实际连接的库分支。
-    match pool.dialect() {
-        db::Dialect::Postgres => {
-            let table_exists: bool = crate::dispatch!(pool, |p| {
-sqlx::query_scalar::<_, bool>(
-                    "SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_name = 'gb_device')",
-                )
-                .fetch_one(p)
-   })
-                .unwrap_or(false);
-
-            if !table_exists {
-                tracing::info!("Schema tables not found, initializing from SQL script...");
-                let sql = include_str!("../database/init-postgresql-2.7.4.sql");
-                // Execute each statement separately (split by semicolons, skip comments)
-                for stmt in sql.split(';') {
-                    let stmt = stmt.trim();
-                    if stmt.is_empty() || stmt.starts_with("--") || stmt.starts_with("/*") {
-                        continue;
-                    }
-                    // Skip non-DML/DDL statements
-                    if !stmt.starts_with("CREATE")
-                        && !stmt.starts_with("INSERT")
-                        && !stmt.starts_with("ALTER")
-                        && !stmt.starts_with("COMMENT")
-                        && !stmt.starts_with("DROP")
-                        && !stmt.starts_with("DO")
-                    {
-                        continue;
-                    }
-                    let _ = crate::dispatch_exec!(pool, |p| { sqlx::query(stmt).execute(p) });
-                }
-                tracing::info!("Schema initialization complete");
-            }
-        }
-        db::Dialect::MySql => {
-            let table_exists: bool = crate::dispatch!(pool, |p| {
-sqlx::query_scalar::<_, bool>(
-                    "SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'gb_device')"
-                )
-                .fetch_one(p)
-   }).unwrap_or(false);
-
-            if !table_exists {
-                tracing::info!("Schema tables not found, initializing from SQL script...");
-                let sql = include_str!("../database/init-mysql-2.7.4.sql");
-                for stmt in sql.split(';') {
-                    let stmt = stmt.trim();
-                    if stmt.is_empty() || stmt.starts_with("--") || stmt.starts_with("/*") {
-                        continue;
-                    }
-                    if !stmt.starts_with("CREATE")
-                        && !stmt.starts_with("INSERT")
-                        && !stmt.starts_with("ALTER")
-                        && !stmt.starts_with("DROP")
-                    {
-                        continue;
-                    }
-                    let _ = crate::dispatch_exec!(pool, |p| { sqlx::query(stmt).execute(p) });
-                }
-                tracing::info!("Schema initialization complete");
+    // 核心表缺失就按脚本建表。三个方言的检测方式不同（information_schema /
+    // sqlite_master），运行期按实际连接的库分支。
+    let dialect = pool.dialect();
+    let mut initialised_from_script = false;
+    match dialect {
+        db::Dialect::Postgres | db::Dialect::MySql => {
+            // 全新的空库，或上一次初始化中途失败的库。两个条件都查：`gb_device` 是
+            // 脚本里第一张表，只看它的话，初始化在它之后失败，下次启动就会被跳过，
+            // 缺的表永远补不上。
+            if core_table_missing(pool, "gb_device").await?
+                || core_table_missing(pool, "gb_log").await?
+            {
+                tracing::info!("Core tables not found, initializing from SQL script...");
+                let report =
+                    db::schema_init::replay_script(pool, db::schema_init::init_script(dialect))
+                        .await?;
+                initialised_from_script = true;
+                tracing::info!(
+                    executed = report.executed,
+                    existed = report.existed,
+                    seeds_sown = report.seeds_sown,
+                    seeds_skipped = report.seeds_skipped,
+                    comments_written = report.comments_written,
+                    comments_failed = report.comments_failed,
+                    not_replayed = report.not_replayed,
+                    "Schema initialization complete"
+                );
             }
         }
         db::Dialect::Sqlite => {
@@ -502,7 +441,31 @@ sqlx::query_scalar::<_, bool>(
     ensure_mysql_column_types(pool).await?;
     db::seq_sync::sync_serial_sequences(pool).await?;
 
+    // 按脚本初始化过的库：列级迁移会补出脚本里靠 ALTER 才有的列，它们的注释
+    // 这时才写得进去。
+    if initialised_from_script {
+        let failed =
+            db::schema_init::replay_comments(pool, db::schema_init::init_script(dialect)).await;
+        if failed > 0 {
+            tracing::warn!("[schema] 有 {failed} 条表/列注释没写上（不影响功能）");
+        }
+    }
+
     Ok(())
+}
+
+/// PostgreSQL / MySQL 里某张表是否不存在。只用于这两种方言；查询出错如实返回。
+async fn core_table_missing(pool: &db::Pool, table: &str) -> anyhow::Result<bool> {
+    // 两个方言的写法只差 MySQL 要限定当前库。
+    let sql = if pool.dialect().is_mysql() {
+        pool.sql("SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?)")
+    } else {
+        pool.sql("SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_name = ?)")
+    };
+    let exists: bool = crate::dispatch!(pool, |p| {
+        sqlx::query_scalar(&sql).bind(table).fetch_one(p)
+    })?;
+    Ok(!exists)
 }
 
 /// 旧版 SQLite 库升级补建：gb_platform_channel / gb_platform_group /
