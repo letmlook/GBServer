@@ -3028,104 +3028,38 @@ pub async fn channel_playback_start(
                 None => return Json(serde_json::json!({ "code": 1, "msg": "通道无设备ID" })),
             };
             let gb_channel_id = ch.gb_device_id.clone().unwrap_or_default();
-
-            if let Some(ref sip_server) = state.sip_server {
-                let server = &*sip_server;
-                if let Some(device) = server.device_manager().get(&device_id).await {
-                    if device.online {
-                        // 先让 ZLM 分配收流端口，再把它写进 INVITE 的 m=video。
-                        // 此前这里直接发 INVITE，SDP 里 m=video 端口是 0
-                        // （SDP 中 0 表示媒体流被禁用），设备无从推流。
-                        let stream_id = format!("playback_{}_{}", device_id, channel_id);
-                        let media_port = match state.zlm_client.as_ref() {
-                            Some(zlm) => {
-                                match zlm
-                                    .open_rtp_server(&crate::zlm::OpenRtpServerRequest {
-                                        secret: zlm.secret.clone(),
-                                        stream_id: stream_id.clone(),
-                                        port: Some(0),
-                                        use_tcp: Some(false),
-                                        rtp_type: Some(0),
-                                        recv_port: None,
-                                    })
-                                    .await
-                                {
-                                    Ok(info) => {
-                                        if let Err(problem) =
-                                            crate::zlm::port_guard::validate_allocated_rtp_port(
-                                                &state,
-                                                zlm,
-                                                &stream_id,
-                                                info.port,
-                                                "commonChannel/playback/start",
-                                            )
-                                            .await
-                                        {
-                                            return Json(serde_json::json!({
-                                                "code": 1, "msg": problem
-                                            }));
-                                        }
-                                        info.port
-                                    }
-                                    Err(e) => {
-                                        tracing::error!(
-                                            "openRtpServer for playback {}/{} failed: {}",
-                                            device_id,
-                                            channel_id,
-                                            e
-                                        );
-                                        return Json(serde_json::json!({
-                                            "code": 1,
-                                            "msg": format!("ZLM 收流端口分配失败: {}", e)
-                                        }));
-                                    }
-                                }
-                            }
-                            None => {
-                                return Json(serde_json::json!({
-                                    "code": 1,
-                                    "msg": "ZLM 未配置，无法建立回放收流"
-                                }));
-                            }
-                        };
-                        match server
-                            .send_playback_invite(
-                                &device_id,
-                                &gb_channel_id,
-                                &start_time,
-                                &end_time,
-                                media_port,
-                            )
-                            .await
-                        {
-                            Ok(_) => {
-                                let stream_id = format!("playback_{}_{}", device_id, channel_id);
-                                return Json(serde_json::json!({
-                                    "code": 0,
-                                    "msg": "回放启动成功",
-                                    "data": {
-                                        "streamId": stream_id,
-                                        "deviceId": device_id,
-                                        "channelId": gb_channel_id,
-                                        "startTime": start_time,
-                                        "endTime": end_time,
-                                    }
-                                }));
-                            }
-                            Err(e) => {
-                                tracing::error!("Playback invite failed: {}", e);
-                                if let Some(zlm) = state.zlm_client.as_ref() {
-                                    let _ = zlm.close_rtp_server(&stream_id).await;
-                                }
-                                return Json(
-                                    serde_json::json!({ "code": 1, "msg": format!("回放邀请失败: {}", e) }),
-                                );
-                            }
-                        }
-                    }
+            // 与 `/api/playback/start` 走同一条路径：先写恢复日志，等设备应答与媒体
+            // 到达后才返回成功；流标识唯一，会话登记后可以停止。此前这里发的 INVITE
+            // 不等结果、不登记会话，流标识每次相同，收流端口也不带所有权凭据。
+            let start_time = if start_time.is_empty() {
+                chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string()
+            } else {
+                start_time
+            };
+            let end_time = (!end_time.is_empty()).then_some(end_time);
+            match crate::handlers::playback::start_playback_invite(
+                &state,
+                &device_id,
+                &gb_channel_id,
+                &start_time,
+                end_time.as_deref(),
+                "commonChannel/playback/start",
+            )
+            .await
+            {
+                Ok(payload) => Json(serde_json::json!({
+                    "code": 0,
+                    "msg": "回放启动成功",
+                    "data": payload,
+                })),
+                Err(error) => {
+                    let msg = match &error {
+                        crate::error::AppError::Business(_, message) => message.clone(),
+                        other => other.to_string(),
+                    };
+                    Json(serde_json::json!({ "code": 1, "msg": msg }))
                 }
             }
-            Json(serde_json::json!({ "code": 1, "msg": "设备不在线或SIP未初始化" }))
         }
         Ok(None) => Json(serde_json::json!({ "code": 1, "msg": "通道不存在" })),
         Err(e) => Json(serde_json::json!({ "code": 1, "msg": format!("数据库错误: {}", e) })),
@@ -3289,6 +3223,26 @@ pub async fn channel_playback_stop(
     );
     if stream.is_empty() {
         return Json(serde_json::json!({ "code": 1, "msg": "缺少 stream 参数" }));
+    }
+
+    // 已登记的回放会话（由本入口或 `/api/playback/start` 启动）走与 `playback/stop`
+    // 相同的停止流程：先 BYE 再关流，没停干净时会话留在恢复列表里供重试。
+    if let Some(ref pm) = state.playback_manager {
+        if let Some(session) = pm.get(&stream).await {
+            let device_id = session.device_id.clone();
+            let channel_id = session.channel_id.clone();
+            let result = crate::handlers::playback::playback_stop(
+                State(state),
+                axum::extract::Path((device_id.clone(), channel_id.clone(), stream.clone())),
+            )
+            .await
+            .0;
+            return if result.code == 0 {
+                playback_control_ok(&stream, &device_id, &channel_id, "回放停止请求已发送")
+            } else {
+                Json(serde_json::json!({ "code": 1, "msg": result.msg }))
+            };
+        }
     }
 
     // 1) 先解析目标（此时会话仍在，可拿到权威 device/channel）

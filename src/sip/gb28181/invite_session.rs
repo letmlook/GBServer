@@ -203,6 +203,11 @@ pub struct InviteSession {
     /// BYE/INFO 用 `invite_cseq + 1`（此前一律硬编码 `BYE 1`，与
     /// `INVITE 1` 相等 → 设备按乱序请求拒绝）。
     pub invite_cseq: u32,
+    /// 对话是否由持久化日志在进程重启后重建。
+    ///
+    /// 这类对话的 CSeq 基准只存在于日志里：日志不可用时不能发送对话内请求，
+    /// 否则可能复用设备已经见过的序号。
+    pub recovered: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -251,6 +256,7 @@ impl InviteSession {
             local_tag: None,
             remote_tag: None,
             invite_cseq: 1,
+            recovered: false,
         }
     }
 
@@ -361,7 +367,11 @@ pub struct InviteSessionManager {
     leases: std::sync::Mutex<HashMap<String, super::ssrc::SsrcLease>>,
     /// E1: 可选 StateStore，让活跃会话在多节点之间共享
     state_store: Option<Arc<crate::state_store::StateStore>>,
+    /// 会话结束（进入 `Terminated` 或被移除）时的通知；由 SIP 层用来收尾持久化日志。
+    termination_sink: std::sync::Mutex<Option<TerminationSink>>,
 }
+
+pub type TerminationSink = Arc<dyn Fn(&InviteSession) + Send + Sync>;
 
 impl InviteSessionManager {
     pub fn new() -> Self {
@@ -370,6 +380,28 @@ impl InviteSessionManager {
             live_stream_locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
             leases: std::sync::Mutex::new(HashMap::new()),
             state_store: None,
+            termination_sink: std::sync::Mutex::new(None),
+        }
+    }
+
+    pub fn set_termination_sink(&self, sink: TerminationSink) {
+        *self
+            .termination_sink
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(sink);
+    }
+
+    fn notify_terminated(&self, sessions: &[InviteSession]) {
+        let sink = self
+            .termination_sink
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some(sink) = sink else {
+            return;
+        };
+        for session in sessions {
+            sink(session);
         }
     }
 
@@ -557,6 +589,10 @@ impl InviteSessionManager {
         }
         // E1: 同步 StateStore
         self.sync_to_store(session);
+        drop(guard);
+        if session.status == InviteSessionStatus::Terminated {
+            self.notify_terminated(std::slice::from_ref(session));
+        }
     }
 
     pub async fn remove(&self, call_id: &str) -> Option<InviteSession> {
@@ -569,7 +605,12 @@ impl InviteSessionManager {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(call_id);
-        sessions.remove(call_id)
+        let removed = sessions.remove(call_id);
+        drop(sessions);
+        if let Some(session) = removed.as_ref() {
+            self.notify_terminated(std::slice::from_ref(session));
+        }
+        removed
     }
 
     /// 收到 200 OK 后回填对端 tag / 应答 SDP，并把会话置为 `Active`。
@@ -801,15 +842,19 @@ impl InviteSessionManager {
         let now = Utc::now();
         let mut guard = self.sessions.write().await;
         let mut removed = Vec::new();
+        let mut ended = Vec::new();
 
         guard.retain(|call_id, session| {
             let age = (now - session.last_activity).num_seconds();
             if age > max_age_secs && session.status == InviteSessionStatus::Terminated {
                 removed.push(call_id.clone());
+                ended.push(session.clone());
                 return false;
             }
             true
         });
+        drop(guard);
+        self.notify_terminated(&ended);
         let mut leases = self.leases.lock().unwrap_or_else(|e| e.into_inner());
         for call_id in &removed {
             leases.remove(call_id);
@@ -827,6 +872,7 @@ impl InviteSessionManager {
 
     pub async fn update_status(&self, call_id: &str, status: InviteSessionStatus) {
         let mut guard = self.sessions.write().await;
+        let mut ended = None;
         if let Some(session) = guard.get_mut(call_id) {
             if session.status == InviteSessionStatus::Terminated {
                 return;
@@ -837,10 +883,15 @@ impl InviteSessionManager {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(call_id);
+                ended = Some(session.clone());
             }
             session.last_activity = Utc::now();
             // E1: 同步 StateStore
             self.sync_to_store(session);
+        }
+        drop(guard);
+        if let Some(session) = ended.as_ref() {
+            self.notify_terminated(std::slice::from_ref(session));
         }
     }
 

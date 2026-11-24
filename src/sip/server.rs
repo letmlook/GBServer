@@ -557,6 +557,16 @@ impl Drop for PendingDropGuard<'_> {
     }
 }
 
+/// 回放 INVITE 的对话标识。它先于开端口、发 INVITE 这些对外副作用生成，
+/// 恢复日志因此可以写在它们之前。
+pub struct PreparedPlaybackInvite {
+    pub call_id: String,
+    pub local_tag: String,
+    pub device_addr: SocketAddr,
+    /// INVITE 的 `y=` 所用的回放 SSRC；登记对话时转交会话持有。
+    pub ssrc: crate::sip::gb28181::ssrc::SsrcLease,
+}
+
 /// Cleanup owned SIP state if an outbound INVITE future is dropped mid-flight.
 struct OutboundInviteGuard {
     call_id: String,
@@ -711,9 +721,8 @@ pub struct SipServer {
     ws_state: Option<Arc<WsState>>,
     pending_invites: Arc<DashMap<String, oneshot::Sender<SipResponse>>>,
     ssrc_manager: Arc<SsrcManager>,
-    /// Retained for the server lifetime until durable recovery owns release.
-    restored_playback_ssrcs:
-        std::sync::Mutex<std::collections::HashMap<String, crate::sip::gb28181::ssrc::SsrcLease>>,
+    /// Quarantined playback SSRCs, released when their journal row is deleted.
+    restored_playback_ssrcs: RetainedPlaybackSsrcs,
     stream_reconnect_manager: Arc<StreamReconnectManager>,
     nat_helper: Arc<NatHelper>,
     cascade_registrar: Option<Arc<CascadeRegistrar>>,
@@ -735,6 +744,108 @@ pub struct SipServer {
     single_node_mode: bool,
 }
 
+type RetainedPlaybackSsrcs = std::sync::Arc<
+    std::sync::Mutex<std::collections::HashMap<String, crate::sip::gb28181::ssrc::SsrcLease>>,
+>;
+
+/// Delete the journal row of a playback dialog that is over, and release the
+/// SSRC quarantined for it. Returns false when the row is still needed: rows
+/// for established dialogs (`active` / `cleanup_pending`) go with the dialog,
+/// while a row whose dialog was never established is left to its start request
+/// or to the recovery loop, which delete it after local cleanup.
+async fn settle_playback_journal(
+    pool: &Pool,
+    retained: &RetainedPlaybackSsrcs,
+    stream_id: &str,
+) -> bool {
+    let settled = match crate::db::playback_recovery::get(pool, stream_id).await {
+        Ok(Some(record)) if matches!(record.state.as_str(), "active" | "cleanup_pending") => {
+            match crate::db::playback_recovery::delete(pool, stream_id).await {
+                Ok(()) => {
+                    tracing::info!(
+                        stream = %stream_id,
+                        call_id = %record.call_id,
+                        "回放对话已结束，恢复日志已删除"
+                    );
+                    true
+                }
+                Err(error) => {
+                    tracing::error!(%stream_id, "删除回放恢复日志失败，记录保留待恢复循环处理: {}", error);
+                    false
+                }
+            }
+        }
+        Ok(_) => false,
+        Err(error) => {
+            tracing::error!(%stream_id, "读取回放恢复日志失败: {}", error);
+            false
+        }
+    };
+    if settled {
+        retained
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(stream_id);
+    }
+    settled
+}
+
+/// Delete the journal row of a playback whose dialog was never established.
+/// Returns false when the row records an established dialog.
+async fn discard_unestablished_playback_journal(
+    pool: &Pool,
+    retained: &RetainedPlaybackSsrcs,
+    stream_id: &str,
+) -> bool {
+    match crate::db::playback_recovery::get(pool, stream_id).await {
+        Ok(Some(record)) if record.state == "inviting" => {
+            match crate::db::playback_recovery::delete(pool, stream_id).await {
+                Ok(()) => {
+                    retained
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(stream_id);
+                    true
+                }
+                Err(error) => {
+                    tracing::error!(%stream_id, "删除未建立对话的回放恢复日志失败: {}", error);
+                    false
+                }
+            }
+        }
+        Ok(Some(_)) => false,
+        Ok(None) => true,
+        Err(error) => {
+            tracing::error!(%stream_id, "读取回放恢复日志失败: {}", error);
+            false
+        }
+    }
+}
+
+/// 读取这条回放的日志行，并把它推进到对话当前的状态。
+///
+/// 对话已建立而日志还停在 `inviting`（收到 200 OK 之后、调用方被取消）时先推进
+/// 日志：接下来这次请求的 CSeq 才能落库。不属于这条对话的行视为没有。
+async fn load_playback_journal(
+    pool: &Pool,
+    stream_id: &str,
+    call_id: &str,
+    remote_tag: Option<&str>,
+) -> sqlx::Result<Option<crate::db::playback_recovery::RecoveryRecord>> {
+    let Some(record) = crate::db::playback_recovery::get(pool, stream_id).await? else {
+        return Ok(None);
+    };
+    if record.call_id != call_id {
+        return Ok(None);
+    }
+    if record.state == "inviting" {
+        if let Some(remote_tag) = remote_tag.filter(|tag| !tag.is_empty()) {
+            crate::db::playback_recovery::activate_dialog(pool, stream_id, remote_tag).await?;
+        }
+    }
+    Ok(Some(record))
+}
+
 impl SipServer {
     #[cfg(test)]
     pub(crate) fn test_playback_lease(
@@ -749,28 +860,42 @@ impl SipServer {
         &self.pool
     }
 
-    /// Quarantine journaled identifiers before the server accepts new calls.
-    /// If a record cannot be reserved, fail startup rather than silently reuse it.
+    /// Reserve every journaled playback SSRC before the server accepts new calls.
+    ///
+    /// A number that cannot be reserved (invalid, or two rows claiming the same
+    /// one) is logged and its row kept; the row is still cleaned up by recovery.
+    /// Failing startup here would turn one inconsistent row into an unbootable
+    /// service now that every playback has a row.
     pub async fn restore_playback_ssrcs(&mut self) -> Result<usize> {
         let records = crate::db::playback_recovery::list_retained(&self.pool).await?;
         let mut leases = std::collections::HashMap::with_capacity(records.len());
-        for record in records {
-            let lease = self
-                .ssrc_manager
-                .try_restore_lease(
-                    &record.ssrc,
-                    &record.device_id,
-                    &record.channel_id,
-                    "playback",
-                )
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "无法恢复回放 SSRC：流 {} 的编号 {} 无效或冲突",
-                        record.stream_id,
-                        record.ssrc
-                    )
-                })?;
-            leases.insert(record.stream_id, lease);
+        let mut conflicts = Vec::new();
+        for record in &records {
+            match self.ssrc_manager.try_restore_lease(
+                &record.ssrc,
+                &record.device_id,
+                &record.channel_id,
+                "playback",
+            ) {
+                Some(lease) => {
+                    leases.insert(record.stream_id.clone(), lease);
+                }
+                None => conflicts.push(record),
+            }
+        }
+        for record in &conflicts {
+            tracing::error!(
+                stream = %record.stream_id,
+                call_id = %record.call_id,
+                ssrc = %record.ssrc,
+                "回放 SSRC 无法预留（编号无效或与另一条记录相同）；该记录仍会按日志清理，编号保持隔离"
+            );
+        }
+        if !conflicts.is_empty() {
+            tracing::error!(
+                conflicts = conflicts.len(),
+                "待恢复回放日志中有无法预留的 SSRC，详见上方逐条记录"
+            );
         }
         let count = leases.len();
         *self
@@ -778,6 +903,183 @@ impl SipServer {
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = leases;
         Ok(count)
+    }
+
+    fn install_playback_journal_sink(&self) {
+        let pool = self.pool.clone();
+        let retained = self.restored_playback_ssrcs.clone();
+        self.invite_session_manager
+            .set_termination_sink(Arc::new(move |session| {
+                if session.stream_type != StreamType::Playback {
+                    return;
+                }
+                let Some(stream_id) = session.zlm_stream_id.clone() else {
+                    return;
+                };
+                let pool = pool.clone();
+                let retained = retained.clone();
+                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                    runtime.spawn(async move {
+                        settle_playback_journal(&pool, &retained, &stream_id).await;
+                    });
+                }
+            }));
+    }
+
+    /// Delete the journal row of a playback whose dialog was never established.
+    /// Returns false when the row records an established dialog.
+    pub(crate) async fn discard_unestablished_playback_journal(&self, stream_id: &str) -> bool {
+        let retained = self.restored_playback_ssrcs.clone();
+        discard_unestablished_playback_journal(&self.pool, &retained, stream_id).await
+    }
+
+    /// Delete the journal row of a playback dialog that is over, and release the
+    /// SSRC quarantined for it. Returns false when the row is still needed.
+    pub(crate) async fn settle_playback_journal(&self, stream_id: &str) -> bool {
+        settle_playback_journal(&self.pool, &self.restored_playback_ssrcs, stream_id).await
+    }
+
+    /// Advance a playback's journal to `active` and save what rebuilding the
+    /// dialog needs. Called on the 200 OK path and again by the cleanup guard
+    /// when the start was cancelled, so every step is safe to repeat.
+    pub(crate) async fn journal_playback_dialog(&self, call_id: &str, stream_id: &str) -> bool {
+        let Some(dialog) = self.invite_session_manager.get(call_id).await else {
+            return false;
+        };
+        let Some(remote_tag) = dialog.remote_tag.clone().filter(|tag| !tag.is_empty()) else {
+            return false;
+        };
+        let pool = self.database_pool();
+        match crate::db::playback_recovery::activate_dialog(pool, stream_id, &remote_tag).await {
+            Ok(true) => {
+                if let Err(error) =
+                    crate::db::playback_recovery::set_media_port(pool, stream_id, dialog.media_port)
+                        .await
+                {
+                    tracing::warn!(%call_id, %stream_id, "回填回放收流端口失败: {}", error);
+                }
+            }
+            Ok(false) => {}
+            Err(error) => {
+                tracing::error!(%call_id, %stream_id, "推进回放恢复日志失败，该对话重启后可能无法通知设备: {}", error);
+            }
+        }
+        if let Some(headers) = dialog.original_routing_headers.as_ref() {
+            if let Some(routing) = crate::sip::gb28181::recovery_routing::safe_routing(headers) {
+                match crate::db::playback_recovery::get_safe_routing(pool, stream_id).await {
+                    Ok(None) => {
+                        if let Err(error) = crate::db::playback_recovery::insert_safe_routing(
+                            pool, stream_id, &routing,
+                        )
+                        .await
+                        {
+                            tracing::error!(%call_id, %stream_id, "持久化回放路由信息失败: {}", error);
+                        }
+                    }
+                    Ok(Some(_)) => {}
+                    Err(error) => {
+                        tracing::warn!(%call_id, %stream_id, "读取回放路由信息失败: {}", error);
+                    }
+                }
+            } else {
+                tracing::warn!(%call_id, %stream_id, "回放路由包含不支持或不安全的字段，未保存路由信息");
+            }
+        }
+        if let (Some(peer), Some(transport)) = (
+            dialog.actual_signaling_peer,
+            dialog.signaling_transport.as_ref(),
+        ) {
+            match crate::db::playback_recovery::get_observed_route(pool, stream_id).await {
+                Ok(None) => {
+                    let route = crate::db::playback_recovery::ObservedRoute {
+                        stream_id: stream_id.to_string(),
+                        peer_addr: peer.to_string(),
+                        transport: transport.clone(),
+                    };
+                    if let Err(error) =
+                        crate::db::playback_recovery::insert_observed_route(pool, &route).await
+                    {
+                        tracing::error!(%call_id, %stream_id, "持久化回放实际信令路由失败: {}", error);
+                    }
+                    if let Err(error) = crate::db::playback_recovery::record_route(
+                        pool,
+                        stream_id,
+                        &route.peer_addr,
+                        &route.transport,
+                    )
+                    .await
+                    {
+                        tracing::warn!(%call_id, %stream_id, "回填回放信令路由失败: {}", error);
+                    }
+                }
+                Ok(Some(_)) => {}
+                Err(error) => {
+                    tracing::warn!(%call_id, %stream_id, "读取回放实际信令路由失败: {}", error);
+                }
+            }
+        }
+        if let (Some(from_header), Some(to_header), Some(request_uri)) = (
+            self.session_manager()
+                .get(call_id)
+                .await
+                .and_then(|ctx| ctx.from_header),
+            dialog.original_to_header.clone(),
+            dialog.original_request_uri.clone(),
+        ) {
+            match crate::db::playback_recovery::get_dialog_address(pool, stream_id).await {
+                Ok(None) => {
+                    let address = crate::db::playback_recovery::DialogAddress {
+                        stream_id: stream_id.to_string(),
+                        request_uri,
+                        from_header,
+                        to_header,
+                    };
+                    if let Err(error) =
+                        crate::db::playback_recovery::insert_dialog_address(pool, &address).await
+                    {
+                        tracing::error!(%call_id, %stream_id, "持久化回放对话地址失败: {}", error);
+                    }
+                }
+                Ok(Some(_)) => {}
+                Err(error) => {
+                    tracing::warn!(%call_id, %stream_id, "读取回放对话地址失败: {}", error);
+                }
+            }
+        }
+        matches!(
+            crate::db::playback_recovery::get(pool, stream_id).await,
+            Ok(Some(record)) if matches!(record.state.as_str(), "active" | "cleanup_pending")
+        )
+    }
+
+    /// Register a dialog rebuilt from the journal after a restart. The SSRC
+    /// quarantined for its row, when there is one, becomes owned by the dialog.
+    pub(crate) async fn register_restored_playback(&self, mut session: InviteSession) -> String {
+        let lease = self
+            .restored_playback_ssrcs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&session.zlm_stream_id.clone().unwrap_or_default());
+        session.recovered = true;
+        match lease {
+            Some(lease) => {
+                self.invite_session_manager
+                    .create_owned(session, lease)
+                    .await
+            }
+            None => self.invite_session_manager.create(session).await,
+        }
+    }
+
+    pub(crate) fn release_retained_playback_ssrc(&self, stream_id: &str) {
+        self.restored_playback_ssrcs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(stream_id);
+    }
+
+    pub(crate) fn is_single_node_mode(&self) -> bool {
+        self.single_node_mode
     }
 
     /// Keep a failed dialog's actual lease until a future recovery resolves it.
@@ -829,7 +1131,7 @@ impl SipServer {
         let pending_request_manager = Arc::new(PendingRequestManager::new());
         let catalog_sync_manager = Arc::new(CatalogSyncManager::new(pool.clone()));
 
-        Self {
+        let server = Self {
             config: Arc::new(config),
             device_manager: Arc::new(DeviceManager::new()),
             session_manager: Arc::new(SessionManager::new()),
@@ -850,7 +1152,9 @@ impl SipServer {
             ws_state: None,
             pending_invites: Arc::new(DashMap::new()),
             ssrc_manager,
-            restored_playback_ssrcs: std::sync::Mutex::new(std::collections::HashMap::new()),
+            restored_playback_ssrcs: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
             stream_reconnect_manager: Arc::new(stream_reconnect),
             nat_helper,
             cascade_registrar: None,
@@ -866,7 +1170,9 @@ impl SipServer {
             // SQLite 设备数量上限（PG/MySQL 后端忽略）
             sqlite_max_devices,
             single_node_mode: false,
-        }
+        };
+        server.install_playback_journal_sink();
+        server
     }
 
     /// Phase 2 R6: 暴露 subscription_lifecycle 引用供后台续订循环使用
@@ -7226,48 +7532,82 @@ f=v/1/96/1/2/1/1/0
     }
 
     /// Caller holds playback_control_send_lock across reservation and send.
+    ///
+    /// 每条回放都有日志行，所以对话内请求（INFO / BYE）的序号都先落库再发送，
+    /// 重启后重建的对话才能从设备见过的最大序号之后继续。日志不可用时，
+    /// 重建的对话拒绝发送（它的序号基准只存在于日志），新对话沿用进程内序号。
     async fn reserve_durable_playback_cseq(
         &self,
         session: &InviteSession,
     ) -> Result<(InviteSession, u32)> {
-        let (mut current, reserved) = self
+        let (current, reserved) = self
             .invite_session_manager
             .reserve_playback_cseq(&session.call_id, &session.device_id, &session.channel_id)
             .await
             .ok_or_else(|| anyhow::anyhow!("回放 SIP 对话已结束或 CSeq 已耗尽"))?;
-        let Some(stream_id) = current.zlm_stream_id.as_deref() else {
+        let Some(stream_id) = current.zlm_stream_id.clone() else {
             return Ok((current, reserved));
         };
-        let retained = self
-            .restored_playback_ssrcs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains_key(stream_id);
-        if !retained {
+        let recovered = current.recovered;
+        let record = match load_playback_journal(
+            &self.pool,
+            &stream_id,
+            &current.call_id,
+            current.remote_tag.as_deref(),
+        )
+        .await
+        {
+            Ok(record) => record,
+            Err(error) => {
+                if recovered {
+                    return Err(anyhow::anyhow!(
+                        "回放恢复日志不可用，不能为重建的对话发送 SIP 命令: {}",
+                        error
+                    ));
+                }
+                tracing::warn!(%stream_id, "回放恢复日志不可用，沿用进程内 CSeq: {}", error);
+                return Ok((current, reserved));
+            }
+        };
+        let Some(record) = record.filter(|record| record.call_id == current.call_id) else {
             return Ok((current, reserved));
-        }
-        let record = crate::db::playback_recovery::get(&self.pool, stream_id)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("待恢复回放日志不可用，不能发送 SIP 命令"))?;
-        if record.call_id != current.call_id
-            || record.device_id != current.device_id
-            || record.channel_id != current.channel_id
-            || record.local_tag != current.local_tag
-            || record.remote_tag != current.remote_tag
-            || current.ssrc.as_deref() != Some(record.ssrc.as_str())
+        };
+        if recovered
+            && (record.device_id != current.device_id
+                || record.channel_id != current.channel_id
+                || record.local_tag != current.local_tag
+                || record.remote_tag != current.remote_tag
+                || current.ssrc.as_deref() != Some(record.ssrc.as_str()))
         {
             return Err(anyhow::anyhow!("待恢复回放日志与 SIP 对话不匹配"));
         }
-        let persisted = crate::db::playback_recovery::reserve_cseq_at_least(
+        let persisted = match crate::db::playback_recovery::reserve_cseq_at_least(
             &self.pool,
-            stream_id,
+            &stream_id,
             Some(&current.call_id),
             i64::from(reserved),
         )
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("待恢复回放日志状态无效或 CSeq 已耗尽"))?;
-        let persisted = u32::try_from(persisted)?;
-        current = self
+        .await
+        {
+            Ok(Some(persisted)) => u32::try_from(persisted)?,
+            Ok(None) => {
+                if recovered {
+                    return Err(anyhow::anyhow!("待恢复回放日志状态无效或 CSeq 已耗尽"));
+                }
+                return Ok((current, reserved));
+            }
+            Err(error) => {
+                if recovered {
+                    return Err(anyhow::anyhow!(
+                        "回放恢复日志不可用，不能为重建的对话发送 SIP 命令: {}",
+                        error
+                    ));
+                }
+                tracing::warn!(%stream_id, "回放恢复日志不可用，沿用进程内 CSeq: {}", error);
+                return Ok((current, reserved));
+            }
+        };
+        let current = self
             .invite_session_manager
             .advance_playback_cseq(&current.call_id, reserved, persisted)
             .await
@@ -8421,128 +8761,28 @@ f=v/1/96/1/2/1/1/0
         }
     }
 
-    /// 发送回放 INVITE。
-    ///
-    /// `media_port` 必须是**已由 ZLM `open_rtp_server` 分配好的收流端口**：
-    /// 国标要求 `m=video <port>` 告诉设备把 RTP 推到平台的哪个端口，
-    /// 此前固定传 0（`m=video 0` 在 SDP 里表示该媒体流被禁用），
-    /// 设备无处可推，回放不可能建立。
-    pub async fn send_playback_invite(
+    /// Identity of an outbound playback dialog, created before any externally
+    /// visible side effect so the recovery journal can be written first.
+    pub async fn prepare_playback_invite(
         &self,
         device_id: &str,
         channel_id: &str,
-        start_time: &str,
-        end_time: &str,
-        media_port: u16,
-    ) -> Result<()> {
+    ) -> Result<PreparedPlaybackInvite> {
         let device_addr = self
             .device_manager
             .get_address(device_id)
             .await
             .ok_or_else(|| anyhow::anyhow!("Device {} not registered", device_id))?;
-
-        let call_id = new_playback_call_id(device_id);
-        let branch = generate_branch();
-        let cseq = cseq_header(1, "INVITE");
-        let from_tag = generate_tag();
-
-        let via = format!(
-            "SIP/2.0/UDP {}:{};branch={};rport",
-            self.config.ip, self.config.port, branch
-        );
-        let from = format!(
-            "<sip:{}@{}:{}>;tag={}",
-            self.config.device_id, self.config.ip, self.config.port, from_tag
-        );
-        let to = format!(
-            "<sip:{}@{}:{}>",
-            channel_id,
-            device_addr.ip(),
-            device_addr.port()
-        );
-        let contact = format!(
-            "<sip:{}@{}:{}>",
-            self.config.device_id, self.config.ip, self.config.port
-        );
-
-        let lease = self
+        let ssrc = self
             .ssrc_manager
             .try_lease(device_id, channel_id, "playback")
             .ok_or_else(|| anyhow::anyhow!("无法分配回放 SSRC"))?;
-        let ssrc = lease.ssrc().to_string();
-        let sdp = build_playback_sdp(
-            &self.config.ip,
-            media_port,
-            start_time,
-            end_time,
-            Some(&ssrc),
-        );
-        // Subject：`<通道编码>:<SSRC>,<本级编码>:0`
-        let subject = build_device_invite_subject(channel_id, &ssrc, &self.config.device_id);
-
-        let headers: Vec<(&str, &str)> = vec![
-            ("Via", &via),
-            ("From", &from),
-            ("To", &to),
-            ("Call-ID", &call_id),
-            ("CSeq", &cseq),
-            ("Contact", &contact),
-            ("Max-Forwards", "70"),
-            ("User-Agent", crate::sip::USER_AGENT),
-            ("Subject", &subject),
-            ("Content-Type", "application/sdp"),
-        ];
-
-        let uri = format!(
-            "sip:{}@{}:{}",
-            channel_id,
-            device_addr.ip(),
-            device_addr.port()
-        );
-        let message = Parser::generate_request("INVITE", &uri, &headers, Some(&sdp));
-
-        // 保存 INVITE 上下文,handle_response 收到 200 OK 时发 ACK。
-        // 设备 ack 后无 ACK 不推流 —— GB28181 三次握手必须完整。
-        //
-        // 必须先 `create` 带上真实的 device/channel：`set_invite_context`
-        // 在会话不存在时会用空字符串占位建条目，而 ACK 的 Request-URI
-        // 用的是 `invite_ctx.channel_id` —— 占位为空会发出 `sip:@ip:port`
-        // 这种畸形 URI，设备对不上对话自然不推流。
-        self.session_manager
-            .create(&call_id, device_id, channel_id, "Playback")
-            .await;
-        self.session_manager
-            .set_invite_context(&call_id, from.clone(), 1, device_addr)
-            .await;
-        self.register_outbound_invite(
-            &call_id,
-            device_id,
-            channel_id,
-            crate::sip::gb28181::invite_session::StreamType::Playback,
+        Ok(PreparedPlaybackInvite {
+            call_id: new_playback_call_id(device_id),
+            local_tag: generate_tag(),
             device_addr,
-            &from_tag,
-            1,
-            media_port,
-            Some(ssrc.as_str()),
-            Some(lease),
-        )
-        .await;
-        if let Err(error) = self.send_request_to(device_addr, &message).await {
-            self.session_manager.remove(&call_id).await;
-            self.invite_session_manager.remove(&call_id).await;
-            return Err(error);
-        }
-        tracing::info!(
-            "Sent PLAYBACK INVITE to device {} channel {} [{}-{}] at {}",
-            device_id,
-            channel_id,
-            start_time,
-            end_time,
-            device_addr
-        );
-        // 注：socket 读锁在此作用域结束自动释放，不需手动 drop(&socket)。
-
-        Ok(())
+            ssrc,
+        })
     }
 
     /// Phase 3.2: 发送 Playback INVITE 并等 SIP 200 OK + ZLM 媒体到达
@@ -8555,8 +8795,10 @@ f=v/1/96/1/2/1/1/0
     /// 5. 成功：返回 (call_id, zlm_stream_id)
     ///
     /// 失败/超时：清理 RTP server + media_waiter
+    #[allow(clippy::too_many_arguments)]
     pub async fn send_playback_invite_and_wait(
         &self,
+        prepared: PreparedPlaybackInvite,
         device_id: &str,
         channel_id: &str,
         start_time: &str,
@@ -8565,18 +8807,12 @@ f=v/1/96/1/2/1/1/0
         media_port: u16,
         timeout_secs: u64,
     ) -> Result<(String, String)> {
-        let call_id = new_playback_call_id(device_id);
-
-        let device_addr = self
-            .device_manager
-            .get_address(device_id)
-            .await
-            .ok_or_else(|| anyhow::anyhow!("Device {} not registered", device_id))?;
-
-        let lease = self
-            .ssrc_manager
-            .try_lease(device_id, channel_id, "playback")
-            .ok_or_else(|| anyhow::anyhow!("无法分配回放 SSRC"))?;
+        let PreparedPlaybackInvite {
+            call_id,
+            local_tag: from_tag,
+            device_addr,
+            ssrc: lease,
+        } = prepared;
 
         let mut cleanup = OutboundInviteGuard {
             call_id: call_id.clone(),
@@ -8603,10 +8839,8 @@ f=v/1/96/1/2/1/1/0
             // "1" + id9 + "0"，且算出来后并没有写进 SDP 的 y=
             // （y= 一直是硬编码的 0100000001）。
             let ssrc = lease.ssrc().to_string();
-            // 本地 tag 必须留存：BYE 的 From 头要与 INVITE 完全一致
-            // （此前这里 `generate_tag()` 随用随弃，BYE 只能另生成一个
-            // 新 tag，设备匹配不到对话 → 481）。
-            let from_tag = generate_tag();
+            // 本地 tag 已在 `prepare_playback_invite` 生成并写入恢复日志：
+            // BYE 的 From 头必须与 INVITE 完全一致，重启后重建的对话也用它。
 
             let via = format!(
                 "SIP/2.0/UDP {}:{};branch={};rport",
@@ -8736,6 +8970,10 @@ f=v/1/96/1/2/1/1/0
             return Err(error);
         }
 
+        // 对话已建立：把日志推进到 active 并保存重建所需的地址与路由。
+        // 必须赶在等待媒体之前 —— 进程若在此后被终止，重启后的清理全靠这一行。
+        self.journal_playback_dialog(&call_id, zlm_stream_id).await;
+
         // 3. 等 ZLM media waiter 触发（ZLM hook on_stream_changed 会 resolve）
         let result = match tokio::time::timeout(Duration::from_secs(timeout_secs), media_rx).await {
             Ok(Ok(MediaWaitResult::MediaReady {
@@ -8759,11 +8997,26 @@ f=v/1/96/1/2/1/1/0
         };
         if result.is_err() {
             self.media_waiter_manager().cancel_by_call_id(&call_id);
-            if let Err(error) = self.send_session_bye_by_call_id(&call_id).await {
-                tracing::warn!(%call_id, "回放媒体失败后发送 BYE 失败: {error}");
+            match self.send_session_bye_by_call_id(&call_id).await {
+                Ok(_) => {
+                    self.session_manager.remove(&call_id).await;
+                    self.invite_session_manager.remove(&call_id).await;
+                }
+                Err(error) => {
+                    // BYE 没发出去，设备侧的对话还在。保留会话与恢复日志（标为待清理），
+                    // 让恢复列表能按原 Call-ID 重试；删掉会话就再没有途径结束这个对话。
+                    tracing::warn!(%call_id, "回放媒体失败后发送 BYE 失败，保留对话待重试: {error}");
+                    self.journal_playback_dialog(&call_id, zlm_stream_id).await;
+                    if let Err(error) = crate::db::playback_recovery::mark_cleanup_pending(
+                        &self.pool,
+                        zlm_stream_id,
+                    )
+                    .await
+                    {
+                        tracing::error!(%call_id, "标记回放待清理失败: {}", error);
+                    }
+                }
             }
-            self.session_manager.remove(&call_id).await;
-            self.invite_session_manager.remove(&call_id).await;
         }
         cleanup.armed = false;
         result
@@ -11461,8 +11714,13 @@ mod dialog_tag_tests {
         server.device_manager.register("tcp-device", address).await;
         let worker = server.clone();
         let task = tokio::spawn(async move {
+            let prepared = worker
+                .prepare_playback_invite("tcp-device", "channel")
+                .await
+                .unwrap();
             worker
                 .send_playback_invite_and_wait(
+                    prepared,
                     "tcp-device",
                     "channel",
                     "2026-01-01T00:00:00",
@@ -11519,9 +11777,6 @@ mod dialog_tag_tests {
         let ssrc = old.ssrc().to_string();
         drop(old);
         let record = crate::db::playback_recovery::RecoveryRecord {
-            media_port: None,
-            created_at: None,
-            updated_at: None,
             stream_id: "restore-stream".into(),
             call_id: "restore-call".into(),
             device_id: "device".into(),
@@ -11535,6 +11790,9 @@ mod dialog_tag_tests {
             app: "rtp".into(),
             state: "cleanup_pending".into(),
             last_cseq: 1,
+            media_port: None,
+            created_at: None,
+            updated_at: None,
         };
         crate::db::playback_recovery::insert(&state.pool, &record)
             .await
@@ -11552,7 +11810,7 @@ mod dialog_tag_tests {
     }
 
     #[tokio::test]
-    async fn startup_rejects_colliding_journaled_ssrcs() {
+    async fn startup_quarantines_a_colliding_journaled_ssrc_without_failing() {
         let state = crate::test_support::app_state().await;
         crate::db::playback_recovery::ensure_table(&state.pool)
             .await
@@ -11566,9 +11824,6 @@ mod dialog_tag_tests {
         drop(old);
         for id in ["one", "two"] {
             let record = crate::db::playback_recovery::RecoveryRecord {
-                media_port: None,
-                created_at: None,
-                updated_at: None,
                 stream_id: id.into(),
                 call_id: id.into(),
                 device_id: "device".into(),
@@ -11582,13 +11837,22 @@ mod dialog_tag_tests {
                 app: "rtp".into(),
                 state: "cleanup_pending".into(),
                 last_cseq: 1,
+                media_port: None,
+                created_at: None,
+                updated_at: None,
             };
             crate::db::playback_recovery::insert(&state.pool, &record)
                 .await
                 .unwrap();
         }
-        assert!(server.restore_playback_ssrcs().await.is_err());
-        assert_eq!(server.ssrc_manager.active_count(), 0);
+        // 冲突不能让服务起不来：编号仍被隔离一次，两行都留给恢复循环去清理。
+        assert_eq!(server.restore_playback_ssrcs().await.unwrap(), 1);
+        assert_eq!(server.ssrc_manager.active_count(), 1);
+        let fresh = server
+            .ssrc_manager
+            .try_lease("other", "channel", "playback")
+            .unwrap();
+        assert_ne!(fresh.ssrc(), ssrc);
     }
 
     #[tokio::test]
@@ -11608,8 +11872,13 @@ mod dialog_tag_tests {
             .await;
         let worker = server.clone();
         let task = tokio::spawn(async move {
+            let prepared = worker
+                .prepare_playback_invite("device", "channel")
+                .await
+                .unwrap();
             worker
                 .send_playback_invite_and_wait(
+                    prepared,
                     "device",
                     "channel",
                     "2026-01-01T00:00:00",
@@ -11696,8 +11965,13 @@ mod dialog_tag_tests {
             .await;
         let worker = server.clone();
         let task = tokio::spawn(async move {
+            let prepared = worker
+                .prepare_playback_invite("device", "channel")
+                .await
+                .unwrap();
             worker
                 .send_playback_invite_and_wait(
+                    prepared,
                     "device",
                     "channel",
                     "2026-01-01T00:00:00",
@@ -12314,6 +12588,93 @@ mod dialog_tag_tests {
                 .call_id,
             "play_new"
         );
+    }
+
+    /// 设备主动结束对话后，这条回放的日志行必须跟着删除；否则它会在下次重启时
+    /// 被当成未结束的回放，一直占着 SSRC 并出现在恢复列表里。
+    #[tokio::test]
+    async fn device_bye_ends_the_playback_journal_row() {
+        let state = crate::test_support::app_state().await;
+        crate::db::playback_recovery::ensure_table(&state.pool)
+            .await
+            .unwrap();
+        let server = SipServer::new(SipConfig::default(), state.pool.clone(), None);
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let lease = server
+            .ssrc_manager
+            .try_lease("device", "channel", "playback")
+            .unwrap();
+        let ssrc = lease.ssrc().to_string();
+        let mut session = InviteSession::new(
+            "playback-call",
+            "device",
+            "channel",
+            StreamType::Playback,
+            peer.local_addr().unwrap(),
+        );
+        session.set_zlm_stream("playback-stream", "rtp");
+        session.status = InviteSessionStatus::Active;
+        session.set_local_dialog("local", 1);
+        session.set_remote_tag("remote");
+        session.ssrc = Some(ssrc.clone());
+        server
+            .invite_session_manager
+            .create_owned(session, lease)
+            .await;
+        crate::db::playback_recovery::insert(
+            &state.pool,
+            &crate::db::playback_recovery::RecoveryRecord {
+                stream_id: "playback-stream".into(),
+                call_id: "playback-call".into(),
+                device_id: "device".into(),
+                channel_id: "channel".into(),
+                ssrc: ssrc.clone(),
+                peer_addr: peer.local_addr().unwrap().to_string(),
+                transport: "udp".into(),
+                local_tag: Some("local".into()),
+                remote_tag: Some("remote".into()),
+                media_server_id: "zlm".into(),
+                app: "rtp".into(),
+                state: "active".into(),
+                last_cseq: 1,
+                media_port: None,
+                created_at: None,
+                updated_at: None,
+            },
+        )
+        .await
+        .unwrap();
+        let raw = format!("BYE sip:platform@127.0.0.1 SIP/2.0\r\nVia: SIP/2.0/UDP {};branch=z9hG4bKbye;rport\r\nFrom: <sip:device@localhost>;tag=remote\r\nTo: <sip:platform@localhost>;tag=local\r\nCall-ID: playback-call\r\nCSeq: 1 BYE\r\nContent-Length: 0\r\n\r\n", peer.local_addr().unwrap());
+        let SipMessage::Request(req) = Parser::parse(raw.as_bytes()).unwrap() else {
+            panic!("expected request")
+        };
+        SipServer::handle_bye(
+            req,
+            &server.session_manager,
+            &server.invite_session_manager,
+            &server.talk_manager,
+            &server.zlm_client,
+            &socket,
+            peer.local_addr().unwrap(),
+            &server.send_rtp_manager,
+        )
+        .await
+        .unwrap();
+        // 日志行由会话结束时的回调异步收尾。
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while crate::db::playback_recovery::get(&state.pool, "playback-stream")
+                .await
+                .unwrap()
+                .is_some()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("设备结束对话后日志行应被删除");
+        // 对话结束，SSRC 不再被占住。
+        assert!(server.ssrc_manager.get(&ssrc).is_none());
     }
 }
 

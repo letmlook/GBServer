@@ -17,6 +17,7 @@ pub mod metrics;
 pub mod middleware;
 pub mod openapi;
 pub mod pagination;
+pub mod playback_recovery;
 pub mod response;
 pub mod router;
 pub mod rpc;
@@ -1238,6 +1239,12 @@ pub async fn run(cfg: AppConfig) -> anyhow::Result<()> {
     // Defer the SIP server run() spawn until AFTER the cascade registrar
     // is wired up, so the run() task is the second Arc clone (and after
     // cascade init, no other mutators run on the SipServer).
+
+    // ---- 回放跨进程恢复 ----
+    // 每条回放起流前都写一行恢复日志、结束时删除。进程被终止会留下没删的行：
+    // 启动即把上个进程遗留的回放收尾（关收流端口、重建对话去通知设备），之后
+    // 周期性地处理没处理完的行。
+    tokio::spawn(playback_recovery::run(state.clone()));
 
     // ---- 拉流代理的 `pulling` 状态对账（启动一次） ----
     // `pulling` 是**运行期状态**，但库里是持久化的：后端重启（或 ZLM 重启）后
