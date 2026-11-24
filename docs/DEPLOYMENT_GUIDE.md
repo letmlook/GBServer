@@ -74,28 +74,27 @@ GBSERVER__DATABASE__URL="postgres://user:pass@host:5432/gbserver" ./target/relea
 
 ### 1.3 初始化数据库
 
-> **三个后端都支持首次启动自动建表** —— 启动时若发现核心表缺失，会按运行期方言
-> 重放对应方言的初始化脚本（`src/lib.rs` 的 `schema_sql(dialect)` +
-> `ensure_missing_tables`），只重放 `CREATE TABLE` / `CREATE INDEX`
-> （脚本里的 `drop table` 与 `INSERT` 种子数据不会重放，避免清库与重复播种）。
-> 下面手动执行初始化 SQL 的步骤**变成可选** —— 仅在需要预置种子数据、
-> 或希望由 DBA 掌控建表时机时使用。
+> **三个后端都支持首次启动自动建表**（SQLite 一直可用；PostgreSQL / MySQL 自 2026-11-25 起，
+> 此前在空库上建表不完整、后端启动即退出，见 [`OPEN_ISSUES.md`](OPEN_ISSUES.md) 的 B48）。
+> 启动时若发现核心表（`gb_device`、`gb_log`）缺失，就按当前方言重放 `database/init-*.sql`，
+> 由 `src/db/schema_init.rs` 执行。规则是**幂等、不删数据**：
 >
-> ⚠️ **2026-11-24 实测更正**：只有 SQLite 的首次启动自动建表可用。**PostgreSQL / MySQL
-> 在空库上自动建表不完整**：后端打印「初始化完成」后随即退出，报
-> `gb_device_channel` 不存在（见 [`OPEN_ISSUES.md`](OPEN_ISSUES.md) 的 B48）。这两种库
-> 请先执行下面的手工导入步骤，再启动后端。Compose 把初始化脚本挂进了
-> `/docker-entrypoint-initdb.d/`，首次初始化数据目录时由镜像导入，不受影响。
+> - 重放 `CREATE TABLE` / `CREATE INDEX`（对象已存在视为正常），`COMMENT ON` 尽力而为；
+> - `INSERT` 种子（管理员 `admin` 与其角色）**只写进空表**，不会重复播种；
+> - `drop table`、`ALTER TABLE`、`SET` **不重放**；
+> - 语句出错会让启动失败并指出是哪一条；排除原因后重启会接着补齐。
+>
+> 自动初始化出的库与手工导入脚本的结果一致（PostgreSQL 含注释、MySQL 都做过结构比对）。
+> 下面手工导入的步骤变成可选，只在希望由 DBA 掌控建表时机时使用。被旧版本弄成半成品的库
+> （启动失败后只留下 6 张表）不需要删掉重建，升级后重启即可补齐。
 
 ```bash
-# SQLite：首次启动自动建表（执行 init-sqlite-2.7.4.sql）
+# 三种库都可以直接启动：首次启动时自动建表并播种管理员账号
 cargo run --release
 
-# PostgreSQL（手动建表，可选；也可以直接让后端启动时自动建）
+# 或者手工导入（可选；PostgreSQL / MySQL）
 createdb gbserver
 psql -U postgres -d gbserver -f database/init-postgresql-2.7.4.sql
-
-# MySQL（手动建表，可选；也可以直接让后端启动时自动建）
 mysql -uroot -p -e "CREATE DATABASE gbserver DEFAULT CHARACTER SET utf8mb4;"
 mysql -uroot -p gbserver < database/init-mysql-2.7.4.sql
 ```

@@ -69,7 +69,7 @@ This repository is the **GBServer** — a Rust-based GB/T 28181 video platform. 
 
 ### Startup flow (`src/lib.rs` → `run()`)
 
-1. Load config, create a SQLx pool, and ensure required tables. If the core `gb_device` table is missing, startup attempts to initialize the schema from `database/init-sqlite-2.7.4.sql`, `database/init-postgresql-2.7.4.sql`, or `database/init-mysql-2.7.4.sql` via `include_str!` based on the active feature.
+1. Load config, create a SQLx pool, and ensure required tables. If the core tables (`gb_device`, `gb_log`) are missing, startup initializes the schema from the matching `database/init-*.sql` (`include_str!`, chosen by the pool's runtime dialect). PostgreSQL / MySQL replay only what is safe to repeat — `CREATE TABLE / INDEX`, comments, seeds into empty tables, never `DROP` / `ALTER` — through `src/db/schema_init.rs`, and a failing statement fails startup.
 2. Create the SIP server when `sip.enabled` is true, wiring it to DB state and WebSocket state.
 3. Initialize configured ZLM clients, sync media-server rows into the DB, and start the ZLM health-check loop.
 4. Initialize optional Redis, playback/download managers, and shared `AppState`.

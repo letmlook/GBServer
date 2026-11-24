@@ -1,11 +1,16 @@
 # GBServer 遗留问题与进度（Open Issues）
 
 > 生成时间：2026-09-13（本地 08:3x）
-> **最近更新：2026-11-24（回放跨重启恢复，`v2.0`）**：B46 中「进程被杀后回放无记录、
+> **最近更新：2026-11-25（B48 修复，`v2.0`）**：全新 PostgreSQL / MySQL 空库上后端启动即退出的
+> 问题已修（`e7eec87`）：后端在两种空库上直接启动、冒烟通过，自动初始化出的库与手工导入
+> 脚本的库结构完全一致，证据见 [`STATUS.md`](STATUS.md)。x99 与目标部署未更新。
+>
+> **2026-11-24（回放跨重启恢复，`v2.0`）**：B46 中「进程被杀后回放无记录、
 > 收流端口残留、新旧回放复用同一 SSRC」一项已修并通过模拟环境验证，证据见
 > [`STATUS.md`](STATUS.md) 当日条目。B46 仍为 🟡：真机、TCP 信令对话、多节点、
 > 录像下载未覆盖。同轮登记 **B48**（全新 PostgreSQL / MySQL 空库上后端自动建表不完整、
-> 启动即退出）与 **C10**（`cargo fmt --check` 在 HEAD 上不过）。下一段是 2026-10-25 的记录。
+> 启动即退出，已于 2026-11-25 修复）与 **C10**（`cargo fmt --check` 在 HEAD 上不过，仍在）。
+> 再下一段是 2026-10-25 的记录。
 >
 > **上一轮更新：2026-10-25（第十一轮深度代码审查，HEAD `14292cf`）**
 > —— 本轮做了一次**深度代码审查**：聚焦**多方言运行期改造的爆炸半径**与
@@ -152,7 +157,7 @@ Via 分支提取只读取最上层，忽略引号内容中的分隔符，并拒�
 | B45 | 缺陷 | SQLite 注册容量检查成功后仍无条件返回 SIP 503，导致设备无法注册 | ✅ 已修，Mock 复验通过；真机待验 |
 | B46 | 缺陷 | 回放跨重启恢复已实现并通过模拟环境验证；TCP 信令对话的重试、多节点、录像下载与真机待完成 | 🟡 |
 | B47 | 部署安全 | x99 部署仍接受默认管理员口令，ZLM 管理接口使用公开的仓库密钥 | 🟠 |
-| B48 | 缺陷 | 全新 PostgreSQL / MySQL 空库上后端自动建表不完整并随即退出，与部署指南「支持首次启动自动建表」不符；需先手工导入初始化脚本 | 🟠 |
+| B48 | 缺陷 | 全新 PostgreSQL / MySQL 空库上后端自动建表不完整并随即退出 | ✅ 已修（2026-11-25）；PostgreSQL 16 / MySQL 8 空库直接启动、冒烟与结构比对通过；x99 未部署 |
 
 ---
 
@@ -2282,37 +2287,36 @@ Call-ID·Via·CSeq 任一不同则不命中 / 过期条目不得重发且被清�
 管理面网络访问；修改配置后应验证媒体播放和后端管理调用。生产网络的 HTTPS、
 证书和外网访问策略也尚未验收。
 
-### B48 🟠 全新 PostgreSQL / MySQL 空库上自动建表不完整，后端启动即退出
+### B48 ✅ 全新 PostgreSQL / MySQL 空库上自动建表不完整，后端启动即退出（2026-11-25 已修）
 
-2026-11-24 在一次性空库上实测（PostgreSQL 16.15、MySQL 8）：后端打印
-`Schema tables not found, initializing from SQL script...` 和 `Schema initialization complete`
-之后立即退出——PostgreSQL 报 `relation "gb_device_channel" does not exist`，MySQL 报
-`1146 (42S02): Table '...gb_device_channel' doesn't exist`——库里只留下启动早期由
-`ensure_table` 建的 6 张表（审计日志、目录区域、JT 路线与区域、位置历史）。
-PostgreSQL 上用修复 B46 之前的二进制（`11b63ae`）复现，结果相同，属既有缺陷；
-MySQL 分支是同一段筛选逻辑，用本轮二进制实测现象相同。
-[`DEPLOYMENT_GUIDE.md`](DEPLOYMENT_GUIDE.md) 1.3 写的是「三个后端都支持首次启动自动建表」、
-手工导入为可选步骤，与实测不符。此前没有暴露，是因为各条部署与冒烟路径都先导入了
-初始化脚本，而 `cargo test` 只跑 SQLite。
+**现象**（2026-11-24 实测）：在全新空库上，后端打印 `Schema tables not found, initializing from
+SQL script...` 和 `Schema initialization complete` 之后立即退出——PostgreSQL 报
+`relation "gb_device_channel" does not exist`，MySQL 报 `1146 (42S02): Table '...gb_device_channel'
+doesn't exist`——库里只剩启动早期建的 6 张表。用修复 B46 之前的二进制（`11b63ae`）复现，结果相同。
 
-**根因**（`src/lib.rs::init_db_tables`，PostgreSQL / MySQL 分支）：
+**根因**：`src/lib.rs::init_db_tables` 的 PostgreSQL / MySQL 分支自己解析脚本：语句筛选区分大小写
+（脚本大多是小写），以注释开头的片段整段跳过，执行错误被 `let _ =` 吞掉。PostgreSQL 脚本 32 条
+`CREATE TABLE` 只送出 4 条。SQLite 分支是另一条路径，所以 SQLite 的首启一直正常。
 
-1. 语句筛选区分大小写（`stmt.starts_with("CREATE")` 等），而两份初始化脚本的语句
-   大多是小写。按启动时的筛选逻辑逐条模拟：PostgreSQL 脚本 32 条 `CREATE TABLE` 只送出
-   4 条，24 条因小写、4 条因以注释行开头被跳过；MySQL 脚本 32 条只送出 2 条。
-2. 以注释行开头的片段被整段跳过。
-3. 执行错误被 `let _ =` 吞掉，所以仍然打印「初始化完成」。
+**修法**（`e7eec87`）：解析与重放收到 `src/db/schema_init.rs` 一处，每次启动都跑的
+`ensure_missing_tables` 也改用它，不再各写一份。规则与那段代码的既定策略一致，整套重放幂等、不删数据：
 
-SQLite 分支比较前先转成大写，所以 SQLite 的首次启动自动建表正常。
+* 重放 `CREATE TABLE` / `CREATE INDEX`；对象已存在视为正常，其余错误让启动失败并指出是哪一条。
+* `COMMENT ON` 尽力而为；列级迁移跑完后再写一遍，脚本里靠 `ALTER` 才加上的列也能带上注释。
+* `INSERT` 种子（管理员与其角色）只写进**空表**。目标表名按 SQL 规则解析，不是普通标识符或
+  解析不出来就拒绝执行。
+* `DROP` / `ALTER` / `SET` / `DO` 不重放。
+* 触发条件从「`gb_device` 缺失」改成「`gb_device` 或 `gb_log` 缺失」：初始化中途失败的库，
+  下次启动会接着补齐；被旧版本弄成半成品的库不需要删掉重建。
+* SQLite 的首启路径没有改动。
 
-**影响**：按部署指南只建空库、不导脚本就启动 PostgreSQL / MySQL 后端会失败。
-**规避**：启动前手工导入 `database/init-postgresql-2.7.4.sql` /
-`database/init-mysql-2.7.4.sql`。Compose 把这两份脚本挂进了
-`/docker-entrypoint-initdb.d/`，首次初始化数据目录时由镜像导入。
+**证据**（详见 `STATUS.md` 2026-11-25）：后端二进制不导入脚本，直接在 PostgreSQL 16.15 / MySQL 8.4
+的空库上启动并登录，方言冒烟各 105 项通过；自动初始化出的库与手工导入脚本再启动的库结构完全一致；
+真实库用例 4 条、内存 SQLite 上的用例 15 条；变异 22 处全部变红。
 
-**修法（未做）**：筛选改为不区分大小写并跳过前导注释；语句执行失败要让启动失败而不是
-吞掉。修完必须在全新的 PostgreSQL / MySQL 库上启动后端并跑 `scripts/dialect_smoke.py`。
-本轮只在部署指南加了提示，没有改这段逻辑。
+**仍未覆盖**：x99 与目标部署未更新。脚本今后若加入函数体、`DO $$ … $$` 块或带反斜杠转义的字符串，
+「去掉注释后按 `;` 切分、字符串只认单引号」的做法需要扩展；当前三份脚本没有这些写法，
+契约测试会在解析结果与脚本对不上时报错。
 
 ### B46 🟡 SSRC 占用与回放生命周期
 
@@ -3048,3 +3052,4 @@ cd e2e && npx playwright test
 | 2026-10-25 | **更正上一条台账里不可复现的结论 + 堵住复发路径**：`9c7018f` 写了「`cargo fmt` 干净」，实测 `cargo fmt --check` 报 **2 处 diff**（`src/db/common_channel.rs` / `src/db/device.rs`）→ **该结论作废**，`4ffb5ea` 提交正文里同一句「`cargo fmt`：干净」一并作废。根因：转换器把三个方言分支合并成**一条超长单行 `.bind(...)` 链**（基线是三条短链）超出 rustfmt 行宽，而 `scripts/dialect-migrate/run.sh` 的最后一步**只打印**「接下来：cargo fmt」而**不执行** → 流水线每次都交出带格式违规的树。已由 `eda04f6` 修掉这 2 处，并把 `cargo fmt --check` 变成流水线**第 7 步门禁**（不合规即 exit 1），后续同一入口还会跑 `cargo check` + `cargo clippy`。**教训**：门禁数字必须**能被独立复现** —— 写「fmt 干净」用的判据必须是 `cargo fmt --check`（只读），而不是 `cargo fmt`（会重写文件、看不出"当时到底脏不脏"） |
 | 2026-10-25 | **多方言改造的连锁修复**：补跑 9 条 `#[ignore]` 真实库专项用例（真实 PG 16 / MySQL 8）→ **当场抓出 2 个真实缺陷**（`get_device_by_device_id` 的 `channel_count` 缺 PG 专有 `::INTEGER` → INT8 vs `Option<i32>`；`batch_insert_channels` 走了全局的占位符改写 → PG `syntax error at end of input`）。根因：改造前方言分支是**编译期** `#[cfg(feature=...)]`（永远正确），改成运行期后 505 处用了**进程级全局** `dialect::current()` 而非 **pool 自己的类型** —— 生产单库时等价，测试里直接构造 `Pool::Postgres(..)` 就走错分支。已全仓改为 `pool.dialect()` / `pool.sql(...)`（转换器 `fix_pool_dialect.py` + 编译器当 oracle），并新增第二条守门人 `dialect_branch_must_use_pool_dialect_not_process_global`（变异验证过：注入 1 处 → 精确报行号并变红）。**同时发现 CI 与容器构建都是坏的**：改造让 `--no-default-features --features <单个方言>` 必然编译失败，而 CI 的 `feature-matrix`、`justfile` 的 6 个 recipe、**Dockerfile 的 `GBSERVER_DB_FEATURE` 建参**用的正是这条命令 → CI 每次推送全红、镜像构建必失败。已重写 CI（`dialect` job：三驱动同编 + 守门人 + service container 上的真实库用例）、`justfile`、`Dockerfile`、两个 compose，并清理 10 个文件里的旧模型说法。详见 **B31** |
 | 2026-11-24 | **回放跨重启恢复**（B46 仍为 🟡）：回放起流前写恢复日志、200 OK 落库对话、会话终结删行、INFO/BYE 的 CSeq 落库预留；新增 `src/playback_recovery.rs`，启动时及每 30 秒收尾本进程没有会话的日志行（关收流端口并向节点确认、按日志重建对话发 BYE、删行并释放被隔离的 SSRC）。单节点模式自动处理；多节点只列出待管理员重试；TCP 对话等设备重新注册。`/api/common/channel/playback` 改走同一起流路径。提交 `2a13179` / `e6bd46a` / `fcd8664` / `4e4290b`。全量测试 1118 通过 / 0 失败 / 24 忽略；真实库专项 19 通过；隔离三方言冒烟各 105 项通过、0 失败；真实 ZLM + SIP 模拟器的杀进程重启验收在 SQLite 与 PostgreSQL 上通过；真机未验。**新增 B48**（全新 PostgreSQL / MySQL 空库上自动建表不完整，启动即退出；只在部署指南加了提示，逻辑未改）。**新增 C10**（`cargo fmt --check` 在 HEAD 上有 20 个文件 127 处欠账，本轮新增 0 处）。 |
+| 2026-11-25 | **B48 已修**：全新 PostgreSQL / MySQL 空库上后端启动即退出。脚本解析与重放收到 `src/db/schema_init.rs`（`e7eec87`）：只重放 `CREATE TABLE / CREATE INDEX`，`COMMENT ON` 尽力而为并在列迁移后补写，种子只写进空表，`DROP` / `ALTER` 不重放，失败如实传播；触发条件扩为 `gb_device` 或 `gb_log` 缺失。真实二进制在两种空库上直接启动，冒烟各 105 项通过，与手工导库的结构完全一致；真实库用例 4 条、变异 22 处全红；Rust 全量 1133 通过 / 0 失败 / 28 忽略；clippy 新增 0。x99 未部署。 |

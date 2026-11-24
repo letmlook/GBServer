@@ -83,6 +83,9 @@ cargo test --locked \
   --test postgres_jt1078 --test postgres_device_lookup --test postgres_platform_channel \
   --test mysql_catalog_channel --test mysql_platform_channel \
   -- --ignored
+
+# 「首次启动自动建表」的真实库用例在 lib 里（会自己建空库，角色要能建库）：
+cargo test --locked --lib -- --ignored db::schema_init::tests::startup_
 ```
 
 > 不要用 `cargo test -- --ignored` 一把梭 —— 那会把标记为 `ignore` 的 doc-test
@@ -128,12 +131,15 @@ cd e2e && npx playwright test
 ### Database Setup
 
 ```bash
-# SQLite (default) — nothing to do; schema auto-initializes on first start
+# 三种库都不需要预先导入：后端首次启动时自动建表并播种管理员账号
+# （PostgreSQL / MySQL 自 2026-11-25 起可用，此前必须先导入脚本 —— OPEN_ISSUES B48）。
+# 自动初始化只重放 CREATE TABLE / CREATE INDEX 与注释，种子只写进空表，
+# 不重放 drop table / ALTER；结果与手工导入一致（结构比对过）。
 
-# PostgreSQL
+# PostgreSQL（可选的手工导入）
 psql -U postgres -d gbserver -f database/init-postgresql-2.7.4.sql
 
-# MySQL
+# MySQL（可选的手工导入）
 mysql -uroot -p gbserver < database/init-mysql-2.7.4.sql
 ```
 
