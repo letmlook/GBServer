@@ -11519,6 +11519,9 @@ mod dialog_tag_tests {
         let ssrc = old.ssrc().to_string();
         drop(old);
         let record = crate::db::playback_recovery::RecoveryRecord {
+            media_port: None,
+            created_at: None,
+            updated_at: None,
             stream_id: "restore-stream".into(),
             call_id: "restore-call".into(),
             device_id: "device".into(),
@@ -11563,6 +11566,9 @@ mod dialog_tag_tests {
         drop(old);
         for id in ["one", "two"] {
             let record = crate::db::playback_recovery::RecoveryRecord {
+                media_port: None,
+                created_at: None,
+                updated_at: None,
                 stream_id: id.into(),
                 call_id: id.into(),
                 device_id: "device".into(),

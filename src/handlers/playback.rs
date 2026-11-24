@@ -51,6 +51,9 @@ mod command_state_tests {
             .await
             .unwrap();
         let record = crate::db::playback_recovery::RecoveryRecord {
+            media_port: None,
+            created_at: None,
+            updated_at: None,
             stream_id: "persisted".into(),
             call_id: "call".into(),
             device_id: "device".into(),
@@ -166,6 +169,9 @@ mod command_state_tests {
             .await;
         assert!(sip.retain_playback_ssrc("recover-call", &stream, "1200000001"));
         let saved = crate::db::playback_recovery::RecoveryRecord {
+            media_port: None,
+            created_at: None,
+            updated_at: None,
             stream_id: stream.clone(),
             call_id: "recover-call".into(),
             device_id: "device".into(),
@@ -1018,6 +1024,9 @@ impl Drop for PlaybackStartGuard {
                         if let Some(dialog) = sip.invite_session_manager().get(&call_id).await {
                             if let Some(ssrc) = dialog.ssrc.as_ref() {
                                 let record = crate::db::playback_recovery::RecoveryRecord {
+                                    media_port: None,
+                                    created_at: None,
+                                    updated_at: None,
                                     stream_id: stream_id.clone(), call_id: call_id.clone(),
                                     device_id: dialog.device_id.clone(), channel_id: dialog.channel_id.clone(),
                                     ssrc: ssrc.clone(), peer_addr: dialog.peer_addr.to_string(),

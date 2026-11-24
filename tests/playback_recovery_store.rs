@@ -1,5 +1,14 @@
 use gbserver::db::{playback_recovery as journal, Pool};
 
+/// 跑在同一个真实数据库上的用例共用一组表名，其中「旧表升级」用例会删表重建。
+/// 这些用例必须串行执行，否则并发时会互相拆台。
+async fn real_db_lock() -> tokio::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await
+}
+
 fn sample_record() -> journal::RecoveryRecord {
     let id = uuid::Uuid::new_v4().to_string();
     journal::RecoveryRecord {
@@ -16,6 +25,9 @@ fn sample_record() -> journal::RecoveryRecord {
         app: "playback".into(),
         state: "active".into(),
         last_cseq: 1,
+        media_port: None,
+        created_at: Some("2026-11-24 12:00:00".into()),
+        updated_at: Some("2026-11-24 12:00:00".into()),
     }
 }
 
@@ -104,6 +116,20 @@ async fn exercise(pool: Pool) {
         journal::get(&pool, &record.stream_id).await.unwrap(),
         Some(record.clone())
     );
+    // 收流端口在开端口之后才回填；行已不存在时不应报告成功。
+    assert!(!journal::set_media_port(&pool, "missing-stream", 30002)
+        .await
+        .unwrap());
+    assert!(journal::set_media_port(&pool, &record.stream_id, 30001)
+        .await
+        .unwrap());
+    let stored = journal::get(&pool, &record.stream_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.media_port, Some(30001));
+    assert_ne!(stored.updated_at, record.updated_at);
+    assert_eq!(stored.created_at, record.created_at);
     let mut tasks = Vec::new();
     for _ in 0..8 {
         let pool = pool.clone();
@@ -273,6 +299,7 @@ async fn sqlite_journal_round_trip_and_concurrent_reservation() {
 #[tokio::test]
 #[ignore = "requires TEST_POSTGRES_URL"]
 async fn postgres_journal_round_trip_and_concurrent_reservation() {
+    let _lock = real_db_lock().await;
     let pool = sqlx::PgPool::connect(&std::env::var("TEST_POSTGRES_URL").unwrap())
         .await
         .unwrap();
@@ -282,6 +309,7 @@ async fn postgres_journal_round_trip_and_concurrent_reservation() {
 #[tokio::test]
 #[ignore = "requires TEST_MYSQL_URL"]
 async fn mysql_journal_round_trip_and_concurrent_reservation() {
+    let _lock = real_db_lock().await;
     let pool = sqlx::MySqlPool::connect(&std::env::var("TEST_MYSQL_URL").unwrap())
         .await
         .unwrap();
@@ -372,6 +400,99 @@ async fn sqlite_delete_rolls_back_address_when_record_delete_fails() {
     );
 }
 
+/// 11-08 版日志表没有 `media_port` / `created_at` / `updated_at` 三列。
+/// 启动升级必须给这种旧表补列，且不丢已有的行。
+async fn upgrades_old_journal(pool: Pool) {
+    // 上一次运行可能留下了表；本用例自带建表与清理。
+    for table in [
+        "gb_playback_safe_routing",
+        "gb_playback_dialog_address",
+        "gb_playback_observed_route",
+        "gb_playback_recovery",
+    ] {
+        let _ = crate_test_helper::drop_table(&pool, table).await;
+    }
+    crate_test_helper::create_old_journal(&pool).await;
+    let record = sample_record();
+    crate_test_helper::insert_old_row(&pool, &record).await;
+    journal::ensure_table(&pool).await.unwrap();
+    journal::ensure_table(&pool).await.unwrap();
+    let mut expected = record.clone();
+    expected.created_at = None;
+    expected.updated_at = None;
+    let loaded = journal::get(&pool, &record.stream_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(loaded, expected);
+    assert!(journal::set_media_port(&pool, &record.stream_id, 30500)
+        .await
+        .unwrap());
+    assert_eq!(
+        journal::get(&pool, &record.stream_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .media_port,
+        Some(30500)
+    );
+    assert!(journal::get_dialog_address(&pool, &record.stream_id)
+        .await
+        .unwrap()
+        .is_none());
+    for table in [
+        "gb_playback_safe_routing",
+        "gb_playback_dialog_address",
+        "gb_playback_observed_route",
+        "gb_playback_recovery",
+    ] {
+        crate_test_helper::drop_table(&pool, table).await.unwrap();
+    }
+}
+
+/// 旧表用的原生 SQL：这里不走被测模块，避免它的写法随实现一起变。
+mod crate_test_helper {
+    use super::Pool;
+
+    pub async fn create_old_journal(pool: &Pool) {
+        let ddl = "CREATE TABLE gb_playback_recovery (stream_id VARCHAR(128) PRIMARY KEY, call_id VARCHAR(128) NOT NULL UNIQUE, device_id VARCHAR(128) NOT NULL, channel_id VARCHAR(128) NOT NULL, ssrc VARCHAR(10) NOT NULL, peer_addr VARCHAR(128) NOT NULL, transport VARCHAR(16) NOT NULL, local_tag VARCHAR(128), remote_tag VARCHAR(128), media_server_id VARCHAR(128) NOT NULL, app VARCHAR(128) NOT NULL, state VARCHAR(32) NOT NULL, last_cseq BIGINT NOT NULL)";
+        gbserver::dispatch_exec!(pool, |p| { sqlx::query(ddl).execute(p) }).unwrap();
+    }
+
+    pub async fn insert_old_row(
+        pool: &Pool,
+        record: &gbserver::db::playback_recovery::RecoveryRecord,
+    ) {
+        let sql = "INSERT INTO gb_playback_recovery (stream_id, call_id, device_id, channel_id, ssrc, peer_addr, transport, local_tag, remote_tag, media_server_id, app, state, last_cseq) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+        let sql = pool.sql(sql);
+        gbserver::dispatch_exec!(pool, |p| {
+            sqlx::query(&sql)
+                .bind(&record.stream_id)
+                .bind(&record.call_id)
+                .bind(&record.device_id)
+                .bind(&record.channel_id)
+                .bind(&record.ssrc)
+                .bind(&record.peer_addr)
+                .bind(&record.transport)
+                .bind(&record.local_tag)
+                .bind(&record.remote_tag)
+                .bind(&record.media_server_id)
+                .bind(&record.app)
+                .bind(&record.state)
+                .bind(record.last_cseq)
+                .execute(p)
+        })
+        .unwrap();
+    }
+
+    pub async fn drop_table(pool: &Pool, table: &str) -> sqlx::Result<()> {
+        gbserver::dispatch_exec!(pool, |p| {
+            sqlx::query(&format!("DROP TABLE IF EXISTS {table}")).execute(p)
+        })
+        .map(|_| ())
+    }
+}
+
 #[tokio::test]
 async fn sqlite_upgrades_old_journal_without_losing_records() {
     let db = sqlx::sqlite::SqlitePoolOptions::new()
@@ -379,18 +500,25 @@ async fn sqlite_upgrades_old_journal_without_losing_records() {
         .connect("sqlite::memory:")
         .await
         .unwrap();
-    sqlx::query("CREATE TABLE gb_playback_recovery (stream_id VARCHAR(128) PRIMARY KEY, call_id VARCHAR(128) NOT NULL UNIQUE, device_id VARCHAR(128) NOT NULL, channel_id VARCHAR(128) NOT NULL, ssrc VARCHAR(10) NOT NULL, peer_addr VARCHAR(128) NOT NULL, transport VARCHAR(16) NOT NULL, local_tag VARCHAR(128), remote_tag VARCHAR(128), media_server_id VARCHAR(128) NOT NULL, app VARCHAR(128) NOT NULL, state VARCHAR(32) NOT NULL, last_cseq BIGINT NOT NULL)").execute(&db).await.unwrap();
-    let pool = Pool::Sqlite(db);
-    let record = sample_record();
-    journal::insert(&pool, &record).await.unwrap();
-    journal::ensure_table(&pool).await.unwrap();
-    journal::ensure_table(&pool).await.unwrap();
-    assert_eq!(
-        journal::get(&pool, &record.stream_id).await.unwrap(),
-        Some(record.clone())
-    );
-    assert!(journal::get_dialog_address(&pool, &record.stream_id)
+    upgrades_old_journal(Pool::Sqlite(db)).await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_POSTGRES_URL"]
+async fn postgres_upgrades_old_journal_without_losing_records() {
+    let _lock = real_db_lock().await;
+    let pool = sqlx::PgPool::connect(&std::env::var("TEST_POSTGRES_URL").unwrap())
         .await
-        .unwrap()
-        .is_none());
+        .unwrap();
+    upgrades_old_journal(Pool::Postgres(pool)).await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_MYSQL_URL"]
+async fn mysql_upgrades_old_journal_without_losing_records() {
+    let _lock = real_db_lock().await;
+    let pool = sqlx::MySqlPool::connect(&std::env::var("TEST_MYSQL_URL").unwrap())
+        .await
+        .unwrap();
+    upgrades_old_journal(Pool::MySql(pool)).await;
 }
