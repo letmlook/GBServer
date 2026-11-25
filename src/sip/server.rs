@@ -100,7 +100,7 @@ use crate::sip::gb28181::catalog::{
 use crate::sip::gb28181::invite::SessionStatus;
 use crate::sip::gb28181::invite_session::{
     build_invite_sdp, build_playback_sdp, InviteSession, InviteSessionManager, InviteSessionStatus,
-    SdpInfo, StreamType,
+    RequestTarget, SdpInfo, StreamType,
 };
 use crate::sip::gb28181::nat_helper::NatHelper;
 use crate::sip::gb28181::ssrc::SsrcManager;
@@ -1112,6 +1112,13 @@ impl SipServer {
     #[cfg(test)]
     pub(crate) async fn set_test_udp_socket(&self, socket: UdpSocket) {
         *self.socket.write().await = Some(Arc::new(socket));
+    }
+
+    /// Test only: take the socket away so that sending a request fails the way it does
+    /// while the transport is unavailable.
+    #[cfg(test)]
+    pub(crate) async fn take_test_udp_socket(&self) {
+        *self.socket.write().await = None;
     }
 
     pub fn new(config: SipConfig, pool: Pool, sqlite_max_devices: Option<usize>) -> Self {
@@ -7521,16 +7528,6 @@ f=v/1/96/1/2/1/1/0
         self.send_invite_session_bye(session).await
     }
 
-    /// 按 ZLM 流标识停止会话，供流 hook 精确清理。
-    pub async fn send_session_bye_by_stream_id(&self, stream_id: &str) -> Result<String> {
-        let session = self
-            .invite_session_manager
-            .get_by_zlm_stream_id(stream_id)
-            .await
-            .ok_or_else(|| anyhow::anyhow!("No invite session for ZLM stream {}", stream_id))?;
-        self.send_invite_session_bye(session).await
-    }
-
     /// Caller holds playback_control_send_lock across reservation and send.
     ///
     /// 每条回放都有日志行，所以对话内请求（INFO / BYE）的序号都先落库再发送，
@@ -7539,10 +7536,16 @@ f=v/1/96/1/2/1/1/0
     async fn reserve_durable_playback_cseq(
         &self,
         session: &InviteSession,
+        target: RequestTarget,
     ) -> Result<(InviteSession, u32)> {
         let (current, reserved) = self
             .invite_session_manager
-            .reserve_playback_cseq(&session.call_id, &session.device_id, &session.channel_id)
+            .reserve_playback_cseq(
+                &session.call_id,
+                &session.device_id,
+                &session.channel_id,
+                target,
+            )
             .await
             .ok_or_else(|| anyhow::anyhow!("回放 SIP 对话已结束或 CSeq 已耗尽"))?;
         let Some(stream_id) = current.zlm_stream_id.clone() else {
@@ -7609,7 +7612,7 @@ f=v/1/96/1/2/1/1/0
         };
         let current = self
             .invite_session_manager
-            .advance_playback_cseq(&current.call_id, reserved, persisted)
+            .advance_playback_cseq(&current.call_id, reserved, persisted, target)
             .await
             .ok_or_else(|| anyhow::anyhow!("回放 SIP 对话在预留序号期间发生变化"))?;
         Ok((current, persisted))
@@ -7619,26 +7622,74 @@ f=v/1/96/1/2/1/1/0
         &self,
         session: crate::sip::gb28181::invite_session::InviteSession,
     ) -> Result<String> {
-        self.send_invite_session_bye_inner(session, true).await
+        self.send_invite_session_bye_inner(session, true, RequestTarget::ActiveDialog)
+            .await
     }
 
-    pub async fn send_bye_for_live_cleanup(&self, call_id: &str, stream_id: &str) -> Result<Option<String>> {
-        let Some(session) = self.invite_session_manager.claim_live_cleanup(call_id, stream_id).await else {
+    /// Claim the dialog and send its BYE once its media is gone.
+    ///
+    /// Claiming first guarantees one BYE per dialog: the timeout hook, one unregister
+    /// per schema and ZLM's own hook retries all report the same loss. `Ok(None)` means
+    /// somebody else already holds the dialog. The RTP listener is already gone, so it
+    /// is not closed again.
+    ///
+    /// The claim moves the dialog to `Terminating`, which turns away a stop request or
+    /// playback control arriving meanwhile; the BYE goes out as the claimer
+    /// ([`RequestTarget::ClaimedDialog`]), the one request allowed on a claimed dialog.
+    ///
+    /// When the BYE cannot be sent the dialog is given back. A playback dialog is also
+    /// journaled as cleanup-pending, so an administrator can retry it with the original
+    /// Call-ID — dropping it would lose the only way to end the dialog on the device.
+    pub async fn end_dialog_for_media_loss(
+        &self,
+        call_id: &str,
+        stream_id: &str,
+        stream_type: StreamType,
+    ) -> Result<Option<String>> {
+        let Some(session) = self
+            .invite_session_manager
+            .claim_media_loss_cleanup(call_id, stream_id, &stream_type)
+            .await
+        else {
             return Ok(None);
         };
-        match self.send_invite_session_bye_inner(session, false).await {
+        match self
+            .send_invite_session_bye_inner(session, false, RequestTarget::ClaimedDialog)
+            .await
+        {
             Ok(id) => Ok(Some(id)),
             Err(error) => {
-                self.invite_session_manager.release_live_cleanup(call_id, stream_id).await;
+                self.invite_session_manager
+                    .release_media_loss_cleanup(call_id, stream_id, &stream_type)
+                    .await;
+                if stream_type == StreamType::Playback {
+                    if let Err(mark_error) =
+                        crate::db::playback_recovery::mark_cleanup_pending(&self.pool, stream_id)
+                            .await
+                    {
+                        tracing::error!(%call_id, "回放的流已丢失但 BYE 未发出，标记待清理失败: {}", mark_error);
+                    }
+                }
                 Err(error)
             }
         }
+    }
+
+    /// The live variant of [`Self::end_dialog_for_media_loss`].
+    pub async fn send_bye_for_live_cleanup(
+        &self,
+        call_id: &str,
+        stream_id: &str,
+    ) -> Result<Option<String>> {
+        self.end_dialog_for_media_loss(call_id, stream_id, StreamType::Play)
+            .await
     }
 
     async fn send_invite_session_bye_inner(
         &self,
         session: crate::sip::gb28181::invite_session::InviteSession,
         close_rtp: bool,
+        target: RequestTarget,
     ) -> Result<String> {
         let playback_send_guard = if session.stream_type == StreamType::Playback {
             Some(self.playback_control_send_lock.lock().await)
@@ -7646,7 +7697,9 @@ f=v/1/96/1/2/1/1/0
             None
         };
         let session = if session.stream_type == StreamType::Playback {
-            self.reserve_durable_playback_cseq(&session).await?.0
+            self.reserve_durable_playback_cseq(&session, target)
+                .await?
+                .0
         } else {
             session
         };
@@ -7783,7 +7836,9 @@ f=v/1/96/1/2/1/1/0
         let session =
             select_playback_dialog(&self.invite_session_manager, device_id, channel_id, call_id)
                 .await?;
-        let (session, cseq_num) = self.reserve_durable_playback_cseq(&session).await?;
+        let (session, cseq_num) = self
+            .reserve_durable_playback_cseq(&session, RequestTarget::ActiveDialog)
+            .await?;
         let body = build_playback_control_mansrtsp(&cmd, cseq_num)?;
         let call_id = session.call_id.clone();
         let from_tag = session.local_tag.as_deref().ok_or_else(|| {

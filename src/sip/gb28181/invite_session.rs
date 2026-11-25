@@ -226,6 +226,26 @@ pub enum InviteSessionStatus {
     Terminated,
 }
 
+/// 对话内请求（回放控制、BYE）发往哪一个对话，按状态区分。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestTarget {
+    /// 活动对话，通常情形。
+    ActiveDialog,
+    /// 被 [`InviteSessionManager::claim_media_loss_cleanup`] 认领的对话。它已经是
+    /// `Terminating` —— 正是这个状态挡住了同时到达的停止请求和回放控制 ——
+    /// 所以只有认领者自己的 BYE 可以在它上面预留序号。
+    ClaimedDialog,
+}
+
+impl RequestTarget {
+    fn accepts(self, status: InviteSessionStatus) -> bool {
+        match self {
+            Self::ActiveDialog => status == InviteSessionStatus::Active,
+            Self::ClaimedDialog => status == InviteSessionStatus::Terminating,
+        }
+    }
+}
+
 impl InviteSession {
     pub fn new(
         call_id: &str,
@@ -337,6 +357,11 @@ impl InviteSession {
     pub fn update_activity(&mut self) {
         self.last_activity = Utc::now();
     }
+}
+
+/// The dialog is of the claimed type and owns the claimed ZLM stream.
+fn dialog_is_claimable(session: &InviteSession, stream_id: &str, stream_type: &StreamType) -> bool {
+    session.stream_type == *stream_type && session.zlm_stream_id.as_deref() == Some(stream_id)
 }
 
 impl crate::state::StreamState for InviteSession {
@@ -496,13 +521,14 @@ impl InviteSessionManager {
         call_id: &str,
         device_id: &str,
         channel_id: &str,
+        target: RequestTarget,
     ) -> Option<(InviteSession, u32)> {
         let mut guard = self.sessions.write().await;
         let session = guard.get_mut(call_id)?;
         if session.device_id != device_id
             || session.channel_id != channel_id
             || session.stream_type != StreamType::Playback
-            || session.status != InviteSessionStatus::Active
+            || !target.accepts(session.status)
             || !session
                 .local_tag
                 .as_deref()
@@ -523,17 +549,19 @@ impl InviteSessionManager {
         Some((snapshot, cseq))
     }
 
-    /// Apply a durable reservation only if this active dialog has not changed.
+    /// Apply a durable reservation only if the dialog has not left the state the
+    /// reservation was made in.
     pub async fn advance_playback_cseq(
         &self,
         call_id: &str,
         expected: u32,
         reserved: u32,
+        target: RequestTarget,
     ) -> Option<InviteSession> {
         let mut sessions = self.sessions.write().await;
         let session = sessions.get_mut(call_id)?;
         if session.stream_type != StreamType::Playback
-            || session.status != InviteSessionStatus::Active
+            || !target.accepts(session.status)
             || session.invite_cseq != expected
             || reserved < expected
         {
@@ -554,13 +582,23 @@ impl InviteSessionManager {
         Some(self.sessions.write().await)
     }
 
-    /// Claim exactly one active live dialog for cleanup.
-    pub async fn claim_live_cleanup(&self, call_id: &str, stream_id: &str) -> Option<InviteSession> {
+    /// Claim exactly one active dialog of the given type for cleanup.
+    ///
+    /// Media-loss cleanup claims before it acts: the same loss is reported several
+    /// times (timeout hook, one unregister per schema, hook retries), and a dialog
+    /// must be ended once. The type is part of the claim because live reuses the
+    /// stream name `{device}_{channel}`; claiming by type cannot take a playback or
+    /// download dialog that happens to share the name.
+    pub async fn claim_media_loss_cleanup(
+        &self,
+        call_id: &str,
+        stream_id: &str,
+        stream_type: &StreamType,
+    ) -> Option<InviteSession> {
         let mut sessions = self.sessions.write().await;
         let session = sessions.get_mut(call_id)?;
-        if session.status != InviteSessionStatus::Active
-            || session.stream_type != StreamType::Play
-            || session.zlm_stream_id.as_deref() != Some(stream_id)
+        if !dialog_is_claimable(session, stream_id, stream_type)
+            || session.status != InviteSessionStatus::Active
         {
             return None;
         }
@@ -570,17 +608,26 @@ impl InviteSessionManager {
         Some(session.clone())
     }
 
-    pub async fn release_live_cleanup(&self, call_id: &str, stream_id: &str) {
+    /// Give a claimed dialog back when its BYE could not be sent.
+    ///
+    /// A dialog that ended meanwhile (the device sent its own BYE) is left as it is:
+    /// releasing must never revive it.
+    pub async fn release_media_loss_cleanup(
+        &self,
+        call_id: &str,
+        stream_id: &str,
+        stream_type: &StreamType,
+    ) {
         let mut sessions = self.sessions.write().await;
         if let Some(session) = sessions.get_mut(call_id) {
-            if session.status == InviteSessionStatus::Terminating
-                && session.stream_type == StreamType::Play
-                && session.zlm_stream_id.as_deref() == Some(stream_id)
+            if !dialog_is_claimable(session, stream_id, stream_type)
+                || session.status != InviteSessionStatus::Terminating
             {
-                session.status = InviteSessionStatus::Active;
-                session.update_activity();
-                self.sync_to_store(session);
+                return;
             }
+            session.status = InviteSessionStatus::Active;
+            session.update_activity();
+            self.sync_to_store(session);
         }
     }
 
@@ -988,14 +1035,176 @@ mod tests {
         session.set_zlm_stream("dev_channel", "rtp");
         session.status = InviteSessionStatus::Active;
         manager.create(session).await;
-        assert!(manager.claim_live_cleanup("old", "wrong").await.is_none());
+        assert!(manager
+            .claim_media_loss_cleanup("old", "wrong", &StreamType::Play)
+            .await
+            .is_none());
         let (first, second) = tokio::join!(
-            manager.claim_live_cleanup("old", "dev_channel"),
-            manager.claim_live_cleanup("old", "dev_channel")
+            manager.claim_media_loss_cleanup("old", "dev_channel", &StreamType::Play),
+            manager.claim_media_loss_cleanup("old", "dev_channel", &StreamType::Play)
         );
-        assert_eq!(usize::from(first.is_some()) + usize::from(second.is_some()), 1);
-        assert_eq!(manager.get("old").await.unwrap().status, InviteSessionStatus::Terminating);
-        assert!(manager.claim_live_cleanup("missing", "dev_channel").await.is_none());
+        assert_eq!(
+            usize::from(first.is_some()) + usize::from(second.is_some()),
+            1
+        );
+        assert_eq!(
+            manager.get("old").await.unwrap().status,
+            InviteSessionStatus::Terminating
+        );
+        assert!(manager
+            .claim_media_loss_cleanup("missing", "dev_channel", &StreamType::Play)
+            .await
+            .is_none());
+    }
+
+    /// 认领绑定会话类型：同一条流名上，按直播认领不会拿走一个回放或下载对话，
+    /// 按别的类型也放不开它。流名 `{设备}_{通道}` 直播一直在复用，认错就会误停。
+    #[tokio::test]
+    async fn media_loss_claim_is_bound_to_the_dialog_type() {
+        for (owned, other) in [
+            (StreamType::Playback, StreamType::Download),
+            (StreamType::Download, StreamType::Playback),
+            (StreamType::Playback, StreamType::Play),
+            (StreamType::Play, StreamType::Playback),
+        ] {
+            let manager = InviteSessionManager::new();
+            let mut session = InviteSession::new(
+                "call",
+                "dev",
+                "channel",
+                owned.clone(),
+                "127.0.0.1:5060".parse().unwrap(),
+            );
+            session.set_zlm_stream("dev_channel", "rtp");
+            session.status = InviteSessionStatus::Active;
+            manager.create(session).await;
+
+            assert!(
+                manager
+                    .claim_media_loss_cleanup("call", "dev_channel", &other)
+                    .await
+                    .is_none(),
+                "{owned:?} 不该被按 {other:?} 认领"
+            );
+            assert_eq!(
+                manager.get("call").await.unwrap().status,
+                InviteSessionStatus::Active
+            );
+
+            assert!(manager
+                .claim_media_loss_cleanup("call", "dev_channel", &owned)
+                .await
+                .is_some());
+            assert_eq!(
+                manager.get("call").await.unwrap().status,
+                InviteSessionStatus::Terminating
+            );
+
+            manager
+                .release_media_loss_cleanup("call", "dev_channel", &other)
+                .await;
+            assert_eq!(
+                manager.get("call").await.unwrap().status,
+                InviteSessionStatus::Terminating,
+                "{owned:?} 不该被按 {other:?} 放开"
+            );
+            manager
+                .release_media_loss_cleanup("call", "dev_channel", &owned)
+                .await;
+            assert_eq!(
+                manager.get("call").await.unwrap().status,
+                InviteSessionStatus::Active
+            );
+        }
+    }
+
+    /// 认领把对话置为 `Terminating`，同时到达的停止请求和回放控制因此被挡住；
+    /// 认领者自己的 BYE 仍要能预留序号，否则回放的 BYE 永远发不出去。
+    #[tokio::test]
+    async fn a_claimed_playback_dialog_reserves_cseq_only_for_the_claimer() {
+        let manager = InviteSessionManager::new();
+        let mut session = InviteSession::new(
+            "call",
+            "dev",
+            "channel",
+            StreamType::Playback,
+            "127.0.0.1:5060".parse().unwrap(),
+        );
+        session.set_zlm_stream("dev_channel", "rtp");
+        session.set_local_dialog("local", 1);
+        session.set_remote_tag("remote");
+        session.status = InviteSessionStatus::Active;
+        manager.create(session).await;
+
+        // 没有认领时，这个身份不适用。
+        assert!(manager
+            .reserve_playback_cseq("call", "dev", "channel", RequestTarget::ClaimedDialog)
+            .await
+            .is_none());
+        assert!(manager
+            .reserve_playback_cseq("call", "dev", "channel", RequestTarget::ActiveDialog)
+            .await
+            .is_some());
+        assert_eq!(manager.get("call").await.unwrap().invite_cseq, 2);
+
+        assert!(manager
+            .claim_media_loss_cleanup("call", "dev_channel", &StreamType::Playback)
+            .await
+            .is_some());
+        // 别的对话内请求进不来。
+        assert!(manager
+            .reserve_playback_cseq("call", "dev", "channel", RequestTarget::ActiveDialog)
+            .await
+            .is_none());
+        assert!(manager
+            .advance_playback_cseq("call", 2, 7, RequestTarget::ActiveDialog)
+            .await
+            .is_none());
+        // 认领者的 BYE 可以。
+        assert_eq!(
+            manager
+                .reserve_playback_cseq("call", "dev", "channel", RequestTarget::ClaimedDialog)
+                .await
+                .map(|(_, cseq)| cseq),
+            Some(3)
+        );
+        assert!(manager
+            .advance_playback_cseq("call", 3, 7, RequestTarget::ClaimedDialog)
+            .await
+            .is_some());
+        assert_eq!(manager.get("call").await.unwrap().invite_cseq, 7);
+    }
+
+    /// 认领期间对话被别处结束（设备先发来 BYE）：放开不能把它救活，否则设备侧早已
+    /// 结束的对话又变回活动状态，下一次上报还会为它再发一条 BYE。
+    #[tokio::test]
+    async fn releasing_never_revives_a_dialog_that_ended_meanwhile() {
+        let manager = InviteSessionManager::new();
+        let mut session = InviteSession::new(
+            "call",
+            "dev",
+            "channel",
+            StreamType::Playback,
+            "127.0.0.1:5060".parse().unwrap(),
+        );
+        session.set_zlm_stream("dev_channel", "rtp");
+        session.status = InviteSessionStatus::Active;
+        manager.create(session).await;
+
+        assert!(manager
+            .claim_media_loss_cleanup("call", "dev_channel", &StreamType::Playback)
+            .await
+            .is_some());
+        manager
+            .update_status("call", InviteSessionStatus::Terminated)
+            .await;
+        manager
+            .release_media_loss_cleanup("call", "dev_channel", &StreamType::Playback)
+            .await;
+        assert_eq!(
+            manager.get("call").await.unwrap().status,
+            InviteSessionStatus::Terminated
+        );
     }
 
     #[tokio::test]
@@ -1159,15 +1368,30 @@ mod tests {
         manager.create(session).await;
 
         let (first, second) = tokio::join!(
-            manager.reserve_playback_cseq("playback-call", "device", "channel"),
-            manager.reserve_playback_cseq("playback-call", "device", "channel")
+            manager.reserve_playback_cseq(
+                "playback-call",
+                "device",
+                "channel",
+                RequestTarget::ActiveDialog
+            ),
+            manager.reserve_playback_cseq(
+                "playback-call",
+                "device",
+                "channel",
+                RequestTarget::ActiveDialog
+            )
         );
         let mut numbers = [first.unwrap().1, second.unwrap().1];
         numbers.sort();
         assert_eq!(numbers, [2, 3]);
         assert_eq!(manager.get("playback-call").await.unwrap().invite_cseq, 3);
         assert!(manager
-            .reserve_playback_cseq("playback-call", "wrong-device", "channel")
+            .reserve_playback_cseq(
+                "playback-call",
+                "wrong-device",
+                "channel",
+                RequestTarget::ActiveDialog
+            )
             .await
             .is_none());
 
@@ -1175,7 +1399,12 @@ mod tests {
             .update_status("playback-call", InviteSessionStatus::Terminating)
             .await;
         assert!(manager
-            .reserve_playback_cseq("playback-call", "device", "channel")
+            .reserve_playback_cseq(
+                "playback-call",
+                "device",
+                "channel",
+                RequestTarget::ActiveDialog
+            )
             .await
             .is_none());
     }

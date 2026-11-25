@@ -96,6 +96,9 @@ class DeviceConfig:
     # 收到 PLAY INVITE 后是否**真的推 RTP/PS**到平台宣告的收流端口。
     # 关掉时只做信令，平台会一直等媒体（用于单独验证信令链路的场景）。
     send_rtp: bool = False
+    # 这个文件出现时停止发 RTP，对话与注册都保持不变 —— 设备侧断流（摄像头或编码器
+    # 出故障）就是这个样子。None = 一直推。
+    rtp_stop_file: Optional[str] = None
     # 非 200 时直接拒绝 INVITE，不建立会话或发送媒体。
     invite_status: int = 200
     # 每路流的 RTP 负载类型（GB28181 常用 96 = PS）
@@ -707,12 +710,21 @@ class RtpSender:
         seq = 0
         ts = 0
         pt = self.cfg.rtp_payload_type
+        stop_file = self.cfg.rtp_stop_file
         assert self._proc is not None and self._proc.stdout is not None
         try:
             while not self._stop.is_set():
                 chunk = self._proc.stdout.read(1400)
                 if not chunk:
                     break
+                # 复用器攒够一批才写一次管道（大约每秒一批），所以每读完一批就看一次停止文件。
+                if stop_file is not None and os.path.exists(stop_file):
+                    log.warning(
+                        "按 --rtp-stop-file 停止推流（%s 包 / %s 字节）；对话与注册保持不变",
+                        self.packets_sent, self.bytes_sent,
+                    )
+                    self._release_media()
+                    return
                 header = struct.pack(
                     "!BBHII", 0x80, pt, seq & 0xFFFF, ts & 0xFFFFFFFF, ssrc & 0xFFFFFFFF,
                 )
@@ -733,6 +745,13 @@ class RtpSender:
 
     def stop(self) -> None:
         self._stop.set()
+        self._release_media()
+        if self._thread is not None:
+            self._thread.join(timeout=2)
+            self._thread = None
+
+    def _release_media(self) -> None:
+        """结束 ffmpeg 并关掉发送 socket；可重复调用。"""
         if self._proc is not None:
             try:
                 self._proc.terminate()
@@ -749,9 +768,6 @@ class RtpSender:
             except Exception:  # noqa: BLE001
                 pass
             self._sock = None
-        if self._thread is not None:
-            self._thread.join(timeout=2)
-            self._thread = None
 
 
 class TalkAudioReceiver(asyncio.DatagramProtocol):
@@ -1854,6 +1870,11 @@ def main():
         "--auto-bye-secs", type=int, default=3,
         help="收到 INVITE 后自动挂断的秒数（0=不自动挂断，用于测试平台侧 BYE）",
     )
+    parser.add_argument(
+        "--rtp-stop-file", default=None,
+        help="这个文件出现时停止发 RTP，对话与注册保持不变，模拟设备侧断流"
+             "（用于验证平台的媒体丢失处理；需要 --send-rtp）",
+    )
     parser.add_argument("--invite-status", type=int, default=200, choices=[200, 486, 503],
                         help="INVITE 的 SIP 应答状态；486/503 模拟设备拒绝")
     parser.add_argument(
@@ -1899,6 +1920,7 @@ def main():
     )
 
     cfg.send_rtp = args.send_rtp
+    cfg.rtp_stop_file = args.rtp_stop_file
     cfg.video_send_port = args.video_send_port
     mock = SipDeviceMock(
         cfg, server_addr, args.local_port, args.auto_register, args.auto_keepalive,

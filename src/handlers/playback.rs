@@ -1205,6 +1205,68 @@ mod command_state_tests {
         assert_eq!(saved.state, "cleanup_pending");
     }
 
+    /// 停止请求撞上媒体丢失的收尾：对话已被认领（`Terminating`），BYE 正在发出。这次停止
+    /// 没有失败，条目也不能动 —— 收尾成功时它会删除条目，失败时它会标成待清理。此前这里
+    /// 把「对话不是活动的」当成 BYE 失败，于是在收尾删掉条目之后又把它插回来，恢复列表里
+    /// 留下一条没有对话的幽灵。
+    #[tokio::test]
+    async fn a_stop_during_the_media_loss_bye_leaves_the_entry_to_the_claimer() {
+        use crate::sip::gb28181::invite_session::{InviteSession, InviteSessionStatus, StreamType};
+        let (mut state, manager, stream) = state_with_session().await;
+        let mut session = manager.get(&stream).await.unwrap();
+        session.call_id = Some("stop-call".into());
+        session.source = "gb28181_playback_invite".into();
+        session.device_id = "device".into();
+        session.channel_id = "channel".into();
+        manager.create(session).await;
+        let sip = Arc::new(crate::sip::SipServer::new(
+            crate::config::SipConfig::default(),
+            state.pool.clone(),
+            None,
+        ));
+        let mut invite = InviteSession::new(
+            "stop-call",
+            "device",
+            "channel",
+            StreamType::Playback,
+            "127.0.0.1:15060".parse().unwrap(),
+        );
+        invite.status = InviteSessionStatus::Active;
+        invite.set_local_dialog("local", 1);
+        invite.set_remote_tag("remote");
+        invite.set_zlm_stream(&stream, "rtp");
+        sip.invite_session_manager().create(invite).await;
+        // 媒体丢失的收尾认领了对话，正在发 BYE。
+        assert!(sip
+            .invite_session_manager()
+            .claim_media_loss_cleanup("stop-call", &stream, &StreamType::Playback)
+            .await
+            .is_some());
+        state.sip_server = Some(sip);
+        let (_opened, closed, port) = start_zlm(serde_json::json!({"code": 0})).await;
+        state.zlm_client = Some(Arc::new(crate::zlm::ZlmClient::new(
+            "127.0.0.1",
+            port,
+            "test",
+        )));
+
+        let result = playback_stop(
+            State(state.clone()),
+            Path(("device".into(), "channel".into(), stream.clone())),
+        )
+        .await
+        .0;
+        assert_eq!(result.code, 0, "{}", result.msg);
+        assert_eq!(
+            closed.load(Ordering::SeqCst),
+            0,
+            "条目还在收尾方手里，不该去关流"
+        );
+        let entry = manager.get(&stream).await.expect("条目留给收尾方");
+        assert!(!entry.cleanup_pending);
+        assert!(manager.list_cleanup_pending().await.is_empty());
+    }
+
     #[test]
     fn playback_stream_ids_are_unique_for_concurrent_requests() {
         let ids: std::collections::HashSet<_> = std::thread::scope(|scope| {
@@ -1458,7 +1520,8 @@ impl PlaybackManager {
             .insert(session.stream_id.clone(), session);
     }
 
-    async fn mark_cleanup_pending(&self, mut session: PlaybackSession) {
+    /// 把一条回放标为待清理；列表里没有它时就补上一条。
+    pub(crate) async fn mark_cleanup_pending(&self, mut session: PlaybackSession) {
         session.cleanup_pending = true;
         let mut sessions = self.sessions.write().await;
         sessions
@@ -2405,6 +2468,15 @@ pub async fn playback_stop(
         match (state.sip_server.as_ref(), session.call_id.as_deref()) {
             (Some(sip), Some(call_id)) => {
                 let prior = sip.invite_session_manager().get(call_id).await;
+                if prior.as_ref().is_some_and(|invite| {
+                    invite.status
+                        == crate::sip::gb28181::invite_session::InviteSessionStatus::Terminating
+                }) {
+                    // 对话正被别人结束（媒体丢失后的收尾已经认领了它）。条目归收尾方：
+                    // 成功时它删条目，失败时它标待清理。这里删掉或重标，都会让恢复列表
+                    // 与设备上实际的对话对不上。
+                    return Json(ApiResult::<()>::success_empty());
+                }
                 if prior.is_some_and(|invite| {
                     invite.status
                         == crate::sip::gb28181::invite_session::InviteSessionStatus::Terminated

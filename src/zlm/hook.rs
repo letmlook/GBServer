@@ -640,11 +640,11 @@ fn apply_absolute_stream_count(
 
 /// Capture the original dialog before scheduling the ZLM check: unregister events
 /// carry no generation identifier and can arrive after a replacement stream starts.
-async fn schedule_live_media_loss_check(state: &AppState, data: &StreamChangedData) {
+async fn schedule_stream_loss_check(state: &AppState, data: &StreamChangedData) {
     if data.register || data.app != "rtp" || data.vhost != "__defaultVhost__" {
         return;
     }
-    schedule_live_rtp_loss_check(state, &data.stream, None, data.media_server_id.as_deref()).await;
+    schedule_media_loss_check(state, &data.stream, None, data.media_server_id.as_deref()).await;
 }
 
 // GB SIP media sessions currently allocate their RTP server on the primary
@@ -701,12 +701,21 @@ fn stale_rtp_timeout_reason(
         .then_some("回调到达得比收流超时窗口还早")
 }
 
-async fn schedule_live_rtp_loss_check(
+/// ZLM reports that the media of a GB dialog is gone: `on_rtp_server_timeout`, or
+/// `on_stream_changed` with `register=false`. Every dialog type goes through here:
+/// live (invited by the platform or pushed by a device), playback and download.
+///
+/// Until 2026-11-25 only live had the node check and the stale-callback gates; a
+/// playback or download was ended by stream name straight from the timeout hook,
+/// with no check at all, and an unregister event did not reach it. So a late
+/// callback or one from another node could end a healthy dialog.
+async fn schedule_media_loss_check(
     state: &AppState,
     stream_id: &str,
     callback_port: Option<u16>,
     media_server_id: Option<&str>,
 ) {
+    use crate::sip::gb28181::invite_session::InviteSessionStatus;
     let (Some(sip), Some(zlm), Some(server_id)) = (
         state.sip_server.as_ref(),
         state.zlm_client.as_ref(),
@@ -714,6 +723,8 @@ async fn schedule_live_rtp_loss_check(
     ) else {
         return;
     };
+    // GB SIP media sessions currently allocate their RTP server on the primary
+    // client. A same-named source on another node cannot confirm media arrival.
     if state.zlm_server_id(zlm).as_deref() != Some(server_id) {
         return;
     }
@@ -724,9 +735,7 @@ async fn schedule_live_rtp_loss_check(
     else {
         return;
     };
-    if session.stream_type != crate::sip::gb28181::invite_session::StreamType::Play
-        || session.status != crate::sip::gb28181::invite_session::InviteSessionStatus::Active
-    {
+    if session.status != InviteSessionStatus::Active {
         return;
     }
     if let Some(reason) = stale_rtp_timeout_reason(state, &session, callback_port, media_server_id)
@@ -736,24 +745,21 @@ async fn schedule_live_rtp_loss_check(
             callback_port = ?callback_port,
             dialog_port = ?session.rtp_port,
             reason,
-            "忽略不属于当前直播对话的 RTP 超时回调"
+            "忽略不属于当前对话的 RTP 超时回调"
         );
         return;
     }
     let sip = sip.clone();
     let zlm = zlm.clone();
+    let playback_manager = state.playback_manager.clone();
     let stream = stream_id.to_owned();
     tokio::spawn(async move {
         // ZLM can emit unregister before it removes the associated RTP listener.
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         match zlm.list_rtp_servers().await {
             Ok(servers) if !servers.iter().any(|server| server.stream_id == stream) => {
-                if let Err(error) = sip
-                    .send_bye_for_live_cleanup(&session.call_id, &stream)
-                    .await
-                {
-                    tracing::warn!("Live media-loss BYE failed stream={}: {}", stream, error);
-                }
+                end_dialog_after_media_loss(&sip, playback_manager.as_deref(), &session, &stream)
+                    .await;
             }
             Ok(_) => {}
             Err(error) => tracing::warn!(
@@ -763,6 +769,53 @@ async fn schedule_live_rtp_loss_check(
             ),
         }
     });
+}
+
+/// The listener is gone, so the dialog's media really is lost: end the dialog with
+/// one BYE. A playback also leaves the playback list, or — when its BYE could not be
+/// sent — stays there marked for retry.
+async fn end_dialog_after_media_loss(
+    sip: &crate::sip::SipServer,
+    playback_manager: Option<&crate::handlers::playback::PlaybackManager>,
+    session: &crate::sip::gb28181::invite_session::InviteSession,
+    stream_id: &str,
+) {
+    use crate::sip::gb28181::invite_session::StreamType;
+    let result = sip
+        .end_dialog_for_media_loss(&session.call_id, stream_id, session.stream_type.clone())
+        .await;
+    if session.stream_type != StreamType::Playback {
+        if let Err(error) = result {
+            tracing::warn!(
+                "Media-loss BYE for {:?} dialog {} could not be sent: {}",
+                session.stream_type,
+                session.call_id,
+                error
+            );
+        }
+        return;
+    }
+    let Some(manager) = playback_manager else {
+        return;
+    };
+    match result {
+        // Somebody else holds the dialog (a stop in progress, or another report of
+        // the same loss): they finish it, including the playback list entry.
+        Ok(None) => {}
+        Ok(Some(_)) => {
+            manager.remove(stream_id).await;
+        }
+        Err(error) => {
+            tracing::warn!(
+                "Playback {} lost its media but its BYE could not be sent; left for retry: {}",
+                session.call_id,
+                error
+            );
+            if let Some(entry) = manager.get(stream_id).await {
+                manager.mark_cleanup_pending(entry).await;
+            }
+        }
+    }
 }
 
 async fn sync_stream_changed(state: &AppState, data: &StreamChangedData) {
@@ -1424,7 +1477,7 @@ pub(crate) async fn handle_webhook_inner(
                     data.stream,
                     data.register
                 );
-                schedule_live_media_loss_check(&state, &data).await;
+                schedule_stream_loss_check(&state, &data).await;
                 sync_stream_changed(&state, &data).await;
 
                 let ws_msg = serde_json::json!({
@@ -1963,6 +2016,8 @@ pub(crate) async fn handle_webhook_inner(
         "on_rtp_server_timeout" => {
             // 载荷见 `RtpServerTimeoutData`：端口字段是 `local_port`，没有 `schema`。
             // 此前按 `RtpServerStartedData` 解析，端口一直取不到。
+            // 所有会话类型走同一条路：节点校验、新旧闸门、一次认领、一次 BYE。
+            // 回放与下载此前是按流名直接发 BYE 的。
             let parsed = serde_json::from_value::<RtpServerTimeoutData>(event.clone());
             match parsed {
                 Err(error) => {
@@ -1979,36 +2034,14 @@ pub(crate) async fn handle_webhook_inner(
                         data.local_port,
                         data.media_server_id.as_deref().unwrap_or("unknown")
                     );
-                    if let Some(ref sip_server) = state.sip_server {
-                        let sip = sip_server.as_ref();
-                        let session = sip
-                            .invite_session_manager()
-                            .get_by_zlm_stream_id(stream_id)
-                            .await;
-                        if session.as_ref().is_some_and(|s| {
-                            s.stream_type == crate::sip::gb28181::invite_session::StreamType::Play
-                        }) {
-                            schedule_live_rtp_loss_check(
-                                &state,
-                                stream_id,
-                                data.local_port,
-                                data.media_server_id.as_deref(),
-                            )
-                            .await;
-                        } else if session.is_some() {
-                            match sip.send_session_bye_by_stream_id(stream_id).await {
-                                Ok(call_id) => tracing::info!(
-                                    "Sent BYE for timed-out RTP session stream={} call_id={}",
-                                    stream_id,
-                                    call_id
-                                ),
-                                Err(error) => tracing::warn!(
-                                    "Failed to send BYE for timed-out RTP session stream={}: {}",
-                                    stream_id,
-                                    error
-                                ),
-                            }
-                        }
+                    if state.sip_server.is_some() {
+                        schedule_media_loss_check(
+                            &state,
+                            stream_id,
+                            data.local_port,
+                            data.media_server_id.as_deref(),
+                        )
+                        .await;
                     }
                 }
             }
@@ -3477,7 +3510,7 @@ mod tests {
             register: false,
             media_server_id: Some("primary".into()),
         };
-        schedule_live_media_loss_check(&state, &foreign).await;
+        schedule_stream_loss_check(&state, &foreign).await;
         let mut buf = [0u8; 2048];
         assert!(
             tokio::time::timeout(
@@ -3489,7 +3522,7 @@ mod tests {
             "foreign vhost stopped live dialog"
         );
 
-        schedule_live_rtp_loss_check(&state, "dev_ch", None, Some("primary")).await;
+        schedule_media_loss_check(&state, "dev_ch", None, Some("primary")).await;
         manager
             .update_status("old", InviteSessionStatus::Terminated)
             .await;
@@ -3506,7 +3539,7 @@ mod tests {
         );
 
         present.store(true, Ordering::SeqCst);
-        schedule_live_rtp_loss_check(&state, "dev_ch", None, Some("primary")).await;
+        schedule_media_loss_check(&state, "dev_ch", None, Some("primary")).await;
         assert!(tokio::time::timeout(
             std::time::Duration::from_millis(800),
             receiver.recv(&mut buf)
@@ -3520,7 +3553,7 @@ mod tests {
 
         present.store(false, Ordering::SeqCst);
         for _ in 0..4 {
-            schedule_live_rtp_loss_check(&state, "dev_ch", None, Some("primary")).await;
+            schedule_media_loss_check(&state, "dev_ch", None, Some("primary")).await;
         }
         let count =
             tokio::time::timeout(std::time::Duration::from_secs(2), receiver.recv(&mut buf))
@@ -3595,18 +3628,55 @@ mod tests {
         state: crate::AppState,
         sip: std::sync::Arc<crate::sip::SipServer>,
         receiver: tokio::net::UdpSocket,
+        /// The text of the BYE received last, if any.
+        last_bye: std::sync::Mutex<Option<String>>,
         web: tokio::task::JoinHandle<()>,
     }
 
     impl LiveRig {
         /// `opened_ago`：这个进程多久之前打开了 `rtp_port`；`None` 表示没打开过。
         async fn new(rtp_port: u16, opened_ago: Option<std::time::Duration>) -> Self {
-            use crate::sip::gb28181::invite_session::{
-                InviteSession, InviteSessionStatus, StreamType,
-            };
+            Self::build(
+                crate::sip::gb28181::invite_session::StreamType::Play,
+                Some(rtp_port),
+                opened_ago,
+                false,
+            )
+            .await
+        }
+
+        /// 换一种会话类型（回放、下载）搭同样的环境。
+        async fn for_stream_type(
+            stream_type: crate::sip::gb28181::invite_session::StreamType,
+            rtp_port: u16,
+            opened_ago: Option<std::time::Duration>,
+        ) -> Self {
+            Self::build(stream_type, Some(rtp_port), opened_ago, false).await
+        }
+
+        /// 假 ZLM 上这条流的收流监听**还在**：流只是短暂注销，马上会回来。
+        async fn with_listener(
+            stream_type: crate::sip::gb28181::invite_session::StreamType,
+        ) -> Self {
+            Self::build(stream_type, None, None, true).await
+        }
+
+        async fn build(
+            stream_type: crate::sip::gb28181::invite_session::StreamType,
+            rtp_port: Option<u16>,
+            opened_ago: Option<std::time::Duration>,
+            listener_present: bool,
+        ) -> Self {
+            use crate::sip::gb28181::invite_session::{InviteSession, InviteSessionStatus};
             let router = axum::Router::new().route(
                 "/index/api/listRtpServer",
-                axum::routing::get(|| async { axum::Json(serde_json::json!({"code":0})) }),
+                axum::routing::get(move || async move {
+                    if listener_present {
+                        axum::Json(serde_json::json!({"code":0,"data":[{"port":30000,"stream_id":"dev_ch"}]}))
+                    } else {
+                        axum::Json(serde_json::json!({"code":0}))
+                    }
+                }),
             );
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let zlm_port = listener.local_addr().unwrap().port();
@@ -3624,17 +3694,22 @@ mod tests {
                 "live-call",
                 "dev",
                 "ch",
-                StreamType::Play,
+                stream_type.clone(),
                 receiver.local_addr().unwrap(),
             );
             session.set_zlm_stream("dev_ch", "rtp");
-            session.set_rtp_port(rtp_port);
+            // 对话内的请求（BYE）要有双方的 tag 和严格递增的序号。
+            session.set_local_dialog("local-tag", 1);
+            session.set_remote_tag("remote-tag");
+            if let Some(port) = rtp_port {
+                session.set_rtp_port(port);
+            }
             session.status = InviteSessionStatus::Active;
             sip.invite_session_manager().create(session).await;
             let zlm =
                 std::sync::Arc::new(crate::zlm::ZlmClient::new("127.0.0.1", zlm_port, "secret"));
-            if let Some(ago) = opened_ago {
-                zlm.note_rtp_port_opened_at(rtp_port, std::time::Instant::now() - ago);
+            if let (Some(port), Some(ago)) = (rtp_port, opened_ago) {
+                zlm.note_rtp_port_opened_at(port, std::time::Instant::now() - ago);
             }
             state.zlm_client = Some(zlm.clone());
             state.zlm_clients.insert("primary".into(), zlm);
@@ -3643,8 +3718,118 @@ mod tests {
                 state,
                 sip,
                 receiver,
+                last_bye: std::sync::Mutex::new(None),
                 web,
             }
+        }
+
+        /// 起流成功后回放管理器里会有一条。没有它，媒体丢失后就无处标「待清理」。
+        async fn with_playback_entry(mut self) -> Self {
+            // 生产环境启动时就会建这张表；测试库只导了 init SQL，没有它。
+            crate::db::playback_recovery::ensure_table(&self.state.pool)
+                .await
+                .unwrap();
+            let manager = crate::handlers::playback::PlaybackManager::new();
+            manager
+                .create(crate::handlers::playback::PlaybackSession {
+                    stream_id: "dev_ch".into(),
+                    call_id: Some("live-call".into()),
+                    device_id: "dev".into(),
+                    channel_id: "ch".into(),
+                    app: "rtp".into(),
+                    stream: "dev_ch".into(),
+                    media_server_id: Some("primary".into()),
+                    schema: "rtsp".into(),
+                    start_time: String::new(),
+                    end_time: None,
+                    current_time: String::new(),
+                    speed: 1.0,
+                    paused: false,
+                    source: "gb28181_playback_invite".into(),
+                    cleanup_pending: false,
+                })
+                .await;
+            self.state.playback_manager = Some(std::sync::Arc::new(manager));
+            self
+        }
+
+        async fn playback_entry(&self) -> Option<crate::handlers::playback::PlaybackSession> {
+            self.state.playback_manager.as_ref()?.get("dev_ch").await
+        }
+
+        /// 起流过程的恢复日志行：发 INVITE 之前写入「呼叫中」，收到 200 OK 时推进为
+        /// 「活动」并记下远端 tag。序号停在 1。
+        async fn journal_playback(&self) {
+            crate::db::playback_recovery::insert(
+                &self.state.pool,
+                &crate::db::playback_recovery::RecoveryRecord {
+                    stream_id: "dev_ch".into(),
+                    call_id: "live-call".into(),
+                    device_id: "dev".into(),
+                    channel_id: "ch".into(),
+                    ssrc: "1200000001".into(),
+                    peer_addr: "127.0.0.1:15060".into(),
+                    transport: "unknown".into(),
+                    local_tag: Some("local-tag".into()),
+                    remote_tag: None,
+                    media_server_id: "primary".into(),
+                    app: "rtp".into(),
+                    state: "inviting".into(),
+                    last_cseq: 1,
+                    media_port: Some(30000),
+                    created_at: None,
+                    updated_at: None,
+                },
+            )
+            .await
+            .unwrap();
+            assert!(
+                self.sip
+                    .journal_playback_dialog("live-call", "dev_ch")
+                    .await,
+                "对话缺少远端 tag"
+            );
+        }
+
+        async fn journal(&self) -> Option<crate::db::playback_recovery::RecoveryRecord> {
+            crate::db::playback_recovery::get(&self.state.pool, "dev_ch")
+                .await
+                .unwrap()
+        }
+
+        /// 让这个对话的 BYE 发不出去：信令传输不可用（设备掉线时正是这样）。
+        async fn lose_transport(&self) {
+            self.sip.take_test_udp_socket().await;
+        }
+
+        async fn restore_transport(&self) {
+            self.sip
+                .set_test_udp_socket(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap())
+                .await;
+        }
+
+        /// The CSeq number of the BYE received last.
+        fn last_bye_cseq(&self) -> u32 {
+            let text = self.last_bye.lock().unwrap().clone().unwrap();
+            let line = text
+                .lines()
+                .find(|line| line.to_ascii_lowercase().starts_with("cseq:"))
+                .unwrap();
+            line.split_whitespace().nth(1).unwrap().parse().unwrap()
+        }
+
+        /// 流注销事件（`on_stream_changed register=false`）。同一次丢失里 ZLM 会按
+        /// 每种协议各发一条。
+        fn unregister_event(schema: &str) -> serde_json::Value {
+            serde_json::json!({
+                "hook_name": "on_stream_changed",
+                "schema": schema,
+                "app": "rtp",
+                "stream": "dev_ch",
+                "vhost": "__defaultVhost__",
+                "register": false,
+                "mediaServerId": "primary"
+            })
         }
 
         /// 2026-11-25 在真实 ZLM 上抓到的 `on_rtp_server_timeout` 载荷，逐字段照抄
@@ -3676,7 +3861,9 @@ mod tests {
             )
             .await
             {
-                assert!(std::str::from_utf8(&buf[..count]).unwrap().contains("BYE"));
+                let text = std::str::from_utf8(&buf[..count]).unwrap().to_owned();
+                assert!(text.contains("BYE"), "{text}");
+                *self.last_bye.lock().unwrap() = Some(text);
                 byes += 1;
             }
             byes
@@ -3838,6 +4025,189 @@ mod tests {
         );
         assert_eq!(rig.status().await, InviteSessionStatus::Terminated);
         rig.web.abort();
+    }
+
+    /// 回放的流没了（设备停了推流，ZLM 超时后自己关掉收流端口）：对话结束，
+    /// 回放列表里也不再留着它。此前回放的收流超时不看节点、不辨新旧，直接按流名发 BYE。
+    #[tokio::test]
+    async fn playback_media_loss_ends_the_dialog_and_the_playback() {
+        use crate::sip::gb28181::invite_session::{InviteSessionStatus, StreamType};
+        let window = LiveRig::timeout_window();
+        let rig = LiveRig::for_stream_type(
+            StreamType::Playback,
+            30000,
+            Some(window + std::time::Duration::from_secs(1)),
+        )
+        .await
+        .with_playback_entry()
+        .await;
+        rig.journal_playback().await;
+        assert_eq!(
+            rig.deliver(LiveRig::timeout_event(serde_json::json!(30000)))
+                .await,
+            1
+        );
+        assert_eq!(
+            rig.last_bye_cseq(),
+            2,
+            "BYE 是对话内请求，序号在 INVITE 之后"
+        );
+        assert_eq!(rig.status().await, InviteSessionStatus::Terminated);
+        assert!(
+            rig.playback_entry().await.is_none(),
+            "回放列表里不应再留着它"
+        );
+        assert!(rig.journal().await.is_none(), "对话结束，恢复日志随之删除");
+        rig.web.abort();
+    }
+
+    /// 同一次丢失会报好几遍：超时回调、每种协议各一条的注销事件、hook 的重试。
+    /// 下载以超时作为结束信号，对话只能结束一次。
+    #[tokio::test]
+    async fn download_media_loss_sends_exactly_one_bye_however_often_it_is_reported() {
+        use crate::sip::gb28181::invite_session::{InviteSessionStatus, StreamType};
+        let window = LiveRig::timeout_window();
+        let rig = LiveRig::for_stream_type(
+            StreamType::Download,
+            30000,
+            Some(window + std::time::Duration::from_secs(1)),
+        )
+        .await;
+        let mut byes = 0;
+        for _ in 0..2 {
+            byes += rig
+                .deliver(LiveRig::timeout_event(serde_json::json!(30000)))
+                .await;
+        }
+        for schema in ["rtsp", "rtmp", "fmp4", "ts"] {
+            byes += rig.deliver(LiveRig::unregister_event(schema)).await;
+        }
+        assert_eq!(byes, 1);
+        assert_eq!(rig.status().await, InviteSessionStatus::Terminated);
+        rig.web.abort();
+    }
+
+    /// 回放的 BYE 发不出去（设备掉了，信令传输不可用）：对话保留为待清理 —— 删掉它
+    /// 就再也没有办法结束设备侧的对话 —— 恢复日志和回放列表都标出来等重试。
+    /// 预留过的序号不回收。
+    #[tokio::test]
+    async fn playback_media_loss_whose_bye_cannot_be_sent_is_left_for_retry() {
+        use crate::sip::gb28181::invite_session::{InviteSessionStatus, StreamType};
+        let window = LiveRig::timeout_window();
+        let rig = LiveRig::for_stream_type(
+            StreamType::Playback,
+            30000,
+            Some(window + std::time::Duration::from_secs(1)),
+        )
+        .await
+        .with_playback_entry()
+        .await;
+        rig.journal_playback().await;
+        rig.lose_transport().await;
+        assert_eq!(
+            rig.deliver(LiveRig::timeout_event(serde_json::json!(30000)))
+                .await,
+            0
+        );
+        assert_eq!(
+            rig.status().await,
+            InviteSessionStatus::Active,
+            "对话要留着等重试"
+        );
+        assert!(
+            rig.playback_entry()
+                .await
+                .is_some_and(|entry| entry.cleanup_pending),
+            "回放条目应标为待清理"
+        );
+        let saved = rig.journal().await.unwrap();
+        assert_eq!(saved.state, "cleanup_pending");
+        assert_eq!(saved.last_cseq, 2, "预留过的序号不回收");
+
+        // hook 会自己重试（默认 3 秒后一次）；传输恢复后这一次上报结束对话，序号是新的。
+        rig.restore_transport().await;
+        assert_eq!(
+            rig.deliver(LiveRig::timeout_event(serde_json::json!(30000)))
+                .await,
+            1
+        );
+        assert_eq!(rig.last_bye_cseq(), 3);
+        assert_eq!(rig.status().await, InviteSessionStatus::Terminated);
+        assert!(rig.playback_entry().await.is_none());
+        assert!(rig.journal().await.is_none(), "对话结束，恢复日志随之删除");
+        rig.web.abort();
+    }
+
+    /// 媒体只在主节点上收；别的节点报的丢失与这条对话无关。此前回放和下载不看节点。
+    #[tokio::test]
+    async fn media_loss_from_another_node_spares_playback_and_download_dialogs() {
+        use crate::sip::gb28181::invite_session::{InviteSessionStatus, StreamType};
+        for stream_type in [StreamType::Playback, StreamType::Download] {
+            let rig = LiveRig::for_stream_type(stream_type.clone(), 30000, None).await;
+            let mut event = LiveRig::timeout_event(serde_json::json!(30000));
+            event["mediaServerId"] = serde_json::json!("other");
+            assert_eq!(rig.deliver(event).await, 0, "{stream_type:?}");
+            let mut event = LiveRig::unregister_event("rtsp");
+            event["mediaServerId"] = serde_json::json!("other");
+            assert_eq!(rig.deliver(event).await, 0, "{stream_type:?}");
+            assert_eq!(rig.status().await, InviteSessionStatus::Active);
+            rig.web.abort();
+        }
+    }
+
+    /// 顶替进来的回放用的是新端口；上一个回放的端口报的超时是迟到的，不能伤到它。
+    #[tokio::test]
+    async fn late_timeout_for_the_previous_port_spares_the_replacement_playback() {
+        use crate::sip::gb28181::invite_session::{InviteSessionStatus, StreamType};
+        let window = LiveRig::timeout_window();
+        let rig = LiveRig::for_stream_type(StreamType::Playback, 30001, Some(window * 2)).await;
+        assert_eq!(
+            rig.deliver(LiveRig::timeout_event(serde_json::json!(30000)))
+                .await,
+            0
+        );
+        assert_eq!(rig.status().await, InviteSessionStatus::Active);
+        rig.web.abort();
+    }
+
+    /// 流注销同样说明流没了：收流监听确实不在了才结束对话。
+    #[tokio::test]
+    async fn stream_unregister_ends_playback_and_download_dialogs_once_the_listener_is_gone() {
+        use crate::sip::gb28181::invite_session::{InviteSessionStatus, StreamType};
+        for stream_type in [StreamType::Playback, StreamType::Download] {
+            let rig = LiveRig::for_stream_type(stream_type.clone(), 30000, None).await;
+            assert_eq!(
+                rig.deliver(LiveRig::unregister_event("rtsp")).await,
+                1,
+                "{stream_type:?}"
+            );
+            assert_eq!(
+                rig.status().await,
+                InviteSessionStatus::Terminated,
+                "{stream_type:?}"
+            );
+            rig.web.abort();
+        }
+    }
+
+    /// 监听还在就不动：流可能只是短暂注销又注册回来。
+    #[tokio::test]
+    async fn stream_unregister_spares_a_dialog_whose_listener_is_still_there() {
+        use crate::sip::gb28181::invite_session::{InviteSessionStatus, StreamType};
+        for stream_type in [StreamType::Play, StreamType::Playback, StreamType::Download] {
+            let rig = LiveRig::with_listener(stream_type.clone()).await;
+            assert_eq!(
+                rig.deliver(LiveRig::unregister_event("rtsp")).await,
+                0,
+                "{stream_type:?}"
+            );
+            assert_eq!(
+                rig.status().await,
+                InviteSessionStatus::Active,
+                "{stream_type:?}"
+            );
+            rig.web.abort();
+        }
     }
 
     /// 这个进程没打开过的端口不参与时间闸：别把重启后第一个超时也拦掉。
