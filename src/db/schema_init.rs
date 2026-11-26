@@ -928,8 +928,13 @@ mod tests {
     }
 
     async fn table_exists(pool: &Pool, table: &str) -> bool {
-        let sql =
-            pool.sql("SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_name = ?)");
+        // MySQL 的 information_schema.tables 列出整个服务器上所有库的表：不限定当前库的话，
+        // 同一台服务器上别的已初始化的库会让刚建的空库看起来不空。
+        let sql = if pool.dialect().is_mysql() {
+            pool.sql("SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?)")
+        } else {
+            pool.sql("SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_name = ?)")
+        };
         crate::dispatch!(pool, |p| {
             sqlx::query_scalar(&sql).bind(table).fetch_one(p)
         })
