@@ -99,6 +99,9 @@ class DeviceConfig:
     # 这个文件出现时停止发 RTP，对话与注册都保持不变 —— 设备侧断流（摄像头或编码器
     # 出故障）就是这个样子。None = 一直推。
     rtp_stop_file: Optional[str] = None
+    # 收到 BYE 后继续推流（照常回 200 OK）：模拟不认 BYE 的设备。平台没能关掉收流端口时，
+    # 这个端口会被它一直占着。
+    keep_rtp_after_bye: bool = False
     # 非 200 时直接拒绝 INVITE，不建立会话或发送媒体。
     invite_status: int = 200
     # 每路流的 RTP 负载类型（GB28181 常用 96 = PS）
@@ -1590,10 +1593,12 @@ class SipDeviceMock:
             # 对话无效 ⇒ 设备按"没收到停止指令"继续推流（不清理 invite 状态）
             return
 
-        # 对话有效 ⇒ 停止推流（真实设备收到 BYE 就停发 RTP）
-        sender = self._rtp_senders.pop(call_id, None)
-        if sender:
-            sender.stop()
+        # 对话有效 ⇒ 停止推流（真实设备收到 BYE 就停发 RTP）。
+        # `--keep-rtp-after-bye` 模拟不认 BYE 的设备：照常应答，但继续推流。
+        if not self.cfg.keep_rtp_after_bye:
+            sender = self._rtp_senders.pop(call_id, None)
+            if sender:
+                sender.stop()
         payload = (
             f"{SIP_VERSION} 200 OK\r\n"
             f"Via: {SIP_VERSION}/UDP {addr[0]}:{addr[1]};rport;branch={branch}\r\n"
@@ -1871,6 +1876,10 @@ def main():
         help="收到 INVITE 后自动挂断的秒数（0=不自动挂断，用于测试平台侧 BYE）",
     )
     parser.add_argument(
+        "--keep-rtp-after-bye", action="store_true",
+        help="收到 BYE 后继续推流（照常回 200 OK），模拟不认 BYE 的设备（需要 --send-rtp）",
+    )
+    parser.add_argument(
         "--rtp-stop-file", default=None,
         help="这个文件出现时停止发 RTP，对话与注册保持不变，模拟设备侧断流"
              "（用于验证平台的媒体丢失处理；需要 --send-rtp）",
@@ -1921,6 +1930,7 @@ def main():
 
     cfg.send_rtp = args.send_rtp
     cfg.rtp_stop_file = args.rtp_stop_file
+    cfg.keep_rtp_after_bye = args.keep_rtp_after_bye
     cfg.video_send_port = args.video_send_port
     mock = SipDeviceMock(
         cfg, server_addr, args.local_port, args.auto_register, args.auto_keepalive,

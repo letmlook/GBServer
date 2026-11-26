@@ -1,5 +1,6 @@
 pub mod address_builder;
 pub mod auth;
+pub mod cleanup_queue;
 pub mod client;
 pub mod health_checker;
 pub mod hook;

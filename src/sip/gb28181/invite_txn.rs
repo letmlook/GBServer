@@ -298,9 +298,14 @@ mod tests {
             src.contains("invite_manager_cleanup.cleanup_expired"),
             "已终止的 INVITE 会话必须接上 cleanup_expired —— 否则它们在内存里持续累积"
         );
+        // 去掉空白再找：这条调用参数多，rustfmt 会把它折成好几行。
+        // 关不掉的那一次由清理队列接着重试（`cleanup_queue::AFTER_BYE`）。
+        let compact: String = src.chars().filter(|c| !c.is_whitespace()).collect();
         assert!(
-            src.contains("close_rtp_server(old_stream)"),
-            "覆盖旧会话前必须回收它的 ZLM 收流端口 —— 否则端口泄漏"
+            compact.contains(
+                ".close_rtp_server_eventually(old_stream,old.rtp_port,cleanup_queue::AFTER_BYE,"
+            ),
+            "覆盖旧会话前必须回收它的 ZLM 收流端口，关不掉要留给后台重试 —— 否则端口泄漏"
         );
     }
 

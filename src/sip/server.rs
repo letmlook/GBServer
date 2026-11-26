@@ -108,7 +108,22 @@ use crate::sip::gb28181::stream_reconnect::StreamReconnectManager;
 use crate::sip::gb28181::talk::{build_talk_sdp as build_audio_sdp, TalkManager, TalkStatus};
 use crate::sip::gb28181::{DeviceManager, SessionManager, XmlParser};
 use crate::sip::transport::tcp::{TcpConnectionManager, TcpListener};
+use crate::zlm::cleanup_queue;
 use crate::zlm::ZlmClient;
+
+/// 起流失败后收回为它开的收流端口；ZLM 没关掉就留给后台重试。
+async fn release_after_failed_start(zlm: &ZlmClient, stream_id: &str, port: u16) {
+    if let Err(error) = zlm
+        .close_rtp_server_eventually(stream_id, Some(port), cleanup_queue::AFTER_FAILED_START)
+        .await
+    {
+        tracing::warn!(
+            "start_live_stream: ZLM stream {} left open after a failed start, retried later: {}",
+            stream_id,
+            error
+        );
+    }
+}
 
 /// 新注册设备的默认**流模式**（平台拉媒体流时用的传输模式）。
 ///
@@ -1522,9 +1537,16 @@ impl SipServer {
                             if let Some(ref stream_id) = session.zlm_stream_id {
                                 // best-effort 清理，但失败要留痕：RTP server 未关掉
                                 // 会一直占着收流端口
-                                if let Err(e) = zlm.close_rtp_server(stream_id).await {
+                                if let Err(e) = zlm
+                                    .close_rtp_server_eventually(
+                                        stream_id,
+                                        session.rtp_port,
+                                        cleanup_queue::AFTER_BYE,
+                                    )
+                                    .await
+                                {
                                     tracing::warn!(
-                                        "会话超时清理 ZLM RTP server 失败 stream={}: {}",
+                                        "会话超时清理 ZLM RTP server 失败，稍后重试 stream={}: {}",
                                         stream_id,
                                         e
                                     );
@@ -3783,9 +3805,16 @@ impl SipServer {
                 if let Some(old_stream) = old.zlm_stream_id.as_ref() {
                     if zlm_stream_key.as_ref() != Some(old_stream) {
                         if let Some(zlm) = zlm_client.as_ref() {
-                            if let Err(e) = zlm.close_rtp_server(old_stream).await {
+                            if let Err(e) = zlm
+                                .close_rtp_server_eventually(
+                                    old_stream,
+                                    old.rtp_port,
+                                    cleanup_queue::AFTER_BYE,
+                                )
+                                .await
+                            {
                                 tracing::warn!(
-                                    "回收旧 INVITE 会话的 ZLM 收流端口失败 stream={}: {}",
+                                    "回收旧 INVITE 会话的 ZLM 收流端口失败，稍后重试 stream={}: {}",
                                     old_stream,
                                     e
                                 );
@@ -4291,8 +4320,20 @@ impl SipServer {
                         && owner.as_ref().is_some_and(|s| s.call_id == call_id)
                     {
                         if let Some(zlm) = zlm_client.as_ref() {
-                            if let Err(e) = zlm.close_rtp_server(&stream_id).await {
-                                tracing::error!("Failed to close ZLM stream: {}", e);
+                            let port = current.as_ref().and_then(|session| session.rtp_port);
+                            if let Err(e) = zlm
+                                .close_rtp_server_eventually(
+                                    &stream_id,
+                                    port,
+                                    cleanup_queue::AFTER_BYE,
+                                )
+                                .await
+                            {
+                                tracing::warn!(
+                                    "ZLM stream {} left open after BYE, retried later: {}",
+                                    stream_id,
+                                    e
+                                );
                             } else {
                                 tracing::info!("ZLM stream closed: {}", stream_id);
                             }
@@ -4309,8 +4350,19 @@ impl SipServer {
             } else {
                 if let Some(ref zlm) = zlm_client {
                     if let Some(ref stream_id) = session.zlm_stream_id {
-                        if let Err(e) = zlm.close_rtp_server(stream_id).await {
-                            tracing::error!("Failed to close ZLM stream: {}", e);
+                        if let Err(e) = zlm
+                            .close_rtp_server_eventually(
+                                stream_id,
+                                session.rtp_port,
+                                cleanup_queue::AFTER_BYE,
+                            )
+                            .await
+                        {
+                            tracing::warn!(
+                                "ZLM stream {} left open after BYE, retried later: {}",
+                                stream_id,
+                                e
+                            );
                         } else {
                             tracing::info!("ZLM stream closed: {}", stream_id);
                         }
@@ -4324,8 +4376,15 @@ impl SipServer {
         if let Some(mut session) = talk_manager.get(&call_id).await {
             if let Some(ref zlm) = zlm_client {
                 if let Some(ref stream_id) = session.zlm_stream_id {
-                    if let Err(e) = zlm.close_rtp_server(stream_id).await {
-                        tracing::error!("Failed to close talk ZLM stream: {}", e);
+                    if let Err(e) = zlm
+                        .close_rtp_server_eventually(stream_id, None, cleanup_queue::AFTER_BYE)
+                        .await
+                    {
+                        tracing::warn!(
+                            "Talk ZLM stream {} left open after BYE, retried later: {}",
+                            stream_id,
+                            e
+                        );
                     } else {
                         tracing::info!("Talk ZLM stream closed: {}", stream_id);
                     }
@@ -4565,8 +4624,19 @@ impl SipServer {
         if let Some(mut session) = invite_session_manager.get(&call_id).await {
             if let Some(ref zlm) = zlm_client {
                 if let Some(ref stream_id) = session.zlm_stream_id {
-                    if let Err(e) = zlm.close_rtp_server(stream_id).await {
-                        tracing::error!("Failed to close ZLM stream on CANCEL: {}", e);
+                    if let Err(e) = zlm
+                        .close_rtp_server_eventually(
+                            stream_id,
+                            session.rtp_port,
+                            cleanup_queue::AFTER_FAILED_START,
+                        )
+                        .await
+                    {
+                        tracing::warn!(
+                            "ZLM stream {} left open after CANCEL, retried later: {}",
+                            stream_id,
+                            e
+                        );
                     } else {
                         tracing::info!("ZLM stream closed on CANCEL: {}", stream_id);
                     }
@@ -4579,8 +4649,19 @@ impl SipServer {
         if let Some(mut session) = talk_manager.get(&call_id).await {
             if let Some(ref zlm) = zlm_client {
                 if let Some(ref stream_id) = session.zlm_stream_id {
-                    if let Err(e) = zlm.close_rtp_server(stream_id).await {
-                        tracing::error!("Failed to close talk ZLM stream on CANCEL: {}", e);
+                    if let Err(e) = zlm
+                        .close_rtp_server_eventually(
+                            stream_id,
+                            None,
+                            cleanup_queue::AFTER_FAILED_START,
+                        )
+                        .await
+                    {
+                        tracing::warn!(
+                            "Talk ZLM stream {} left open after CANCEL, retried later: {}",
+                            stream_id,
+                            e
+                        );
                     } else {
                         tracing::info!("Talk ZLM stream closed on CANCEL: {}", stream_id);
                     }
@@ -7216,7 +7297,16 @@ f=v/1/96/1/2/1/1/0
 
         if let Some(ref stream_id) = session.zlm_stream_id {
             if let Some(ref zlm) = self.zlm_client {
-                let _ = zlm.close_rtp_server(stream_id).await;
+                if let Err(e) = zlm
+                    .close_rtp_server_eventually(stream_id, None, cleanup_queue::AFTER_BYE)
+                    .await
+                {
+                    tracing::warn!(
+                        "ZLM stream {} left open after BYE, retried later: {}",
+                        stream_id,
+                        e
+                    );
+                }
             }
         }
 
@@ -7472,7 +7562,16 @@ f=v/1/96/1/2/1/1/0
 
         if let Some(ref stream_id) = session.zlm_stream_id {
             if let Some(ref zlm) = self.zlm_client {
-                let _ = zlm.close_rtp_server(stream_id).await;
+                if let Err(e) = zlm
+                    .close_rtp_server_eventually(stream_id, None, cleanup_queue::AFTER_BYE)
+                    .await
+                {
+                    tracing::warn!(
+                        "ZLM stream {} left open after BYE, retried later: {}",
+                        stream_id,
+                        e
+                    );
+                }
             }
         }
         self.broadcast_manager.terminate(call_id).await;
@@ -7785,7 +7884,20 @@ f=v/1/96/1/2/1/1/0
 
         if let (true, Some(ref stream_id)) = (close_rtp, &session.zlm_stream_id) {
             if let Some(ref zlm) = self.zlm_client {
-                let _ = zlm.close_rtp_server(stream_id).await;
+                if let Err(e) = zlm
+                    .close_rtp_server_eventually(
+                        stream_id,
+                        session.rtp_port,
+                        cleanup_queue::AFTER_BYE,
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        "ZLM stream {} left open after BYE, retried later: {}",
+                        stream_id,
+                        e
+                    );
+                }
             }
         }
 
@@ -8671,9 +8783,13 @@ f=v/1/96/1/2/1/1/0
                 stream_id,
                 info.port
             );
-            zlm.close_rtp_server(&stream_id)
-                .await
-                .map_err(|_| anyhow::anyhow!("无法关闭残留 RTP 服务"))?;
+            zlm.close_rtp_server_eventually(
+                &stream_id,
+                Some(info.port),
+                cleanup_queue::LEFT_BY_PREVIOUS_RUN,
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("无法关闭残留 RTP 服务"))?;
         }
 
         // Do not let the previous stream's early notification satisfy this start.
@@ -8717,7 +8833,7 @@ f=v/1/96/1/2/1/1/0
             {
                 Ok(value) => value,
                 Err(error) => {
-                    let _ = zlm.close_rtp_server(&stream_id).await;
+                    release_after_failed_start(zlm.as_ref(), &stream_id, rtp_server.port).await;
                     return Err(error);
                 }
             };
@@ -8764,7 +8880,7 @@ f=v/1/96/1/2/1/1/0
             }
             .await;
             if let Err(error) = result {
-                let _ = zlm.close_rtp_server(&stream_id).await;
+                release_after_failed_start(zlm.as_ref(), &stream_id, rtp_server.port).await;
                 let _ = self.send_session_bye_by_call_id(&call_id).await;
                 return Err(error);
             }
@@ -8806,13 +8922,7 @@ f=v/1/96/1/2/1/1/0
             }
             Err(e) => {
                 // 媒体没到位就把收流端口还回去，避免端口泄漏
-                if let Err(ce) = zlm.close_rtp_server(&stream_id).await {
-                    tracing::debug!(
-                        "start_live_stream: close_rtp_server({}) after failure: {}",
-                        stream_id,
-                        ce
-                    );
-                }
+                release_after_failed_start(zlm.as_ref(), &stream_id, rtp_server.port).await;
                 Err(e)
             }
         }
@@ -10749,6 +10859,170 @@ mod dialog_tag_tests {
                 .status,
             InviteSessionStatus::Active
         );
+        web.abort();
+    }
+
+    /// 平台的 BYE 发出去了，ZLM 却没关掉收流端口：这条流进重试队列，端口一起记下。
+    #[tokio::test]
+    async fn a_bye_whose_listener_stays_open_leaves_it_for_retry() {
+        let router = axum::Router::new().route(
+            "/index/api/closeRtpServer",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({"code":-300, "msg":"rejected"}))
+            }),
+        );
+        let web_socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let web_port = web_socket.local_addr().unwrap().port();
+        let web = tokio::spawn(async move { axum::serve(web_socket, router).await.unwrap() });
+        let state = crate::test_support::app_state().await;
+        let mut server = SipServer::new(SipConfig::default(), state.pool.clone(), None);
+        let client = Arc::new(crate::zlm::ZlmClient::new("127.0.0.1", web_port, "secret"));
+        server.set_zlm_client(Some(client.clone()));
+        server
+            .set_test_udp_socket(UdpSocket::bind("127.0.0.1:0").await.unwrap())
+            .await;
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut session = InviteSession::new(
+            "call",
+            "device",
+            "channel",
+            StreamType::Play,
+            peer.local_addr().unwrap(),
+        );
+        session.set_zlm_stream("device_channel", "rtp");
+        session.set_rtp_port(30000);
+        session.set_local_dialog("local", 1);
+        session.set_remote_tag("remote");
+        session.status = InviteSessionStatus::Active;
+        server.invite_session_manager.create(session).await;
+
+        server.send_session_bye_by_call_id("call").await.unwrap();
+        let pending = client
+            .cleanup_queue()
+            .get("device_channel")
+            .expect("the open listener was dropped");
+        assert_eq!(pending.port, Some(30000));
+        web.abort();
+    }
+
+    /// 设备先挂断时同理。
+    #[tokio::test]
+    async fn a_device_bye_whose_listener_stays_open_leaves_it_for_retry() {
+        let router = axum::Router::new().route(
+            "/index/api/closeRtpServer",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({"code":-300, "msg":"rejected"}))
+            }),
+        );
+        let web_socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let web_port = web_socket.local_addr().unwrap().port();
+        let web = tokio::spawn(async move { axum::serve(web_socket, router).await.unwrap() });
+        let state = crate::test_support::app_state().await;
+        let mut server = SipServer::new(SipConfig::default(), state.pool.clone(), None);
+        let client = Arc::new(crate::zlm::ZlmClient::new("127.0.0.1", web_port, "secret"));
+        server.set_zlm_client(Some(client.clone()));
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut session = InviteSession::new(
+            "call",
+            "device",
+            "channel",
+            StreamType::Play,
+            peer.local_addr().unwrap(),
+        );
+        session.set_zlm_stream("device_channel", "rtp");
+        session.set_rtp_port(30000);
+        session.status = InviteSessionStatus::Active;
+        server.invite_session_manager.create(session).await;
+
+        let raw = "BYE sip:channel@127.0.0.1 SIP/2.0\r\n\
+            Via: SIP/2.0/UDP device:5060;branch=z9hG4bKbye;rport\r\n\
+            From: <sip:device@localhost>;tag=device\r\n\
+            To: <sip:server@localhost>;tag=local\r\n\
+            Call-ID: call\r\n\
+            CSeq: 2 BYE\r\n\
+            Max-Forwards: 70\r\n\
+            Content-Length: 0\r\n\r\n";
+        let SipMessage::Request(req) = Parser::parse(raw.as_bytes()).unwrap() else {
+            panic!("expected request")
+        };
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        SipServer::handle_bye(
+            req,
+            &server.session_manager,
+            &server.invite_session_manager,
+            &server.talk_manager,
+            &server.zlm_client,
+            &socket,
+            peer.local_addr().unwrap(),
+            &server.send_rtp_manager,
+        )
+        .await
+        .unwrap();
+        let pending = client
+            .cleanup_queue()
+            .get("device_channel")
+            .expect("the open listener was dropped");
+        assert_eq!(pending.port, Some(30000));
+        web.abort();
+    }
+
+    /// 起流没成功（设备不应答 INVITE，等媒体超时）：为它开的收流端口要收回；
+    /// ZLM 没关掉就带着端口号进重试队列。
+    #[tokio::test]
+    async fn a_live_start_that_fails_leaves_an_unclosed_port_for_retry() {
+        let router = axum::Router::new()
+            .route(
+                "/index/api/getMediaList",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({"code":0,"data":[]}))
+                }),
+            )
+            .route(
+                "/index/api/listRtpServer",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({"code":0,"data":[]}))
+                }),
+            )
+            .route(
+                "/index/api/openRtpServer",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({"code":0,"port":30001}))
+                }),
+            )
+            .route(
+                "/index/api/closeRtpServer",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({"code":-300,"msg":"rejected"}))
+                }),
+            );
+        let web_socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let web_port = web_socket.local_addr().unwrap().port();
+        let web = tokio::spawn(async move { axum::serve(web_socket, router).await.unwrap() });
+        let state = crate::test_support::app_state().await;
+        let mut server = SipServer::new(SipConfig::default(), state.pool.clone(), None);
+        let client = Arc::new(crate::zlm::ZlmClient::new("127.0.0.1", web_port, "secret"));
+        server.set_zlm_client(Some(client.clone()));
+        server
+            .set_test_udp_socket(UdpSocket::bind("127.0.0.1:0").await.unwrap())
+            .await;
+        // 设备在线，但没有人应答 INVITE：等到媒体超时为止（单测里没有收包循环，
+        // 设备的应答送不进来）。
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        server
+            .device_manager()
+            .register("34020000001320000001", peer.local_addr().unwrap())
+            .await;
+        assert!(server
+            .start_live_stream("34020000001320000001", "34020000001310000001", 1)
+            .await
+            .is_err());
+
+        let pending = client
+            .cleanup_queue()
+            .get("34020000001320000001_34020000001310000001")
+            .expect("the port opened for the failed start was dropped");
+        assert_eq!(pending.port, Some(30001));
+        assert_eq!(pending.reason, cleanup_queue::AFTER_FAILED_START);
         web.abort();
     }
 

@@ -60,7 +60,7 @@
     </el-row>
 
     <el-card v-if="isAdmin" class="recovery-card" data-testid="playback-recovery">
-      <template #header><span>待清理的回放会话</span></template>
+      <template #header><span>待清理的回放会话与收流端口</span></template>
       <p class="recovery-note">回放清理后设备是否执行仍需确认。单节点部署下，服务重启后会自动关闭上次遗留回放的收流端口，并按原对话向设备发送结束请求；没能自动完成的记录会留在这里。TCP 信令的对话要等设备重新注册后才能重试。信令地址匹配不代表对话可恢复。</p>
       <el-alert v-if="recoveryError" :title="recoveryError" type="error" :closable="false" show-icon />
       <el-table table-layout="auto" :data="recoveryRows" v-loading="recoveryLoading" stripe empty-text="暂无待清理会话">
@@ -74,6 +74,19 @@
         </el-table-column>
       </el-table>
       <el-pagination v-if="recoveryTotal > recoveryPageSize" class="recovery-pagination" layout="prev, pager, next" :total="recoveryTotal" :page-size="recoveryPageSize" v-model:current-page="recoveryPage" @current-change="loadRecovery" />
+      <div v-if="mediaCleanup.length" class="media-cleanup" data-testid="media-cleanup">
+        <h4>没关掉的收流端口</h4>
+        <p class="recovery-note">对话结束后媒体节点没关掉的收流端口，后台会自动重试，间隔从 15 秒起逐次加长，最长 5 分钟。单节点部署下，重启前遗留的下载与回放端口每分钟对账一次，连续两轮都无主的会被关闭。</p>
+        <el-table table-layout="auto" :data="mediaCleanup" stripe>
+          <el-table-column prop="streamId" label="流 ID" min-width="190" show-overflow-tooltip />
+          <el-table-column label="节点" min-width="110"><template #default="{ row }">{{ row.node ?? '—' }}</template></el-table-column>
+          <el-table-column label="端口" min-width="80"><template #default="{ row }">{{ row.port ?? '—' }}</template></el-table-column>
+          <el-table-column prop="reason" label="原因" min-width="200" show-overflow-tooltip />
+          <el-table-column label="已重试" min-width="90"><template #default="{ row }">{{ row.attempts }} 次</template></el-table-column>
+          <el-table-column label="没关掉多久" min-width="120"><template #default="{ row }">{{ formatDuration(row.failedForSecs) }}</template></el-table-column>
+          <el-table-column label="下次重试" min-width="130"><template #default="{ row }">约 {{ formatDuration(row.nextRetryInSecs) }}后</template></el-table-column>
+        </el-table>
+      </div>
     </el-card>
   </div>
 </template>
@@ -82,7 +95,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { getSystemInfo, type SystemInfo } from '@/api/log'
 import { getUserInfo } from '@/api/user'
-import { listPlaybackRecovery, retryPlaybackRecovery, type PlaybackRecoveryItem } from '@/api/playbackRecovery'
+import { listPlaybackRecovery, retryPlaybackRecovery, type MediaCleanupItem, type PlaybackRecoveryItem } from '@/api/playbackRecovery'
 import { ElMessage } from 'element-plus'
 
 const loading = ref(false)
@@ -95,6 +108,14 @@ const recoveryPageSize = 20
 const recoveryLoading = ref(false)
 const recoveryError = ref('')
 const retrying = ref('')
+const mediaCleanup = ref<MediaCleanupItem[]>([])
+
+/** 秒数说成人话：不到一分钟按秒，不到一小时按分钟。 */
+function formatDuration(seconds: number) {
+  if (seconds < 60) return `${seconds} 秒`
+  if (seconds < 3600) return `${Math.floor(seconds / 60)} 分钟`
+  return `${Math.floor(seconds / 3600)} 小时`
+}
 
 // `info.cpu` 是折线图的历史采样数组；当前使用率在 `cpu_usage`
 const cpuPercent = computed(() => Math.round(info.value.cpu_usage ?? 0))
@@ -170,6 +191,7 @@ async function loadRecovery() {
     const res = await listPlaybackRecovery((recoveryPage.value - 1) * recoveryPageSize, recoveryPageSize)
     recoveryRows.value = res.data?.items ?? []
     recoveryTotal.value = res.data?.total ?? 0
+    mediaCleanup.value = res.data?.mediaCleanup ?? []
     if (recoveryRows.value.length === 0 && recoveryPage.value > 1 && recoveryTotal.value > 0) {
       recoveryPage.value = Math.ceil(recoveryTotal.value / recoveryPageSize)
       await loadRecovery()
@@ -214,6 +236,8 @@ onMounted(async () => {
 .metric-detail { font-size: var(--text-xs); color: var(--el-text-color-secondary); margin-top: 6px; }
 .mono { font-family: ui-monospace, monospace; font-size: var(--text-sm); }
 .recovery-card { margin-top: 12px; }
+.media-cleanup { margin-top: 16px; }
+.media-cleanup h4 { margin: 0 0 8px; font-size: var(--text-sm); font-weight: 600; }
 .recovery-note { margin: 0 0 12px; color: var(--el-text-color-secondary); font-size: var(--text-sm); }
 .recovery-pagination { justify-content: flex-end; margin-top: 12px; }
 </style>

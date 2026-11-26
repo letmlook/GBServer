@@ -7,6 +7,8 @@ use super::ZlmClient;
 pub struct RtpServerLease {
     client: ZlmClient,
     stream_id: String,
+    /// ZLM 为这次申请分配的端口；还没分配时为 `None`。
+    port: Option<u16>,
     armed: bool,
 }
 
@@ -23,10 +25,22 @@ impl Drop for RtpServerLease {
         }
         let client = self.client.clone();
         let stream_id = self.stream_id.clone();
+        let port = self.port;
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
-                if let Err(error) = client.close_rtp_server(&stream_id).await {
-                    tracing::warn!(%stream_id, "清理 RTP 端口失败: {}", error);
+                if let Err(error) = client
+                    .close_rtp_server_eventually(
+                        &stream_id,
+                        port,
+                        super::cleanup_queue::AFTER_FAILED_START,
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        %stream_id,
+                        "清理 RTP 端口失败，稍后重试: {}",
+                        error
+                    );
                 }
             });
         }
@@ -40,12 +54,14 @@ pub async fn open_owned_rtp_server(
 ) -> anyhow::Result<(super::RtpServerInfo, RtpServerLease)> {
     let client = client.clone();
     tokio::spawn(async move {
-        let lease = RtpServerLease {
+        let mut lease = RtpServerLease {
             client: client.clone(),
             stream_id: request.stream_id.clone(),
+            port: None,
             armed: true,
         };
         let info = client.open_rtp_server(&request).await?;
+        lease.port = Some(info.port);
         Ok((info, lease))
     })
     .await?
@@ -107,8 +123,15 @@ pub async fn validate_allocated_rtp_port(
     };
     tracing::error!(%stream_id, node = %client.ip, http_port = client.http_port, %problem,
         "ZLM RTP 端口与节点配置不一致，取消请求");
-    if let Err(error) = client.close_rtp_server(stream_id).await {
-        tracing::warn!(%stream_id, "关闭无效 RTP 端口失败: {error}");
+    if let Err(error) = client
+        .close_rtp_server_eventually(
+            stream_id,
+            Some(port),
+            super::cleanup_queue::AFTER_FAILED_START,
+        )
+        .await
+    {
+        tracing::warn!(%stream_id, "关闭无效 RTP 端口失败，稍后重试: {error}");
     }
     Err(format!(
         "RTP 收流端口不可用（节点 {}:{}, 流 {}, 请求 {}）：{}",
@@ -175,6 +198,54 @@ mod tests {
         .await
         .expect("RTP allocation leaked");
         server.abort();
+    }
+
+    /// ZLM 拒绝释放端口：不丢，带着端口号交给重试队列。
+    #[tokio::test]
+    async fn a_port_zlm_refused_to_release_is_left_for_retry() {
+        let router = axum::Router::new()
+            .route(
+                "/index/api/openRtpServer",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({"code":0,"port":30001}))
+                }),
+            )
+            .route(
+                "/index/api/closeRtpServer",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({"code":-300,"msg":"rejected"}))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client =
+            super::ZlmClient::new("127.0.0.1", listener.local_addr().unwrap().port(), "secret");
+        let web = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let (_info, lease) = super::open_owned_rtp_server(
+            &client,
+            super::super::OpenRtpServerRequest {
+                secret: "secret".into(),
+                stream_id: "stream".into(),
+                port: None,
+                use_tcp: Some(false),
+                rtp_type: Some(0),
+                recv_port: None,
+            },
+        )
+        .await
+        .unwrap();
+        drop(lease);
+        let queued = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if let Some(entry) = client.cleanup_queue().get("stream") {
+                    break entry;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the refused release was dropped");
+        assert_eq!(queued.port, Some(30001));
+        web.abort();
     }
     #[test]
     fn allocated_rtp_port_must_fit_configured_range() {

@@ -197,8 +197,15 @@ async fn start_cascade_stream(
         .send_platform_invite(platform_id, channel_id, info.port, &stream_id)
         .await
     {
-        if let Err(cleanup_error) = zlm.close_rtp_server(&stream_id).await {
-            tracing::warn!(%stream_id, "级联 INVITE 失败后关闭 RTP 端口失败: {}", cleanup_error);
+        if let Err(cleanup_error) = zlm
+            .close_rtp_server_eventually(
+                &stream_id,
+                Some(info.port),
+                crate::zlm::cleanup_queue::AFTER_FAILED_START,
+            )
+            .await
+        {
+            tracing::warn!(%stream_id, "级联 INVITE 失败后关闭 RTP 端口失败，稍后重试: {}", cleanup_error);
             return Err(anyhow::anyhow!(
                 "{}; RTP 端口清理失败: {}",
                 error,

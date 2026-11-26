@@ -13,8 +13,22 @@ export interface PlaybackRecoveryItem {
   signalingRoute?: 'matched' | 'unverified'
 }
 
+/** 媒体节点上没关掉、等着后台重试的收流端口。 */
+export interface MediaCleanupItem {
+  streamId: string
+  node: string | null
+  port: number | null
+  reason: string
+  attempts: number
+  failedForSecs: number
+  nextRetryInSecs: number
+}
+
 export function listPlaybackRecovery(offset: number, limit: number) {
-  return request<ApiResult<{ items: PlaybackRecoveryItem[]; total: number; offset: number; limit: number }>>({
+  return request<ApiResult<{
+    items: PlaybackRecoveryItem[]; total: number; offset: number; limit: number
+    mediaCleanup?: MediaCleanupItem[]
+  }>>({
     method: 'get', url: '/playback/recovery', params: { offset, limit }
   })
 }

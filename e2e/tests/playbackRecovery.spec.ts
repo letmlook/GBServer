@@ -28,6 +28,39 @@ test('管理员可查看待清理回放并重试，失败时保留记录', async
   expect(attempts).toBe(2)
 })
 
+test('没关掉的收流端口列在待清理卡片里', async ({ page }) => {
+  let pending = true
+  await page.route('**/user/userInfo', route => route.fulfill({ json: {
+    code: 0, msg: '成功', data: { id: 1, username: 'admin', role: { id: 1, name: 'admin', authority: '0' } }
+  } }))
+  await page.route('**/playback/recovery?*', route => route.fulfill({ json: {
+    code: 0, msg: '成功', data: { total: 0, offset: 0, limit: 20, items: [], mediaCleanup: pending ? [
+      { streamId: 'download-dev-ch-1700000000', node: 'primary', port: 30000, reason: '对话已结束，收流端口没关掉', attempts: 2, failedForSecs: 125, nextRetryInSecs: 60 },
+      { streamId: 'playback-dev-ch-1700000001', node: null, port: null, reason: '重启前遗留的收流端口', attempts: 0, failedForSecs: 3, nextRetryInSecs: 15 }
+    ] : [] }
+  } }))
+  await page.goto('/#/operations/systemInfo', { waitUntil: 'domcontentloaded' })
+  const card = page.getByTestId('playback-recovery')
+  const media = card.getByTestId('media-cleanup')
+  await expect(media).toContainText('没关掉的收流端口')
+  const first = media.getByRole('row').filter({ hasText: 'download-dev-ch-1700000000' })
+  await expect(first).toContainText('primary')
+  await expect(first).toContainText('30000')
+  await expect(first).toContainText('2 次')
+  await expect(first).toContainText('2 分钟')
+  await expect(first).toContainText('约 1 分钟后')
+  const second = media.getByRole('row').filter({ hasText: 'playback-dev-ch-1700000001' })
+  // 节点和端口不知道时如实留空。
+  await expect(second).toContainText('—')
+  await expect(second).toContainText('0 次')
+  await expect(second).toContainText('约 15 秒后')
+  // 这一列没有可重试的动作。
+  await expect(media.getByRole('button')).toHaveCount(0)
+  pending = false
+  await page.getByRole('button', { name: '刷新' }).click()
+  await expect(media).toHaveCount(0)
+})
+
 test('普通用户不显示管理员回放恢复入口', async ({ page }) => {
   let recoveryRequests = 0
   await page.route('**/user/userInfo', route => route.fulfill({ json: {

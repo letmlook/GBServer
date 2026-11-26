@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use anyhow::{anyhow, Result};
 use reqwest::Client;
 use serde::Deserialize;
@@ -38,6 +40,8 @@ pub struct ZlmClient {
     /// `rtp_proxy.timeoutSec` 秒之后才发超时，比这更早到的只可能属于之前
     /// 用同一个端口的会话。端口被复用时条目被覆盖成最新的时刻。
     rtp_ports_opened_at: dashmap::DashMap<u16, std::time::Instant>,
+    /// 这个节点上没关掉的收流服务，后台重试用（见 `zlm::cleanup_queue`）。
+    cleanup_queue: Arc<super::cleanup_queue::CleanupQueue>,
 }
 
 /// ZLM `/index/api/openRtpServer` 的真实响应：成功时 `port` / `cookie` 在
@@ -171,6 +175,7 @@ impl ZlmClient {
             ip: ip.to_string(),
             http_port: port,
             rtp_ports_opened_at: dashmap::DashMap::new(),
+            cleanup_queue: Arc::new(super::cleanup_queue::CleanupQueue::default()),
             // ZLM 始终是本机/同网段媒体节点（127.0.0.1 或 LAN IP），永远不应该
             // 走系统 HTTP 代理——本机开发环境的 `http_proxy=192.168.3.88:7892`
             // 会把 127.0.0.1:8080 的调用拦下来并返回 502 Bad Gateway，表现为
@@ -190,6 +195,28 @@ impl ZlmClient {
 
     pub fn base_url(&self) -> &str {
         &self.base_url
+    }
+
+    /// 这个节点上没关掉的收流服务。
+    pub fn cleanup_queue(&self) -> &Arc<super::cleanup_queue::CleanupQueue> {
+        &self.cleanup_queue
+    }
+
+    /// 现在关掉一条收流服务；没关掉就记进这个节点的重试队列，由后台再试。
+    ///
+    /// `known_port` 是这个进程为这条流打开的端口，重试时用来确认要关的还是原来那个监听。
+    pub async fn close_rtp_server_eventually(
+        &self,
+        stream_id: &str,
+        known_port: Option<u16>,
+        reason: &'static str,
+    ) -> Result<()> {
+        let result = self.close_rtp_server(stream_id).await;
+        if result.is_err() {
+            self.cleanup_queue
+                .enqueue(stream_id, known_port, reason, tokio::time::Instant::now());
+        }
+        result
     }
 
     async fn request<R: for<'de> serde::Deserialize<'de>>(

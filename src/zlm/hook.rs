@@ -1275,8 +1275,15 @@ async fn close_idle_stream(
                     return match close_idle_rtp_with_retry(client, stream_id).await {
                         Ok(()) => true,
                         Err(error) => {
+                            // 三次都被拒绝：留给后台重试队列接着试。
+                            client.cleanup_queue().enqueue(
+                                stream_id,
+                                None,
+                                crate::zlm::cleanup_queue::AFTER_IDLE_RECLAIM,
+                                tokio::time::Instant::now(),
+                            );
                             tracing::warn!(
-                                "none_reader: RTP 清理失败 stream={}: {}",
+                                "none_reader: RTP 清理失败，稍后重试 stream={}: {}",
                                 stream_id,
                                 error
                             );
@@ -3322,6 +3329,51 @@ mod tests {
                 .status,
             InviteSessionStatus::Active
         );
+    }
+
+    /// 无人观看的回收：设备收到了 BYE，ZLM 却没关掉收流端口。端口交给重试队列。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn idle_cleanup_whose_rtp_close_fails_leaves_it_for_retry() {
+        use crate::sip::gb28181::invite_session::{InviteSession, InviteSessionStatus, StreamType};
+        let router = axum::Router::new().route(
+            "/index/api/closeRtpServer",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({"code":-300,"msg":"rejected"}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let web = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let mut state = crate::test_support::app_state().await;
+        let sip = std::sync::Arc::new(crate::sip::SipServer::new(
+            crate::config::SipConfig::default(),
+            state.pool.clone(),
+            None,
+        ));
+        sip.set_test_udp_socket(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap())
+            .await;
+        let mut session = InviteSession::new(
+            "old",
+            "dev",
+            "ch",
+            StreamType::Play,
+            "127.0.0.1:5060".parse().unwrap(),
+        );
+        session.status = InviteSessionStatus::Active;
+        session.set_zlm_stream("dev_ch", "rtp");
+        sip.invite_session_manager().create(session).await;
+        state.sip_server = Some(sip);
+        let client = std::sync::Arc::new(crate::zlm::ZlmClient::new("127.0.0.1", port, "secret"));
+        state.zlm_client = Some(client.clone());
+        let mut decision = IdleStreamDecision::keep("idle");
+        decision.device_id = Some("dev".into());
+        decision.channel_id = Some("ch".into());
+        assert!(!close_idle_stream(&state, &decision, "old", "dev_ch").await);
+        assert!(
+            client.cleanup_queue().get("dev_ch").is_some(),
+            "the open listener was dropped"
+        );
+        web.abort();
     }
 
     #[tokio::test(flavor = "multi_thread")]

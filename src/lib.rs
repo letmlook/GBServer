@@ -1215,6 +1215,7 @@ pub async fn run(cfg: AppConfig) -> anyhow::Result<()> {
     // 启动即把上个进程遗留的回放收尾（关收流端口、重建对话去通知设备），之后
     // 周期性地处理没处理完的行。
     tokio::spawn(playback_recovery::run(state.clone()));
+    tokio::spawn(zlm::cleanup_queue::run(state.clone()));
 
     // ---- 拉流代理的 `pulling` 状态对账（启动一次） ----
     // `pulling` 是**运行期状态**，但库里是持久化的：后端重启（或 ZLM 重启）后

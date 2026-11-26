@@ -21,6 +21,44 @@ mod live_media_mode_tests {
     }
 }
 
+#[cfg(test)]
+mod live_cleanup_tests {
+    use super::*;
+
+    /// ZLM 没关掉收流端口：响应里如实报告失败，这条流进重试队列。
+    #[tokio::test]
+    async fn a_live_cleanup_zlm_refused_leaves_the_port_for_retry() {
+        let router = axum::Router::new()
+            .route(
+                "/index/api/closeRtpServer",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({"code":-300,"msg":"rejected"}))
+                }),
+            )
+            .route(
+                "/index/api/close_streams",
+                axum::routing::get(|| async { axum::Json(serde_json::json!({"code":0,"hit":1})) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = crate::zlm::ZlmClient::new(
+            "127.0.0.1",
+            listener.local_addr().unwrap().port(),
+            "secret",
+        );
+        let web = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let report = cleanup_live_media(Some(&client), "device_channel").await;
+        assert_eq!(
+            (report["rtp"].as_str(), report["streams"].as_str()),
+            (Some("failed"), Some("accepted"))
+        );
+        assert!(
+            client.cleanup_queue().get("device_channel").is_some(),
+            "the open listener was dropped"
+        );
+        web.abort();
+    }
+}
+
 fn media_server_open_error(
     client: &crate::zlm::ZlmClient,
     stream_id: &str,
@@ -747,7 +785,11 @@ async fn cleanup_live_media(
     let Some(client) = client else {
         return serde_json::json!({"rtp": "unavailable", "streams": "unavailable"});
     };
-    let rtp = if client.close_rtp_server(stream_id).await.is_ok() {
+    let rtp = if client
+        .close_rtp_server_eventually(stream_id, None, crate::zlm::cleanup_queue::AFTER_BYE)
+        .await
+        .is_ok()
+    {
         "accepted"
     } else {
         "failed"
