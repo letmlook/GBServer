@@ -48,6 +48,11 @@ pub struct InviteSession {
     pub cseq_num: Option<u32>,
     /// 设备地址（IP:port），发 ACK 时直接用。
     pub device_addr: Option<SocketAddr>,
+    /// 入站 INVITE 有没有被应答、有没有被取消（见 [`Answer`]）。
+    pub answer: Answer,
+    /// 平台在 100/180 的 To 里用过的 tag；给被取消的 INVITE 回 487 时要一致，
+    /// 也标明这条 INVITE 是入站的（平台自己发出的对话没有它）。
+    pub to_tag: Option<String>,
     /// ACK 是否已发送。handle_response 收到 200 OK 时检查这个标志,
     /// 已发过则跳过——某些 GB28181 设备(gbcpp/1.0 mock 实测)会把每次
     /// ACK 当成新请求重新回 200 OK,造成 ACK 风暴(单 call_id 几十万次
@@ -63,6 +68,19 @@ pub enum SessionStatus {
     Ringing,
     Active,
     Terminated,
+}
+
+/// 一条入站 INVITE 有没有被应答、有没有被取消。CANCEL 只对还没应答的那一条有效，
+/// 而「应答」和「取消」可能同时发生：两边都只能原子地把 `Open` 改成自己的一方。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Answer {
+    /// 还没有发出最终应答。
+    #[default]
+    Open,
+    /// 最终应答已经发出，或马上发出、不再更改。
+    Sent,
+    /// 等待应答期间收到了 CANCEL，不再应答。
+    Cancelled,
 }
 
 pub struct SessionManager {
@@ -99,6 +117,8 @@ impl SessionManager {
             via_header: None,
             cseq_num: None,
             device_addr: None,
+            answer: Answer::Open,
+            to_tag: None,
             ack_sent: false,
         };
         self.sessions
@@ -227,6 +247,49 @@ impl SessionManager {
             s.cseq_num = Some(cseq_num);
             s.device_addr = Some(device_addr);
         }
+    }
+
+    /// 记下一条入站 INVITE 的 Via 和平台在 100/180 里用过的 To tag：之后 CANCEL 的
+    /// 应答靠前者认出是同一个事务，靠后者与前面的应答对得上。
+    pub async fn set_inbound_invite(&self, call_id: &str, via: &str, to_tag: &str) {
+        let mut guard = self.sessions.write().await;
+        if let Some(session) = guard.get_mut(call_id) {
+            session.via_header = Some(via.to_owned());
+            session.to_tag = Some(to_tag.to_owned());
+        }
+    }
+
+    /// 平台就要发出最终应答。已被 CANCEL 的返回 false：对话不能再应答。
+    pub async fn begin_answer(&self, call_id: &str) -> bool {
+        let mut guard = self.sessions.write().await;
+        match guard.get_mut(call_id) {
+            Some(session) if session.answer == Answer::Open => {
+                session.answer = Answer::Sent;
+                true
+            }
+            // 没有登记就没有人能取消它。
+            None => true,
+            Some(_) => false,
+        }
+    }
+
+    /// 取消一条还在等应答的入站 INVITE；已经应答或已被取消时返回 None。
+    pub async fn cancel(&self, call_id: &str) -> Option<InviteSession> {
+        let mut guard = self.sessions.write().await;
+        let session = guard.get_mut(call_id)?;
+        if session.answer != Answer::Open {
+            return None;
+        }
+        session.answer = Answer::Cancelled;
+        Some(session.clone())
+    }
+
+    pub async fn is_cancelled(&self, call_id: &str) -> bool {
+        self.sessions
+            .read()
+            .await
+            .get(call_id)
+            .is_some_and(|session| session.answer == Answer::Cancelled)
     }
 
     pub async fn set_invite_via(&self, call_id: &str, via: &str) {

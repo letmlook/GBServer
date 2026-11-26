@@ -97,6 +97,24 @@ UDP 15060，依次验证确认、拒绝、无回执、重复、迟到及 SN 隔�
 可用 `GBSERVER_TEST_URL`、`GBSERVER_TEST_USERNAME`、`GBSERVER_TEST_PASSWORD`、
 `GBSERVER_TEST_DEVICE_ID`、`GBSERVER_TEST_SIP_PASSWORD` 覆盖测试环境参数。
 
+### 故障与编排接口
+
+这几个参数配合 `--send-rtp`（用 ffmpeg 合成 H264/PS 推给平台）使用，供 `verify_*_runtime.py`
+在真实 ZLMediaKit 面前编排异常时序。这些脚本自己起临时的后端与 ZLM 容器，不碰已有部署；
+`target/debug/gbserver` 需要事先构建。
+
+| 参数 | 说明 |
+|------|------|
+| `--auto-bye-secs 0` | 不自动挂断，由平台或脚本决定何时结束对话 |
+| `--keep-rtp-after-bye` | 收到 BYE 照常回 200 OK，但继续推流：模拟不认 BYE 的设备 |
+| `--rtp-stop-file <文件>` | 这个文件出现时停止推 RTP，对话与注册不变：模拟设备侧断流 |
+| `--rx-journal <文件>` | 把收到的每条 SIP 报文追加到文件（每条以 `<<< 毫秒` 起头），供脚本核对平台的应答 |
+| `--sip-command-dir <目录>` | 目录里出现的 `*.sip` 文件按文件名顺序原样发给平台，发完改名 `.sent`：脚本借此替设备发信令 |
+
+`verify_inbound_cancel_runtime.py` 用后两个参数让设备主动 INVITE 平台再 CANCEL 它，
+核对平台对 CANCEL 的应答（200 加 487、迟到的 481、抄走平台对话标识的 CANCEL、重传）。
+`verify_cleanup_retry_runtime.py` 用 `--keep-rtp-after-bye` 核对没关掉的收流端口会被重试。
+
 ## 故障排查
 
 - **注册死循环 401**：检查 `config/application.toml` `[sip] password` 与 `--password` 一致

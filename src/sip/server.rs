@@ -111,6 +111,29 @@ use crate::sip::transport::tcp::{TcpConnectionManager, TcpListener};
 use crate::zlm::cleanup_queue;
 use crate::zlm::ZlmClient;
 
+/// CSeq 头 `N CANCEL` 里的序号；不是 CANCEL 或格式不对时为 None。
+fn cancel_cseq_number(cseq: &str) -> Option<u32> {
+    let mut parts = cseq.split_whitespace();
+    let (number, method, rest) = (parts.next()?, parts.next()?, parts.next());
+    if rest.is_some() || !method.eq_ignore_ascii_case("CANCEL") {
+        return None;
+    }
+    number.parse().ok()
+}
+
+/// CANCEL 与 INVITE 最上层 Via 的 branch 相同，才算同一个事务（RFC 3261 §9.2）。
+/// Via 里没有 branch 的老设备按整条 Via 原样比较。
+fn same_invite_transaction(invite_via: &str, cancel_via: &str) -> bool {
+    let branch = |value: &str| {
+        crate::sip::core::header::ViaHeader::parse(value)
+            .and_then(|via| via.branch().map(str::to_owned))
+    };
+    match (branch(invite_via), branch(cancel_via)) {
+        (Some(invite), Some(cancel)) => invite == cancel,
+        _ => invite_via.trim() == cancel_via.trim(),
+    }
+}
+
 /// 起流失败后收回为它开的收流端口；ZLM 没关掉就留给后台重试。
 async fn release_after_failed_start(zlm: &ZlmClient, stream_id: &str, port: u16) {
     if let Err(error) = zlm
@@ -2586,20 +2609,7 @@ impl SipServer {
             }
             SipMethod::Options => Self::handle_options(req, addr, config, socket).await,
             SipMethod::Info => Self::handle_info(req, addr, config, pool, socket).await,
-            SipMethod::Cancel => {
-                Self::handle_cancel(
-                    req,
-                    addr,
-                    config,
-                    session_manager,
-                    invite_session_manager,
-                    talk_manager,
-                    zlm_client,
-                    pool,
-                    socket,
-                )
-                .await
-            }
+            SipMethod::Cancel => Self::handle_cancel(req, addr, session_manager, socket).await,
             SipMethod::Prack => {
                 Self::handle_prack(req, addr, config, session_manager, socket).await
             }
@@ -3660,6 +3670,9 @@ impl SipServer {
             .await;
 
         let tag = generate_tag();
+        session_manager
+            .set_inbound_invite(&call_id, &via, &tag)
+            .await;
 
         let response = Parser::generate_response(
             100,
@@ -3679,6 +3692,12 @@ impl SipServer {
         Self::send_response(socket, addr, &response).await?;
 
         tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // 等待期间 CANCEL 到了：200 和 487 已由 handle_cancel 发出，这里不再应答。
+        if session_manager.is_cancelled(&call_id).await {
+            session_manager.remove(&call_id).await;
+            return Ok(());
+        }
 
         let response = Parser::generate_response(
             180,
@@ -3760,7 +3779,38 @@ impl SipServer {
         }
 
         if error_occurred {
+            if !session_manager.begin_answer(&call_id).await {
+                session_manager.remove(&call_id).await;
+                return Ok(());
+            }
             Self::send_error_response(503, "Service Unavailable", &req, addr, socket).await?;
+            return Ok(());
+        }
+
+        // 端口开好、马上要发 200 OK 了。等 ZLM 开端口的这段时间里 CANCEL 可能已经到了
+        // （对方已经收到 200 和 487）：认领不到应答权就不再应答，把刚开的端口还回去。
+        if !session_manager.begin_answer(&call_id).await {
+            if let (Some(zlm), Some(stream)) = (zlm_client.as_ref(), zlm_stream_key.as_deref()) {
+                if let Err(error) = zlm
+                    .close_rtp_server_eventually(
+                        stream,
+                        Some(media_port),
+                        cleanup_queue::AFTER_FAILED_START,
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        "入站 INVITE 被取消后收回收流端口失败，稍后重试 stream={}: {}",
+                        stream,
+                        error
+                    );
+                }
+            }
+            session_manager.remove(&call_id).await;
+            tracing::info!(
+                "入站 INVITE 在等待应答时被取消，不再应答 - CallID: {}",
+                call_id
+            );
             return Ok(());
         }
 
@@ -4053,6 +4103,16 @@ impl SipServer {
             Some(&answer_sdp),
         );
         Self::send_response(socket, addr, &response).await?;
+        // 记下这份 200：之后迟到的 CANCEL 据此知道 INVITE 已经应答（见 handle_cancel）。
+        crate::sip::gb28181::invite_txn::remember_response(
+            crate::sip::gb28181::invite_txn::invite_txn_cache(),
+            crate::sip::gb28181::invite_txn::InviteTxnKey::new(
+                call_id,
+                req.header("via").map(String::as_str).unwrap_or_default(),
+                cseq,
+            ),
+            response.clone(),
+        );
 
         // 预登记 SendRtp 会话（cascade_call_id 与 BYE 关停逻辑保持一致）
         let cascade_call_id = format!("cascade_{}_{}", platform_id, channel_id);
@@ -4108,7 +4168,7 @@ impl SipServer {
         req: SipRequest,
         addr: SocketAddr,
         config: &Arc<SipConfig>,
-        _session_manager: &Arc<SessionManager>,
+        session_manager: &Arc<SessionManager>,
         talk_manager: &Arc<TalkManager>,
         zlm_client: &Option<Arc<ZlmClient>>,
         socket: &Arc<UdpSocket>,
@@ -4130,6 +4190,17 @@ impl SipServer {
         );
 
         let tag = generate_tag();
+        // 这里的登记只为应答前的 CANCEL 服务；对话本身由 TalkManager 跟踪。
+        session_manager
+            .create(&call_id, &from_device, &channel_id, "Talk")
+            .await;
+        session_manager
+            .set_inbound_invite(
+                &call_id,
+                req.header("via").map(String::as_str).unwrap_or_default(),
+                &tag,
+            )
+            .await;
 
         let response = Parser::generate_response(
             100,
@@ -4149,6 +4220,12 @@ impl SipServer {
         Self::send_response(socket, addr, &response).await?;
 
         tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // 等待期间 CANCEL 到了：200 和 487 已由 handle_cancel 发出，这里不再应答。
+        if session_manager.is_cancelled(&call_id).await {
+            session_manager.remove(&call_id).await;
+            return Ok(());
+        }
 
         let mut media_port = 15000u16;
         let mut zlm_stream_id: Option<String> = None;
@@ -4211,11 +4288,42 @@ impl SipServer {
                 }
                 Err(e) => {
                     tracing::error!("Failed to open talk RTP server: {}", e);
+                    if !session_manager.begin_answer(&call_id).await {
+                        session_manager.remove(&call_id).await;
+                        return Ok(());
+                    }
                     Self::send_error_response(503, "Service Unavailable", &req, addr, socket)
                         .await?;
                     return Ok(());
                 }
             }
+        }
+
+        // 马上要发 200 OK 了。等 ZLM 开端口的这段时间里 CANCEL 可能已经到了：
+        // 认领不到应答权就不再应答，把刚开的端口还回去。
+        if !session_manager.begin_answer(&call_id).await {
+            if let (Some(zlm), Some(stream)) = (zlm_client.as_ref(), zlm_stream_id.as_deref()) {
+                if let Err(error) = zlm
+                    .close_rtp_server_eventually(
+                        stream,
+                        Some(media_port),
+                        cleanup_queue::AFTER_FAILED_START,
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        "入站对讲 INVITE 被取消后收回收流端口失败，稍后重试 stream={}: {}",
+                        stream,
+                        error
+                    );
+                }
+            }
+            session_manager.remove(&call_id).await;
+            tracing::info!(
+                "入站对讲 INVITE 在等待应答时被取消，不再应答 - CallID: {}",
+                call_id
+            );
+            return Ok(());
         }
 
         let mut talk_session =
@@ -4253,6 +4361,17 @@ impl SipServer {
             Some(&response_body),
         );
         Self::send_response(socket, addr, &response).await?;
+        // 记下这份 200：之后迟到的 CANCEL 据此知道 INVITE 已经应答，重传的 INVITE 原样重发。
+        crate::sip::gb28181::invite_txn::remember_response(
+            crate::sip::gb28181::invite_txn::invite_txn_cache(),
+            crate::sip::gb28181::invite_txn::InviteTxnKey::new(
+                &call_id,
+                req.header("via").map(String::as_str).unwrap_or_default(),
+                &cseq,
+            ),
+            response.clone(),
+        );
+        session_manager.remove(&call_id).await;
 
         tracing::info!("TALK INVITE 200 OK sent - port: {}", media_port);
         Ok(())
@@ -4565,15 +4684,21 @@ impl SipServer {
         Ok(())
     }
 
+    /// RFC 3261 §9.2：CANCEL 只匹配**还在等最终应答**的那一条入站 INVITE。
+    ///
+    /// 别的情况一律回 481，什么都不动：平台自己发出的对话（它的事务没有 To tag）、已经应答的
+    /// 入站 INVITE（事务上标着「已应答」）、对讲（应答后事务登记即删除）、不认识的对话、
+    /// branch 对不上的。此前这里按 Call-ID 找到任何会话都直接终结并关掉收流端口 —— 报着
+    /// 某一路点播的 Call-ID 发一条 CANCEL 就能把它停掉；对不认识的对话也回 200 加 487，
+    /// 而 487 的 CSeq 写的是 CANCEL、To 里没有平台的 tag。
+    ///
+    /// 取消成功的 INVITE 由它自己的处理流程收尾（收回等待期间开好的端口），这里不碰端口。
+    /// 487 同时记进那条 INVITE 的事务缓存：INVITE 重传时原样重发，同一条 CANCEL 重传时
+    /// 只重复 200（缓存里的那条过期或被挤掉时，靠事务上的「已取消」标记）。
     async fn handle_cancel(
         req: SipRequest,
         addr: SocketAddr,
-        _config: &Arc<SipConfig>,
         session_manager: &Arc<SessionManager>,
-        invite_session_manager: &Arc<InviteSessionManager>,
-        talk_manager: &Arc<TalkManager>,
-        zlm_client: &Option<Arc<ZlmClient>>,
-        _pool: &Pool,
         socket: &Arc<UdpSocket>,
     ) -> Result<()> {
         let via = req.response_via();
@@ -4584,96 +4709,19 @@ impl SipServer {
 
         tracing::info!("CANCEL received - CallID: {}", call_id);
 
-        // The existing INVITE response cache covers completed normal INVITEs.
-        // A CANCEL arriving after their final response must not tear down the dialog.
-        let mut cseq_parts = cseq.split_whitespace();
-        if let (Some(number), Some(method), None) =
-            (cseq_parts.next(), cseq_parts.next(), cseq_parts.next())
-        {
-            if method.eq_ignore_ascii_case("CANCEL") && number.parse::<u32>().is_ok() {
-                let invite_cseq = format!("{} INVITE", number);
-                let top_via = req.header("via").map(String::as_str).unwrap_or_default();
-                let key = crate::sip::gb28181::invite_txn::InviteTxnKey::new(
-                    &call_id,
-                    top_via,
-                    &invite_cseq,
-                );
-                if crate::sip::gb28181::invite_txn::has_completed_invite_for_cancel(
-                    crate::sip::gb28181::invite_txn::invite_txn_cache(),
-                    &key,
-                )
-                {
-                    let response = Parser::generate_response(
-                        200,
-                        "OK",
-                        &[
-                            ("Via", &via),
-                            ("From", &from),
-                            ("To", &to),
-                            ("Call-ID", &call_id),
-                            ("CSeq", &cseq),
-                        ],
-                        None,
-                    );
-                    Self::send_response(socket, addr, &response).await?;
-                    return Ok(());
-                }
-            }
-        }
-
-        if let Some(mut session) = invite_session_manager.get(&call_id).await {
-            if let Some(ref zlm) = zlm_client {
-                if let Some(ref stream_id) = session.zlm_stream_id {
-                    if let Err(e) = zlm
-                        .close_rtp_server_eventually(
-                            stream_id,
-                            session.rtp_port,
-                            cleanup_queue::AFTER_FAILED_START,
-                        )
-                        .await
-                    {
-                        tracing::warn!(
-                            "ZLM stream {} left open after CANCEL, retried later: {}",
-                            stream_id,
-                            e
-                        );
-                    } else {
-                        tracing::info!("ZLM stream closed on CANCEL: {}", stream_id);
-                    }
-                }
-            }
-            session.status = InviteSessionStatus::Terminated;
-            invite_session_manager.update(&session).await;
-        }
-
-        if let Some(mut session) = talk_manager.get(&call_id).await {
-            if let Some(ref zlm) = zlm_client {
-                if let Some(ref stream_id) = session.zlm_stream_id {
-                    if let Err(e) = zlm
-                        .close_rtp_server_eventually(
-                            stream_id,
-                            None,
-                            cleanup_queue::AFTER_FAILED_START,
-                        )
-                        .await
-                    {
-                        tracing::warn!(
-                            "Talk ZLM stream {} left open after CANCEL, retried later: {}",
-                            stream_id,
-                            e
-                        );
-                    } else {
-                        tracing::info!("Talk ZLM stream closed on CANCEL: {}", stream_id);
-                    }
-                }
-            }
-            session.status = TalkStatus::Terminated;
-            talk_manager.update(&session).await;
-        }
-
-        session_manager.remove(&call_id).await;
-
-        let response = Parser::generate_response(
+        let refused = Parser::generate_response(
+            481,
+            "Call/Transaction Does Not Exist",
+            &[
+                ("Via", &via),
+                ("From", &from),
+                ("To", &to),
+                ("Call-ID", &call_id),
+                ("CSeq", &cseq),
+            ],
+            None,
+        );
+        let accepted = Parser::generate_response(
             200,
             "OK",
             &[
@@ -4686,22 +4734,54 @@ impl SipServer {
             None,
         );
 
-        Self::send_response(socket, addr, &response).await?;
+        let Some(number) = cancel_cseq_number(&cseq) else {
+            return Self::send_response(socket, addr, &refused).await;
+        };
+        let invite_cseq = format!("{number} INVITE");
+        let top_via = req.header("via").map(String::as_str).unwrap_or_default();
+        let key =
+            crate::sip::gb28181::invite_txn::InviteTxnKey::new(&call_id, top_via, &invite_cseq);
+        let cache = crate::sip::gb28181::invite_txn::invite_txn_cache();
+        // 这条 INVITE 已经取消过（同一条 CANCEL 重传，比如 200 丢了）：只重复 200。
+        if crate::sip::gb28181::invite_txn::cancelled_response(cache, &key).is_some() {
+            return Self::send_response(socket, addr, &accepted).await;
+        }
+        let Some(pending) = session_manager.get(&call_id).await else {
+            return Self::send_response(socket, addr, &refused).await;
+        };
+        // 只认入站的 INVITE（平台自己发出的对话没有 To tag），且 branch 要对得上。
+        let same_transaction = pending.to_tag.is_some()
+            && pending
+                .via_header
+                .as_deref()
+                .is_some_and(|invite_via| same_invite_transaction(invite_via, top_via));
+        if !same_transaction {
+            return Self::send_response(socket, addr, &refused).await;
+        }
 
-        let response = Parser::generate_response(
-            487,
-            "Request Terminated",
-            &[
-                ("Via", &via),
-                ("From", &from),
-                ("To", &to),
-                ("Call-ID", &call_id),
-                ("CSeq", &cseq),
-            ],
-            None,
-        );
-        Self::send_response(socket, addr, &response).await?;
-
+        match session_manager.cancel(&call_id).await {
+            Some(pending) => {
+                Self::send_response(socket, addr, &accepted).await?;
+                // 200 是给 CANCEL 的；487 是给那条 INVITE 的，CSeq 用 INVITE 的，To 带平台的 tag。
+                let to_tagged = pending
+                    .to_tag
+                    .map(|tag| format!("{};tag={}", to.trim_end_matches('>').trim(), tag));
+                let terminated = Parser::generate_request_terminated_response(
+                    &via,
+                    &from,
+                    to_tagged.as_deref().unwrap_or(&to),
+                    &call_id,
+                    &invite_cseq,
+                );
+                Self::send_response(socket, addr, &terminated).await?;
+                crate::sip::gb28181::invite_txn::remember_response(cache, key, terminated);
+            }
+            // 同一条 CANCEL 的重传：只重复 200（487 属于 INVITE 的事务）。
+            None if session_manager.is_cancelled(&call_id).await => {
+                Self::send_response(socket, addr, &accepted).await?;
+            }
+            None => return Self::send_response(socket, addr, &refused).await,
+        }
         Ok(())
     }
 
@@ -11238,7 +11318,6 @@ mod dialog_tag_tests {
 
     #[tokio::test]
     async fn late_cancel_does_not_end_completed_invite() {
-        let state = crate::test_support::app_state().await;
         let platform = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let sessions = Arc::new(SessionManager::new());
@@ -11256,19 +11335,9 @@ mod dialog_tag_tests {
         let SipMessage::Request(req) = Parser::parse(raw.as_bytes()).unwrap() else {
             panic!("expected request")
         };
-        SipServer::handle_cancel(
-            req,
-            peer.local_addr().unwrap(),
-            &Arc::new(SipConfig::default()),
-            &sessions,
-            &Arc::new(InviteSessionManager::new()),
-            &Arc::new(TalkManager::new()),
-            &None,
-            &state.pool,
-            &platform,
-        )
-        .await
-        .unwrap();
+        SipServer::handle_cancel(req, peer.local_addr().unwrap(), &sessions, &platform)
+            .await
+            .unwrap();
         assert!(
             sessions.get(call_id).await.is_some(),
             "late CANCEL removed established session"
@@ -11278,7 +11347,8 @@ mod dialog_tag_tests {
         let SipMessage::Response(response) = Parser::parse(&buf[..n]).unwrap() else {
             panic!("expected response")
         };
-        assert_eq!(response.status_code.code(), 200);
+        // RFC 3261 §9.2：INVITE 已经有了最终应答，CANCEL 匹配不到还在等待的事务。
+        assert_eq!(response.status_code.code(), 481);
         assert!(
             tokio::time::timeout(Duration::from_millis(100), peer.recv_from(&mut buf))
                 .await
@@ -11339,20 +11409,7 @@ mod dialog_tag_tests {
                     .await
                 }
                 "REFER" => SipServer::handle_refer(req, addr, &config, &platform).await,
-                "CANCEL" => {
-                    SipServer::handle_cancel(
-                        req,
-                        addr,
-                        &config,
-                        &sessions,
-                        &Arc::new(InviteSessionManager::new()),
-                        &Arc::new(TalkManager::new()),
-                        &None,
-                        &state.pool,
-                        &platform,
-                    )
-                    .await
-                }
+                "CANCEL" => SipServer::handle_cancel(req, addr, &sessions, &platform).await,
                 _ => unreachable!(),
             }
             .unwrap();
@@ -14041,5 +14098,840 @@ mod playback_control_mansrtsp_tests {
         let no_bounds = build_catalog_query_body("device", 43, None, None);
         assert!(!no_bounds.contains("<StartTime>") && !no_bounds.contains("<EndTime>"));
     }
+}
 
+#[cfg(test)]
+mod cancel_tests {
+    use super::*;
+
+    const DEVICE: &str = "34020000001320000001";
+    const CHANNEL: &str = "34020000001310000001";
+    const STREAM_KEY: &str = "34020000001320000001$34020000001310000001";
+    const BRANCH: &str = "z9hG4bKcancel-tests";
+
+    #[test]
+    fn a_cancel_cseq_must_name_the_cancel_method_and_a_number() {
+        assert_eq!(cancel_cseq_number("1 CANCEL"), Some(1));
+        assert_eq!(cancel_cseq_number("486 cancel"), Some(486));
+        for other in ["2 INVITE", "CANCEL", "x CANCEL", "1 CANCEL extra", ""] {
+            assert_eq!(cancel_cseq_number(other), None, "{other}");
+        }
+    }
+
+    fn via(branch: &str) -> String {
+        format!("SIP/2.0/UDP device:5060;branch={branch};rport")
+    }
+
+    fn codes(responses: &[SipResponse]) -> Vec<u16> {
+        responses
+            .iter()
+            .map(|response| response.status_code.code())
+            .collect()
+    }
+
+    fn header<'a>(response: &'a SipResponse, name: &str) -> &'a str {
+        response
+            .header(name)
+            .map(String::as_str)
+            .unwrap_or_default()
+            .trim()
+    }
+
+    /// 假 ZLM：`openRtpServer` 可以一直不返回，把 INVITE 卡在「等端口、还没应答」那一步，
+    /// 也可以等完之后回失败。
+    struct FakeZlm {
+        opened: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        block: bool,
+        /// `openRtpServer` 等完之后回失败，而不是分端口。
+        fail_open: bool,
+        opens: std::sync::atomic::AtomicUsize,
+        closes: std::sync::Mutex<Vec<String>>,
+    }
+
+    struct Rig {
+        state: crate::AppState,
+        config: Arc<SipConfig>,
+        sessions: Arc<SessionManager>,
+        invites: Arc<InviteSessionManager>,
+        talks: Arc<TalkManager>,
+        client: Arc<crate::zlm::ZlmClient>,
+        platform: Arc<UdpSocket>,
+        peer: Arc<UdpSocket>,
+        zlm: Arc<FakeZlm>,
+        _web: tokio::task::JoinHandle<()>,
+    }
+
+    impl Rig {
+        async fn start(block_open: bool) -> Self {
+            Self::start_with(block_open, false).await
+        }
+
+        async fn start_with(block_open: bool, fail_open: bool) -> Self {
+            let zlm = Arc::new(FakeZlm {
+                opened: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
+                block: block_open,
+                fail_open,
+                opens: std::sync::atomic::AtomicUsize::new(0),
+                closes: std::sync::Mutex::new(Vec::new()),
+            });
+            let opening = zlm.clone();
+            let closing = zlm.clone();
+            let router = axum::Router::new()
+                .route(
+                    "/index/api/openRtpServer",
+                    axum::routing::get(move || {
+                        let zlm = opening.clone();
+                        async move {
+                            zlm.opens.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            zlm.opened.notify_one();
+                            if zlm.block {
+                                zlm.release.notified().await;
+                            }
+                            if zlm.fail_open {
+                                return axum::Json(
+                                    serde_json::json!({"code": -1, "msg": "injected: open refused"}),
+                                );
+                            }
+                            axum::Json(serde_json::json!({"code":0,"port":30001}))
+                        }
+                    }),
+                )
+                .route(
+                    "/index/api/closeRtpServer",
+                    axum::routing::get(
+                        move |axum::extract::Query(params): axum::extract::Query<
+                            std::collections::HashMap<String, String>,
+                        >| {
+                            let zlm = closing.clone();
+                            async move {
+                                zlm.closes
+                                    .lock()
+                                    .unwrap()
+                                    .push(params.get("stream_id").cloned().unwrap_or_default());
+                                axum::Json(serde_json::json!({"code":0,"hit":1}))
+                            }
+                        },
+                    ),
+                )
+                .route(
+                    "/index/api/addStreamProxy",
+                    axum::routing::get(|| async {
+                        axum::Json(serde_json::json!({"code":0,"data":{"key":"proxy"}}))
+                    }),
+                );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client = Arc::new(crate::zlm::ZlmClient::new(
+                "127.0.0.1",
+                listener.local_addr().unwrap().port(),
+                "secret",
+            ));
+            let web = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            Self {
+                state: crate::test_support::app_state().await,
+                config: Arc::new(SipConfig::default()),
+                sessions: Arc::new(SessionManager::new()),
+                invites: Arc::new(InviteSessionManager::new()),
+                talks: Arc::new(TalkManager::new()),
+                client,
+                platform: Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()),
+                peer: Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()),
+                zlm,
+                _web: web,
+            }
+        }
+
+        fn request(text: &str) -> SipRequest {
+            let SipMessage::Request(req) = Parser::parse(text.as_bytes()).unwrap() else {
+                panic!("expected a request")
+            };
+            req
+        }
+
+        fn invite(call_id: &str, stream_type: &str) -> String {
+            let body = format!(
+                "v=0\r\no={DEVICE} 0 0 IN IP4 127.0.0.1\r\ns={stream_type}\r\n\
+                 c=IN IP4 127.0.0.1\r\nt=0 0\r\nm=video 10000 RTP/AVP 96\r\n\
+                 a=sendonly\r\na=rtpmap:96 PS/90000\r\ny=0100000001\r\n"
+            );
+            format!(
+                "INVITE sip:{CHANNEL}@127.0.0.1 SIP/2.0\r\nVia: {}\r\n\
+                 From: <sip:{DEVICE}@device>;tag=device\r\nTo: <sip:{CHANNEL}@platform>\r\n\
+                 Call-ID: {call_id}\r\nCSeq: 1 INVITE\r\n\
+                 Contact: <sip:{DEVICE}@device:5060>\r\nContent-Type: application/SDP\r\n\
+                 Max-Forwards: 70\r\nContent-Length: {}\r\n\r\n{body}",
+                via(BRANCH),
+                body.len()
+            )
+        }
+
+        fn cancel(call_id: &str, branch: &str) -> String {
+            format!(
+                "CANCEL sip:{CHANNEL}@127.0.0.1 SIP/2.0\r\nVia: {}\r\n\
+                 From: <sip:{DEVICE}@device>;tag=device\r\nTo: <sip:{CHANNEL}@platform>\r\n\
+                 Call-ID: {call_id}\r\nCSeq: 1 CANCEL\r\nMax-Forwards: 70\r\n\
+                 Content-Length: 0\r\n\r\n",
+                via(branch)
+            )
+        }
+
+        async fn deliver_cancel(&self, call_id: &str, branch: &str) {
+            SipServer::handle_cancel(
+                Self::request(&Self::cancel(call_id, branch)),
+                self.peer.local_addr().unwrap(),
+                &self.sessions,
+                &self.platform,
+            )
+            .await
+            .unwrap();
+        }
+
+        /// 收下对端到目前为止收到的应答（安静 300 毫秒为止）。
+        async fn responses(&self) -> Vec<SipResponse> {
+            let mut buf = [0u8; 4096];
+            let mut responses = Vec::new();
+            while let Ok(Ok((n, _))) =
+                tokio::time::timeout(Duration::from_millis(300), self.peer.recv_from(&mut buf))
+                    .await
+            {
+                let SipMessage::Response(response) = Parser::parse(&buf[..n]).unwrap() else {
+                    panic!("expected a response")
+                };
+                responses.push(response);
+            }
+            responses
+        }
+
+        fn closes(&self) -> Vec<String> {
+            self.zlm.closes.lock().unwrap().clone()
+        }
+
+        fn opens(&self) -> usize {
+            self.zlm.opens.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        async fn deliver_invite(&self, text: &str, send_rtp: &Arc<SendRtpManager>) {
+            SipServer::handle_invite(
+                Self::request(text),
+                self.peer.local_addr().unwrap(),
+                &self.config,
+                &self.sessions,
+                &self.invites,
+                &self.talks,
+                &Some(self.client.clone()),
+                &self.state.pool,
+                &self.platform,
+                send_rtp,
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    /// 平台自己发出的对话（直播、回放、下载）：报着它 Call-ID 的 CANCEL 什么也结束不了。
+    /// 此前这里按 Call-ID 找到会话就直接终结并关掉收流端口。
+    #[tokio::test]
+    async fn a_cancel_naming_a_dialog_the_platform_invited_ends_nothing() {
+        let rig = Rig::start(false).await;
+        let mut session = InviteSession::new(
+            "play-call",
+            DEVICE,
+            CHANNEL,
+            StreamType::Play,
+            rig.peer.local_addr().unwrap(),
+        );
+        session.set_zlm_stream("device_channel", "rtp");
+        session.status = InviteSessionStatus::Active;
+        rig.invites.create(session).await;
+        // 平台发出的 INVITE 在发出之前就登记了这条事务。
+        rig.sessions
+            .create("play-call", DEVICE, CHANNEL, "Play")
+            .await;
+
+        rig.deliver_cancel("play-call", BRANCH).await;
+        assert_eq!(codes(&rig.responses().await), [481]);
+        assert!(
+            rig.closes().is_empty(),
+            "the platform's own dialog was torn down"
+        );
+        assert_eq!(
+            rig.invites.get("play-call").await.unwrap().status,
+            InviteSessionStatus::Active
+        );
+        rig._web.abort();
+    }
+
+    /// 已经应答的入站 INVITE：对话已登记、最终应答已发出，迟到的 CANCEL 什么都不改。
+    #[tokio::test]
+    async fn a_late_cancel_for_an_answered_inbound_invite_is_refused() {
+        let rig = Rig::start(false).await;
+        rig.sessions
+            .create("answered", DEVICE, CHANNEL, "Play")
+            .await;
+        rig.sessions
+            .set_inbound_invite("answered", &via(BRANCH), "platform-tag")
+            .await;
+        assert!(rig.sessions.begin_answer("answered").await);
+
+        rig.deliver_cancel("answered", BRANCH).await;
+        assert_eq!(codes(&rig.responses().await), [481]);
+        assert!(rig.sessions.get("answered").await.is_some());
+        assert!(!rig.sessions.is_cancelled("answered").await);
+        rig._web.abort();
+    }
+
+    /// 对讲对话同样不受影响。
+    #[tokio::test]
+    async fn a_late_cancel_does_not_end_a_talk_dialog() {
+        let rig = Rig::start(false).await;
+        rig.talks.create("talk-call", DEVICE, CHANNEL).await;
+        rig.deliver_cancel("talk-call", BRANCH).await;
+        assert_eq!(codes(&rig.responses().await), [481]);
+        assert!(rig.talks.get("talk-call").await.is_some());
+        rig._web.abort();
+    }
+
+    /// 不认识的对话：只回 481，不发 200，也不发 487。
+    #[tokio::test]
+    async fn a_cancel_for_an_unknown_dialog_is_refused_and_nothing_else_is_sent() {
+        let rig = Rig::start(false).await;
+        rig.deliver_cancel("nobody-knows", BRANCH).await;
+        assert_eq!(codes(&rig.responses().await), [481]);
+        rig._web.abort();
+    }
+
+    /// 还在等最终应答的入站 INVITE：CANCEL 得到 200，INVITE 得到 487 —— 487 用的是
+    /// INVITE 的 CSeq，To 带着平台在 100/180 里用过的 tag。
+    #[tokio::test]
+    async fn a_cancel_of_a_pending_inbound_invite_answers_200_then_487() {
+        let rig = Rig::start(false).await;
+        rig.sessions
+            .create("pending", DEVICE, CHANNEL, "Play")
+            .await;
+        rig.sessions
+            .set_inbound_invite("pending", &via(BRANCH), "platform-tag")
+            .await;
+
+        rig.deliver_cancel("pending", BRANCH).await;
+        let responses = rig.responses().await;
+        assert_eq!(codes(&responses), [200, 487]);
+        assert_eq!(header(&responses[0], "cseq"), "1 CANCEL");
+        assert_eq!(header(&responses[1], "cseq"), "1 INVITE");
+        assert!(header(&responses[1], "to").contains(";tag=platform-tag"));
+        assert!(rig.sessions.is_cancelled("pending").await);
+        assert!(
+            !rig.sessions.begin_answer("pending").await,
+            "a cancelled INVITE must not be answered"
+        );
+        rig._web.abort();
+    }
+
+    /// CANCEL 最上层 Via 的 branch 与 INVITE 的不同：不是同一个事务。
+    #[tokio::test]
+    async fn a_cancel_that_names_another_transaction_is_refused() {
+        let rig = Rig::start(false).await;
+        rig.sessions.create("other", DEVICE, CHANNEL, "Play").await;
+        rig.sessions
+            .set_inbound_invite("other", &via(BRANCH), "platform-tag")
+            .await;
+
+        rig.deliver_cancel("other", "z9hG4bKanother-branch").await;
+        assert_eq!(codes(&rig.responses().await), [481]);
+        assert!(!rig.sessions.is_cancelled("other").await);
+        rig._web.abort();
+    }
+
+    /// 同一条 CANCEL 重传：只重复 200（487 属于 INVITE 的事务）。
+    #[tokio::test]
+    async fn a_retransmitted_cancel_only_repeats_the_200() {
+        let rig = Rig::start(false).await;
+        rig.sessions.create("twice", DEVICE, CHANNEL, "Play").await;
+        rig.sessions
+            .set_inbound_invite("twice", &via(BRANCH), "platform-tag")
+            .await;
+        rig.deliver_cancel("twice", BRANCH).await;
+        assert_eq!(codes(&rig.responses().await), [200, 487]);
+
+        rig.deliver_cancel("twice", BRANCH).await;
+        assert_eq!(codes(&rig.responses().await), [200]);
+        rig._web.abort();
+    }
+
+    /// INVITE 卡在等 ZLM 开端口时 CANCEL 到了：不再发 200，刚开的端口还回去。
+    #[tokio::test]
+    async fn a_pending_inbound_invite_cancelled_while_its_port_was_opening_is_not_answered() {
+        let rig = Rig::start(true).await;
+        let (state, config, sessions, invites, talks, client, platform, peer) = (
+            rig.state.clone(),
+            rig.config.clone(),
+            rig.sessions.clone(),
+            rig.invites.clone(),
+            rig.talks.clone(),
+            rig.client.clone(),
+            rig.platform.clone(),
+            rig.peer.clone(),
+        );
+        let inviting = tokio::spawn(async move {
+            SipServer::handle_invite(
+                Rig::request(&Rig::invite("inbound", "Play")),
+                peer.local_addr().unwrap(),
+                &config,
+                &sessions,
+                &invites,
+                &talks,
+                &Some(client),
+                &state.pool,
+                &platform,
+                &Arc::new(SendRtpManager::new()),
+            )
+            .await
+            .unwrap();
+        });
+        rig.zlm.opened.notified().await;
+        rig.deliver_cancel("inbound", BRANCH).await;
+        rig.zlm.release.notify_one();
+        inviting.await.unwrap();
+
+        assert_eq!(codes(&rig.responses().await), [100, 180, 200, 487]);
+        assert_eq!(
+            rig.closes(),
+            [STREAM_KEY],
+            "the port opened for the cancelled INVITE was kept"
+        );
+        assert!(rig.invites.get("inbound").await.is_none());
+        assert!(rig.sessions.get("inbound").await.is_none());
+        rig._web.abort();
+    }
+
+    /// 对讲的入站 INVITE 同理。
+    #[tokio::test]
+    async fn a_pending_talk_invite_cancelled_while_its_port_was_opening_is_not_answered() {
+        let rig = Rig::start(true).await;
+        let (state, config, sessions, invites, talks, client, platform, peer) = (
+            rig.state.clone(),
+            rig.config.clone(),
+            rig.sessions.clone(),
+            rig.invites.clone(),
+            rig.talks.clone(),
+            rig.client.clone(),
+            rig.platform.clone(),
+            rig.peer.clone(),
+        );
+        let inviting = tokio::spawn(async move {
+            SipServer::handle_invite(
+                Rig::request(&Rig::invite("talk-inbound", "Talk")),
+                peer.local_addr().unwrap(),
+                &config,
+                &sessions,
+                &invites,
+                &talks,
+                &Some(client),
+                &state.pool,
+                &platform,
+                &Arc::new(SendRtpManager::new()),
+            )
+            .await
+            .unwrap();
+        });
+        rig.zlm.opened.notified().await;
+        rig.deliver_cancel("talk-inbound", BRANCH).await;
+        rig.zlm.release.notify_one();
+        inviting.await.unwrap();
+
+        assert_eq!(codes(&rig.responses().await), [100, 200, 487]);
+        assert_eq!(rig.closes(), [format!("talk/{DEVICE}/{CHANNEL}")]);
+        assert!(rig.talks.get("talk-inbound").await.is_none());
+        rig._web.abort();
+    }
+
+    /// 还没发 180 CANCEL 就到了：不再发 180，也不开端口。
+    #[tokio::test]
+    async fn an_inbound_invite_cancelled_before_ringing_opens_no_port() {
+        let rig = Rig::start(false).await;
+        let (state, config, sessions, invites, talks, client, platform, peer) = (
+            rig.state.clone(),
+            rig.config.clone(),
+            rig.sessions.clone(),
+            rig.invites.clone(),
+            rig.talks.clone(),
+            rig.client.clone(),
+            rig.platform.clone(),
+            rig.peer.clone(),
+        );
+        let inviting = tokio::spawn(async move {
+            SipServer::handle_invite(
+                Rig::request(&Rig::invite("early", "Play")),
+                peer.local_addr().unwrap(),
+                &config,
+                &sessions,
+                &invites,
+                &talks,
+                &Some(client),
+                &state.pool,
+                &platform,
+                &Arc::new(SendRtpManager::new()),
+            )
+            .await
+            .unwrap();
+        });
+        // 100 Trying 之后处理流程会先等 50 毫秒再发 180：趁这段时间把 CANCEL 送到。
+        let mut buf = [0u8; 4096];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), rig.peer.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let first = String::from_utf8_lossy(&buf[..n]).to_string();
+        assert!(first.starts_with("SIP/2.0 100 "), "{first}");
+        rig.deliver_cancel("early", BRANCH).await;
+        inviting.await.unwrap();
+
+        assert_eq!(
+            codes(&rig.responses().await),
+            [200, 487],
+            "CANCEL 之后不应再有 180 或 200 OK"
+        );
+        assert_eq!(rig.opens(), 0, "a port was opened for a cancelled INVITE");
+        assert!(rig.closes().is_empty());
+        rig._web.abort();
+    }
+
+    /// 对讲 INVITE 的 200 OK 也进缓存：同一条 INVITE 重传时原样重发 200，不再开第二个端口。
+    #[tokio::test]
+    async fn a_retransmitted_talk_invite_is_answered_again_without_reopening_a_port() {
+        let rig = Rig::start(false).await;
+        let key = crate::sip::gb28181::invite_txn::InviteTxnKey::new(
+            "talk-again",
+            &via(BRANCH),
+            "1 INVITE",
+        );
+        crate::sip::gb28181::invite_txn::invite_txn_cache().remove(&key);
+        let send_rtp = Arc::new(SendRtpManager::new());
+        for attempt in 0..2 {
+            rig.deliver_invite(&Rig::invite("talk-again", "Talk"), &send_rtp)
+                .await;
+            let responses = rig.responses().await;
+            let expected: Vec<u16> = if attempt == 0 {
+                vec![100, 200]
+            } else {
+                vec![200]
+            };
+            assert_eq!(codes(&responses), expected);
+        }
+        assert_eq!(rig.opens(), 1);
+        // 这条登记只为应答前的 CANCEL 服务；对讲对话由 TalkManager 跟踪。
+        assert!(
+            rig.sessions.get("talk-again").await.is_none(),
+            "the entry only serves a CANCEL before the answer"
+        );
+        crate::sip::gb28181::invite_txn::invite_txn_cache().remove(&key);
+        rig._web.abort();
+    }
+
+    /// 上级平台点播本级通道的 INVITE：200 OK 同样进缓存，重传不再开第二个发送端口。
+    #[tokio::test]
+    async fn a_retransmitted_cascade_invite_is_answered_again_without_reopening_a_port() {
+        const CHANNEL_ID: &str = "34020000001310009876";
+        const UPSTREAM: &str = "34020000002000000001";
+        let rig = Rig::start(false).await;
+        crate::db::platform::add(
+            &rig.state.pool,
+            "upstream",
+            UPSTREAM,
+            "127.0.0.1",
+            15062,
+            "",
+            "UDP",
+            "",
+            "",
+            "2026-01-01 00:00:00",
+        )
+        .await
+        .unwrap();
+        crate::dispatch_exec!(&rig.state.pool, |p| {
+            sqlx::query("INSERT INTO gb_device_channel (device_id, gb_device_id, name, create_time, update_time, data_type, data_device_id) VALUES ('34020000001320000001', '34020000001310009876', 'Cascade Camera', '2026-01-01', '2026-01-01', 0, 0)")
+                .execute(p)
+        })
+        .unwrap();
+        let body = "v=0\r\no=34020000002000000001 0 0 IN IP4 127.0.0.1\r\ns=Play\r\n\
+                    c=IN IP4 127.0.0.1\r\nt=0 0\r\nm=video 30000 RTP/AVP 96\r\ny=0200000001\r\n";
+        let text = format!(
+            "INVITE sip:{CHANNEL_ID}@127.0.0.1 SIP/2.0\r\nVia: {}\r\n\
+             From: <sip:{UPSTREAM}@upstream>;tag=upstream\r\nTo: <sip:{DEVICE}@platform>\r\n\
+             Call-ID: cascade-again\r\nCSeq: 1 INVITE\r\nContact: <sip:{UPSTREAM}@upstream:15062>\r\n\
+             Subject: {CHANNEL_ID}:0200000001,34020000002000000099:0\r\n\
+             Content-Type: application/SDP\r\nMax-Forwards: 70\r\nContent-Length: {}\r\n\r\n{}",
+            via(BRANCH),
+            body.len(),
+            body
+        );
+        let key = crate::sip::gb28181::invite_txn::InviteTxnKey::new(
+            "cascade-again",
+            &via(BRANCH),
+            "1 INVITE",
+        );
+        crate::sip::gb28181::invite_txn::invite_txn_cache().remove(&key);
+        let send_rtp = Arc::new(SendRtpManager::new());
+        for attempt in 0..2 {
+            rig.deliver_invite(&text, &send_rtp).await;
+            let responses = rig.responses().await;
+            let expected: Vec<u16> = if attempt == 0 {
+                vec![100, 180, 200]
+            } else {
+                vec![200]
+            };
+            assert_eq!(codes(&responses), expected);
+        }
+        assert_eq!(rig.opens(), 1);
+        assert!(send_rtp
+            .get(&format!("cascade_{UPSTREAM}_{CHANNEL_ID}"))
+            .is_some());
+        cascade_pull_queue()
+            .lock()
+            .await
+            .retain(|request| request.channel_id != CHANNEL_ID);
+        crate::sip::gb28181::invite_txn::invite_txn_cache().remove(&key);
+        rig._web.abort();
+    }
+
+    /// INVITE 的处理流程发现被取消后退场（登记随之删除）。之后同一条 CANCEL 重传
+    /// （比如它的 200 丢了）：仍然只重复 200，不改口回 481。
+    #[tokio::test]
+    async fn a_retransmitted_cancel_still_gets_200_after_the_invite_withdrew() {
+        let rig = Rig::start(false).await;
+        rig.sessions
+            .create("withdrawn", DEVICE, CHANNEL, "Play")
+            .await;
+        rig.sessions
+            .set_inbound_invite("withdrawn", &via(BRANCH), "platform-tag")
+            .await;
+        rig.deliver_cancel("withdrawn", BRANCH).await;
+        assert_eq!(codes(&rig.responses().await), [200, 487]);
+        // INVITE 的处理流程收尾时会删掉自己的登记。
+        rig.sessions.remove("withdrawn").await;
+
+        rig.deliver_cancel("withdrawn", BRANCH).await;
+        assert_eq!(codes(&rig.responses().await), [200]);
+        crate::sip::gb28181::invite_txn::invite_txn_cache()
+            .retain(|key, _| key.call_id != "withdrawn");
+        rig._web.abort();
+    }
+
+    /// 被取消的 INVITE 的 487 丢了，对端重传 INVITE：原样重发 487，
+    /// 不再开端口，也不回 200（RFC 3261 §9.2）。
+    #[tokio::test]
+    async fn a_retransmitted_cancelled_invite_is_answered_with_the_same_487() {
+        let rig = Rig::start(false).await;
+        rig.sessions.create("lost", DEVICE, CHANNEL, "Play").await;
+        rig.sessions
+            .set_inbound_invite("lost", &via(BRANCH), "platform-tag")
+            .await;
+        rig.deliver_cancel("lost", BRANCH).await;
+        assert_eq!(codes(&rig.responses().await), [200, 487]);
+        rig.sessions.remove("lost").await;
+
+        let send_rtp = Arc::new(SendRtpManager::new());
+        rig.deliver_invite(&Rig::invite("lost", "Play"), &send_rtp)
+            .await;
+        let responses = rig.responses().await;
+        assert_eq!(codes(&responses), [487]);
+        assert!(header(&responses[0], "to").contains(";tag=platform-tag"));
+        assert_eq!(rig.opens(), 0, "a port was opened for a cancelled INVITE");
+        crate::sip::gb28181::invite_txn::invite_txn_cache().retain(|key, _| key.call_id != "lost");
+        rig._web.abort();
+    }
+
+    /// Via 里没有 branch 的老设备：整条 Via 一样才算同一个事务。
+    #[test]
+    fn a_cancel_without_a_branch_matches_only_an_identical_via() {
+        let legacy = "SIP/2.0/UDP device:5060;rport";
+        assert!(same_invite_transaction(legacy, legacy));
+        assert!(!same_invite_transaction(
+            legacy,
+            "SIP/2.0/UDP device:5061;rport"
+        ));
+        // 一边有 branch、一边没有：无从确认。
+        assert!(!same_invite_transaction(legacy, &via(BRANCH)));
+    }
+
+    /// 平台自己发出的对话在事务表里也有登记：CANCEL 抄了它的 Via branch 也取消不了。
+    #[tokio::test]
+    async fn a_cancel_cannot_touch_an_outbound_invite_even_with_its_branch() {
+        let rig = Rig::start(false).await;
+        rig.sessions
+            .create("outbound", DEVICE, CHANNEL, "Play")
+            .await;
+        rig.sessions.set_invite_via("outbound", &via(BRANCH)).await;
+
+        rig.deliver_cancel("outbound", BRANCH).await;
+        assert_eq!(codes(&rig.responses().await), [481]);
+        assert!(!rig.sessions.is_cancelled("outbound").await);
+        rig._web.abort();
+    }
+
+    /// 对讲 INVITE 的 100 之后、开端口之前 CANCEL 就到了：不开端口，也不回 200。
+    #[tokio::test]
+    async fn a_talk_invite_cancelled_before_ringing_opens_no_port() {
+        let rig = Rig::start(false).await;
+        let (state, config, sessions, invites, talks, client, platform, peer) = (
+            rig.state.clone(),
+            rig.config.clone(),
+            rig.sessions.clone(),
+            rig.invites.clone(),
+            rig.talks.clone(),
+            rig.client.clone(),
+            rig.platform.clone(),
+            rig.peer.clone(),
+        );
+        let inviting = tokio::spawn(async move {
+            SipServer::handle_invite(
+                Rig::request(&Rig::invite("talk-early", "Talk")),
+                peer.local_addr().unwrap(),
+                &config,
+                &sessions,
+                &invites,
+                &talks,
+                &Some(client),
+                &state.pool,
+                &platform,
+                &Arc::new(SendRtpManager::new()),
+            )
+            .await
+            .unwrap();
+        });
+        // 100 Trying 之后处理流程会先等 50 毫秒：趁这段时间把 CANCEL 送到。
+        let mut buf = [0u8; 4096];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), rig.peer.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&buf[..n]).starts_with("SIP/2.0 100 "));
+        rig.deliver_cancel("talk-early", BRANCH).await;
+        inviting.await.unwrap();
+
+        assert_eq!(
+            codes(&rig.responses().await),
+            [200, 487],
+            "CANCEL 之后对讲 INVITE 不应再被应答"
+        );
+        assert_eq!(
+            rig.opens(),
+            0,
+            "a port was opened for a cancelled talk INVITE"
+        );
+        assert!(rig.talks.get("talk-early").await.is_none());
+        rig._web.abort();
+    }
+
+    /// 等端口的这段时间里 ZLM 开端口失败了，而 CANCEL 已经到过：
+    /// 这条 INVITE 的最终应答是 487，不再叠一个 503。
+    #[tokio::test]
+    async fn a_cancelled_invite_is_not_answered_with_503_when_its_port_failed_to_open() {
+        let rig = Rig::start_with(true, true).await;
+        let (state, config, sessions, invites, talks, client, platform, peer) = (
+            rig.state.clone(),
+            rig.config.clone(),
+            rig.sessions.clone(),
+            rig.invites.clone(),
+            rig.talks.clone(),
+            rig.client.clone(),
+            rig.platform.clone(),
+            rig.peer.clone(),
+        );
+        let inviting = tokio::spawn(async move {
+            SipServer::handle_invite(
+                Rig::request(&Rig::invite("port-failed", "Play")),
+                peer.local_addr().unwrap(),
+                &config,
+                &sessions,
+                &invites,
+                &talks,
+                &Some(client),
+                &state.pool,
+                &platform,
+                &Arc::new(SendRtpManager::new()),
+            )
+            .await
+            .unwrap();
+        });
+        rig.zlm.opened.notified().await;
+        rig.deliver_cancel("port-failed", BRANCH).await;
+        rig.zlm.release.notify_one();
+        inviting.await.unwrap();
+
+        assert_eq!(
+            codes(&rig.responses().await),
+            [100, 180, 200, 487],
+            "a cancelled INVITE must not also be answered with 503"
+        );
+        assert!(rig.closes().is_empty());
+        assert!(rig.sessions.get("port-failed").await.is_none());
+        rig._web.abort();
+    }
+
+    /// 对讲 INVITE 等端口时 ZLM 开端口失败，而 CANCEL 已经到过：最终应答是 487，不叠 503。
+    #[tokio::test]
+    async fn a_cancelled_talk_invite_is_not_answered_with_503_when_its_port_failed_to_open() {
+        let rig = Rig::start_with(true, true).await;
+        let (state, config, sessions, invites, talks, client, platform, peer) = (
+            rig.state.clone(),
+            rig.config.clone(),
+            rig.sessions.clone(),
+            rig.invites.clone(),
+            rig.talks.clone(),
+            rig.client.clone(),
+            rig.platform.clone(),
+            rig.peer.clone(),
+        );
+        let inviting = tokio::spawn(async move {
+            SipServer::handle_invite(
+                Rig::request(&Rig::invite("talk-port-failed", "Talk")),
+                peer.local_addr().unwrap(),
+                &config,
+                &sessions,
+                &invites,
+                &talks,
+                &Some(client),
+                &state.pool,
+                &platform,
+                &Arc::new(SendRtpManager::new()),
+            )
+            .await
+            .unwrap();
+        });
+        rig.zlm.opened.notified().await;
+        rig.deliver_cancel("talk-port-failed", BRANCH).await;
+        rig.zlm.release.notify_one();
+        inviting.await.unwrap();
+
+        assert_eq!(
+            codes(&rig.responses().await),
+            [100, 200, 487],
+            "a cancelled talk INVITE must not also be answered with 503"
+        );
+        assert!(rig.closes().is_empty());
+        assert!(rig.talks.get("talk-port-failed").await.is_none());
+        rig._web.abort();
+    }
+
+    /// 事务缓存里的 487 过期或被挤掉了，而那条 INVITE 还在等（比如 ZLM 开端口卡住）：
+    /// 同一条 CANCEL 重传仍然只重复 200。
+    #[tokio::test]
+    async fn a_retransmitted_cancel_is_recognised_without_its_cache_entry() {
+        let rig = Rig::start(false).await;
+        rig.sessions
+            .create("still-waiting", DEVICE, CHANNEL, "Play")
+            .await;
+        rig.sessions
+            .set_inbound_invite("still-waiting", &via(BRANCH), "platform-tag")
+            .await;
+        rig.deliver_cancel("still-waiting", BRANCH).await;
+        assert_eq!(codes(&rig.responses().await), [200, 487]);
+        crate::sip::gb28181::invite_txn::invite_txn_cache()
+            .retain(|key, _| key.call_id != "still-waiting");
+
+        rig.deliver_cancel("still-waiting", BRANCH).await;
+        assert_eq!(codes(&rig.responses().await), [200]);
+        rig._web.abort();
+    }
 }

@@ -66,6 +66,8 @@ pub enum StatusCode {
     RequestTimeout = 408,
     Gone = 410,
     ConditionRequired = 417,
+    TemporarilyUnavailable = 480,
+    CallOrTransactionDoesNotExist = 481,
     LoopDetected = 482,
     TooManyHops = 483,
     AddressIncomplete = 484,
@@ -116,6 +118,8 @@ impl StatusCode {
             408 => Self::RequestTimeout,
             410 => Self::Gone,
             417 => Self::ConditionRequired,
+            480 => Self::TemporarilyUnavailable,
+            481 => Self::CallOrTransactionDoesNotExist,
             482 => Self::LoopDetected,
             483 => Self::TooManyHops,
             484 => Self::AddressIncomplete,
@@ -171,6 +175,8 @@ impl StatusCode {
             Self::RequestTimeout => "Request Timeout",
             Self::Gone => "Gone",
             Self::ConditionRequired => "Condition Required",
+            Self::TemporarilyUnavailable => "Temporarily Unavailable",
+            Self::CallOrTransactionDoesNotExist => "Call/Transaction Does Not Exist",
             Self::LoopDetected => "Loop Detected",
             Self::TooManyHops => "Too Many Hops",
             Self::AddressIncomplete => "Address Incomplete",
@@ -243,4 +249,32 @@ impl Default for StatusCode {
 pub fn status_line(code: u16) -> String {
     let status = StatusCode::from_code(code);
     format!("SIP/2.0 {} {}\r\n", status.code(), status.reason())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 设备拒绝点播常用的 480 和平台对迟到 CANCEL 回的 481 都要原样保留：
+    /// 认识不了的码会落到 400，排查时就会把「设备暂时不可用」看成「请求格式错」。
+    #[test]
+    fn a_known_final_response_keeps_its_code_and_reason() {
+        for (code, status, reason) in [
+            (
+                480_u16,
+                StatusCode::TemporarilyUnavailable,
+                "Temporarily Unavailable",
+            ),
+            (
+                481,
+                StatusCode::CallOrTransactionDoesNotExist,
+                "Call/Transaction Does Not Exist",
+            ),
+        ] {
+            assert_eq!(StatusCode::from_code(code), status);
+            assert_eq!(status.code(), code);
+            assert_eq!(status.reason(), reason);
+            assert!(status.is_final() && status.is_error());
+        }
+    }
 }

@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import pathlib
 import hashlib
 import json
 import logging
@@ -102,6 +103,12 @@ class DeviceConfig:
     # 收到 BYE 后继续推流（照常回 200 OK）：模拟不认 BYE 的设备。平台没能关掉收流端口时，
     # 这个端口会被它一直占着。
     keep_rtp_after_bye: bool = False
+    # 把收到的每条 SIP 报文追加到这个文件（每条以 `<<< 毫秒` 起头）：运行脚本据此核对平台回了什么。
+    # None = 不记。
+    rx_journal: Optional[str] = None
+    # 这个目录里出现的 `*.sip` 文件按文件名顺序原样发给平台，发完改名 `.sent`：运行脚本借此
+    # 编排设备侧的信令（比如设备主动 INVITE 平台，再 CANCEL 它）。None = 不开。
+    sip_command_dir: Optional[str] = None
     # 非 200 时直接拒绝 INVITE，不建立会话或发送媒体。
     invite_status: int = 200
     # 每路流的 RTP 负载类型（GB28181 常用 96 = PS）
@@ -841,6 +848,37 @@ class TalkAudioReceiver(asyncio.DatagramProtocol):
             log.warning("写对讲音频报告失败: %s", e)
 
 
+def normalize_sip_command(text: str) -> bytes:
+    """把脚本里按普通文本写的报文整理成线上格式：CRLF 行尾、去掉行尾空白、以空行收尾。"""
+    lines = text.replace("\r\n", "\n").strip("\n").split("\n")
+    return ("\r\n".join(line.rstrip() for line in lines) + "\r\n\r\n").encode("utf-8")
+
+
+class SipCommandWatcher:
+    """把目录里出现的 `*.sip` 文件按文件名顺序交给 `send`，发完改名 `.sent`。
+
+    目录里别的文件不看；发过的不会再发（--sip-command-dir 的轮询每一轮调一次 `drain`）。
+    """
+
+    def __init__(self, directory: str, send) -> None:
+        self.directory = directory
+        self.send = send
+
+    def drain(self) -> int:
+        sent = 0
+        for path in sorted(pathlib.Path(self.directory).glob("*.sip")):
+            self.send(normalize_sip_command(path.read_text(encoding="utf-8")))
+            path.replace(path.with_name(path.name + ".sent"))
+            sent += 1
+        return sent
+
+
+def append_rx_journal(path: str, msg: str) -> None:
+    """把收到的一条报文追加到日志：`<<< 毫秒` 一行，报文原文，一个空行。"""
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write(f"<<< {int(time.monotonic() * 1000)}\n{msg}\n")
+
+
 class SipDeviceMock:
     """SIP GB28181 设备模拟器"""
 
@@ -880,6 +918,7 @@ class SipDeviceMock:
         self.last_register_ts = 0.0
         self._keepalive_task: Optional[asyncio.Task] = None
         self._register_task: Optional[asyncio.Task] = None
+        self._sip_command_task: Optional[asyncio.Task] = None
         self._invite_state: dict = {}  # call_id -> {from_tag, to_tag, branch}
         # 设备自己主动挂断过的 call_id（平台随后再发 BYE 拿到 481 属预期）
         self._ended_by_device: set = set()
@@ -931,6 +970,26 @@ class SipDeviceMock:
         )
         if self.auto_register:
             self._register_task = asyncio.create_task(self._auto_register_loop())
+        if self.cfg.sip_command_dir:
+            self._sip_command_task = asyncio.create_task(self._sip_command_loop())
+
+    async def _sip_command_loop(self) -> None:
+        """每 20 毫秒看一次 --sip-command-dir。"""
+        while True:
+            try:
+                await self._sip_command_loop_once()
+            except OSError as error:
+                log.warning("读取 --sip-command-dir 里的报文失败: %s", error)
+            await asyncio.sleep(0.02)
+
+    async def _sip_command_loop_once(self) -> int:
+        """把 --sip-command-dir 里当前积压的报文发出去，返回发了几条。"""
+        directory = self.cfg.sip_command_dir
+        if not directory or self.transport is None:
+            return 0
+        return SipCommandWatcher(
+            directory, lambda data: self.transport.sendto(data, self.server_addr),
+        ).drain()
 
     def _detect_outbound_ip(self) -> Optional[str]:
         """UDP 假装连平台，让 OS 选路，返回本机出口 IP。失败返回 None。"""
@@ -966,6 +1025,8 @@ class SipDeviceMock:
         msg = data.decode(errors="replace")
         first_line = msg.splitlines()[0] if msg else ""
         log.info("RX <- %s:%d: %s", addr[0], addr[1], first_line[:120])
+        if self.cfg.rx_journal:
+            append_rx_journal(self.cfg.rx_journal, msg)
         # 分发
         if first_line.startswith(SIP_VERSION) and " 401 " in first_line:
             asyncio.create_task(self._on_401(msg, addr))
@@ -1884,6 +1945,15 @@ def main():
         help="这个文件出现时停止发 RTP，对话与注册保持不变，模拟设备侧断流"
              "（用于验证平台的媒体丢失处理；需要 --send-rtp）",
     )
+    parser.add_argument(
+        "--rx-journal", default=None,
+        help="把收到的每条 SIP 报文追加到这个文件（每条以 `<<< 毫秒` 起头），供运行脚本核对平台的应答",
+    )
+    parser.add_argument(
+        "--sip-command-dir", default=None,
+        help="这个目录里出现的 `*.sip` 文件按文件名顺序原样发给平台，发完改名 `.sent`"
+             "（运行脚本借此编排设备侧的信令）",
+    )
     parser.add_argument("--invite-status", type=int, default=200, choices=[200, 486, 503],
                         help="INVITE 的 SIP 应答状态；486/503 模拟设备拒绝")
     parser.add_argument(
@@ -1931,6 +2001,8 @@ def main():
     cfg.send_rtp = args.send_rtp
     cfg.rtp_stop_file = args.rtp_stop_file
     cfg.keep_rtp_after_bye = args.keep_rtp_after_bye
+    cfg.rx_journal = args.rx_journal
+    cfg.sip_command_dir = args.sip_command_dir
     cfg.video_send_port = args.video_send_port
     mock = SipDeviceMock(
         cfg, server_addr, args.local_port, args.auto_register, args.auto_keepalive,

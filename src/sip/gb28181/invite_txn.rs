@@ -26,7 +26,8 @@
 //!
 //! ## 边界
 //!
-//! * 只缓存**成功应答**（200 OK）的 INVITE —— 只有它带 SDP 与收流端口；
+//! * 只缓存**成功应答**（200 OK）的 INVITE —— 只有它带 SDP 与收流端口 ——
+//!   以及**被 CANCEL 取消**的 INVITE 的 487（RFC 3261 §9.2：重传的那条 INVITE 仍回 487）；
 //! * 缓存条目有 TTL（覆盖 RFC 的 32s 重传窗口）与容量上限；
 //! * 重传命中时**原样重发**同一份响应报文（含 SDP 与**同一个**端口）。
 
@@ -101,40 +102,43 @@ pub fn get_fresh_response(
     }
 }
 
-/// Match a cached successful INVITE to a CANCEL using the top Via branch and
-/// sent-by. The cache additionally requires Call-ID and CSeq to agree.
-/// Legacy non-cookie branches retain the existing exact-key behavior only.
-pub fn has_completed_invite_for_cancel(
+/// 按 CANCEL 的最上层 Via（branch 与 sent-by）找它对应的那条 INVITE 留下的最终应答。
+/// 缓存键另外要求 Call-ID 与 CSeq 一致。非 cookie 的 branch 只保留按键精确匹配的行为。
+/// 只返回还没过期的条目。
+fn response_for_cancel(
     cache: &DashMap<InviteTxnKey, CachedInviteResponse>,
     key: &InviteTxnKey,
-) -> bool {
-    if get_fresh_response(cache, key).is_some() {
-        return true;
+) -> Option<String> {
+    if let Some(response) = get_fresh_response(cache, key) {
+        return Some(response);
     }
-    let Some(via) = crate::sip::core::header::ViaHeader::parse(&key.via) else {
-        return false;
-    };
-    let Some(branch) = via.branch().filter(|branch| branch.starts_with("z9hG4bK")) else {
-        return false;
-    };
+    let via = crate::sip::core::header::ViaHeader::parse(&key.via)?;
+    let branch = via
+        .branch()
+        .filter(|branch| branch.starts_with("z9hG4bK"))?;
     let now = Instant::now();
-    cache.iter().any(|entry| {
-        if !entry.value().is_fresh(now)
-            || entry.key().call_id != key.call_id
-            || entry.key().cseq != key.cseq
-        {
-            return false;
-        }
-        let Some(original) = crate::sip::core::header::ViaHeader::parse(&entry.key().via) else {
-            return false;
-        };
-        original.branch() == Some(branch)
+    cache.iter().find_map(|entry| {
+        let same = entry.key().call_id == key.call_id && entry.key().cseq == key.cseq;
+        let original = crate::sip::core::header::ViaHeader::parse(&entry.key().via)?;
+        (entry.value().is_fresh(now)
+            && same
+            && original.branch() == Some(branch)
             && original.host.eq_ignore_ascii_case(&via.host)
-            && original.port == via.port
+            && original.port == via.port)
+            .then(|| entry.value().response.clone())
     })
 }
 
-/// 记下一条**成功应答**的 INVITE 响应，供后续重传原样重发。
+/// 被 CANCEL 取消的那条 INVITE 留下的 487。同一条 CANCEL 重传（它的 200 丢了）时据此
+/// 只重复 200；那条 INVITE 重传（487 丢了）时，`handle_invite` 把它原样重发。
+pub fn cancelled_response(
+    cache: &DashMap<InviteTxnKey, CachedInviteResponse>,
+    key: &InviteTxnKey,
+) -> Option<String> {
+    response_for_cancel(cache, key).filter(|response| response.starts_with("SIP/2.0 487"))
+}
+
+/// 记下一条 INVITE 的**最终应答**（成功应答，或被取消后的 487），供后续重传原样重发。
 pub fn remember_response(
     cache: &DashMap<InviteTxnKey, CachedInviteResponse>,
     key: InviteTxnKey,
@@ -178,45 +182,54 @@ mod tests {
         )
     }
 
+    /// CANCEL 按最上层 Via 的 branch 与 sent-by 认出它对应的那条 INVITE，缓存过期的不再算。
     #[test]
-    fn cancel_matches_only_fresh_top_branch_and_sent_by() {
+    fn a_cancelled_invite_is_recognised_by_its_top_branch_and_sent_by() {
         let cache = DashMap::new();
         let invite = InviteTxnKey::new(
             "call",
             "SIP/2.0/UDP Proxy:5060;branch=z9hG4bK1;rport, SIP/2.0/UDP other;branch=z9hG4bK2",
             "8 INVITE",
         );
-        remember_response(&cache, invite.clone(), "ok".into());
+        remember_response(
+            &cache,
+            invite.clone(),
+            "SIP/2.0 487 Request Terminated\r\n\r\n".to_string(),
+        );
         let make = |via: &str| InviteTxnKey::new("call", via, "8 INVITE");
-        assert!(has_completed_invite_for_cancel(
-            &cache,
-            &make("SIP/2.0/UDP proxy;branch=z9hG4bK1")
-        ));
-        assert!(!has_completed_invite_for_cancel(
-            &cache,
-            &make("SIP/2.0/UDP proxy;branch=z9hG4bK2")
-        ));
-        assert!(!has_completed_invite_for_cancel(
-            &cache,
-            &make("SIP/2.0/UDP other;branch=z9hG4bK1")
-        ));
-        assert!(!has_completed_invite_for_cancel(
-            &cache,
-            &make("SIP/2.0/UDP proxy:5061;branch=z9hG4bK1")
-        ));
-        assert!(!has_completed_invite_for_cancel(
-            &cache,
-            &InviteTxnKey::new("other", &invite.via, "8 INVITE")
-        ));
-        assert!(!has_completed_invite_for_cancel(
-            &cache,
-            &InviteTxnKey::new("call", &invite.via, "9 INVITE")
-        ));
+        let found = |via: &str| cancelled_response(&cache, &make(via));
+        assert!(found("SIP/2.0/UDP proxy;branch=z9hG4bK1").is_some());
+        assert!(found("SIP/2.0/UDP proxy;branch=z9hG4bK2").is_none());
+        assert!(found("SIP/2.0/UDP other;branch=z9hG4bK1").is_none());
+        assert!(found("SIP/2.0/UDP proxy:5061;branch=z9hG4bK1").is_none());
+        assert!(
+            cancelled_response(&cache, &InviteTxnKey::new("other", &invite.via, "8 INVITE"))
+                .is_none()
+        );
+        assert!(
+            cancelled_response(&cache, &InviteTxnKey::new("call", &invite.via, "9 INVITE"))
+                .is_none()
+        );
         cache.get_mut(&invite).unwrap().at = Instant::now() - INVITE_TXN_TTL;
-        assert!(!has_completed_invite_for_cancel(
+        assert!(found("SIP/2.0/UDP proxy;branch=z9hG4bK1").is_none());
+    }
+
+    /// 应答成功的 INVITE 留下的是 200：不能被当成「已经取消过」。
+    #[test]
+    fn an_answered_invite_is_not_mistaken_for_a_cancelled_one() {
+        let cache = DashMap::new();
+        remember_response(
             &cache,
-            &make("SIP/2.0/UDP proxy;branch=z9hG4bK1")
-        ));
+            key("answered"),
+            "SIP/2.0 200 OK\r\n\r\n".to_string(),
+        );
+        assert!(cancelled_response(&cache, &key("answered")).is_none());
+        let terminated = "SIP/2.0 487 Request Terminated\r\n\r\n";
+        remember_response(&cache, key("cancelled"), terminated.to_string());
+        assert_eq!(
+            cancelled_response(&cache, &key("cancelled")).as_deref(),
+            Some(terminated)
+        );
     }
 
     /// **回归**：重传（Call-ID / Via / CSeq 三者相同）必须命中同一条缓存。
