@@ -6,6 +6,54 @@
 
 此节仅记录本轮实际证据；下方 2026-09-19 的规模和真机数据是历史快照。
 
+2026-11-26：直播、回放、下载与级联的迟到回调与异常时序（阶段二，提交 `052e99e`、`496ebc3`、
+`9c85d27`、`d554925`，另有一个只动测试的修正 `99034d8`）。
+
+* **超时回调的会话身份**：`on_rtp_server_timeout` 改读真实报文（端口字段是 `local_port`），
+会话记下 ZLM 分配的收流端口；回调端口与记录不同、或到达早于「开端口时刻 + 配置的 RTP 超时」
+的，判为旧会话的回调。
+* **回放与下载的媒体丢失**：超时与注销回调统一走节点校验、一次性认领、一条 BYE，不再按流名
+直接发 BYE；下载以超时作为结束信号；停止请求撞上收尾时不再留下没有对话的待清理条目。
+* **关流失败后的重试**：每个 ZLM 节点一个清理队列，15 秒后第一次重试、间隔逐次加倍到 5 分钟、
+最多 1024 条；重试前核对条带锁、本机会话占用与端口。单节点模式每 60 秒对账，关闭连续两轮
+无主的下载与回放端口。`/api/playback/recovery` 的响应增加 `mediaCleanup`，系统信息页展示。
+clippy 另抓到下载路径里一次没有 `.await` 的端口收回（端口既没关也没进队列），已修并有对应用例。
+* **CANCEL**：只对还在等应答、branch 一致的入站 INVITE 回 200 加 487（INVITE 的 CSeq、平台的
+tag），被取消的 INVITE 自己收回端口；平台发出的对话、已应答的、对讲、未知对话一律 481。
+487 与对讲、级联点播的 200 进事务缓存。SIP 状态码补 480 / 481。
+
+证据（均为 **SIP 模拟器 + 真实 ZLMediaKit，不是真机验收**）：
+
+* 变异验证 **122 处全部变红**：超时回调 14、媒体丢失 25、清理重试 48、CANCEL 35。变异验证促成了
+  三处收紧：清理队列的对账补了一条用例；CANCEL 里两个已被后面判断覆盖的前置判断删除；
+  重传的 CANCEL 在缓存条目失效后的后备分支补了用例。
+* 相邻 GBDevice 的 `smoke_local_tcp.py --skip-build` 七种模式全部通过：`--media-loss`（UDP /
+  TCP-ACTIVE / TCP-PASSIVE，停编码器后平台发 BYE、回收 RTP、可重播）、`--idle-cleanup`、
+  `--http-cancel`（UDP、TCP-ACTIVE、TCP-PASSIVE）、`--on-demand-stale`、
+  `--reconnect --observe-rtp-timeout`。
+* `mock/tools/cascade-platform/verify_cascade_dialog_runtime.py` 五种模式：接受并 ACK、推送媒体
+  （FLV 1024 字节）、486 拒绝、迟到的 200、HTTP 中断，收流端口均被收回。
+* `verify_media_loss_runtime.py`：直播 / 回放 / 下载停流后 15–16 秒各发出一条合法 BYE，
+  日志行删除，被打断的下载落成 MP4（SQLite 与空 PostgreSQL 各一遍）。
+* `verify_cleanup_retry_runtime.py`：在 ZLM 前放一个拒绝关闭请求的代理——BYE 后端口进入
+  `mediaCleanup`、代理恢复后后台重试关掉；等待重试期间同名流重建，重试不动新端口、不多发 BYE；
+  下载中 `kill -9` 后端，设备继续推流，重启 60 秒后对账收回端口。
+* `verify_inbound_cancel_runtime.py`（模拟器新增 `--rx-journal`、`--sip-command-dir`）：设备 INVITE
+  平台、等应答时 CANCEL，得到 100、200、487 且不留端口；INVITE 重传只重发 487、CANCEL 重传只重复
+  200；应答后的 CANCEL 只回 481，端口由随后的 BYE 收回；抄走平台自己那路点播的 Call-ID 与 branch 的
+  CANCEL 只回 481，直播不受影响；未知对话只回 481。
+* Rust 全量 `cargo test --no-fail-fast --locked` **1208 通过 / 0 失败 / 28 忽略**。
+  真实库专项 **23 通过**（PostgreSQL 16 / MySQL 8：八个集成目标 17 条、首次启动自动建表 4 条、
+  序列同步 2 条；同一台 MySQL 上另有一个已初始化的库）。隔离三方言 API 冒烟 **各 105 项通过 / 0 失败**。
+  Chromium 回归 `playbackRecovery.spec.ts` + `operations.spec.ts` **7/7**（筛选运行，模拟 HTTP 响应）。
+  前端构建通过。
+* 门禁：clippy 340 → 339 条、新增 0；`cargo fmt --check` 的既有欠账 127 → 121 处，本轮新增 0。
+
+**仍未验证 / 未覆盖**：真实设备与多节点；对账只覆盖下载与回放的流名（B51）；端口池约 100 个，
+端口被复用且越过时间闸的回调仍无法区分；对讲与级联点播的 CANCEL 只有单元测试（级联点播在等待
+应答期间不可取消，B52）；入站 INVITE 不要求设备已注册（B50，留待安全加固）；SIP 状态码里其余
+未知码仍回退成 400（B49）。x99 未部署。
+
 2026-11-25：全新 PostgreSQL / MySQL 空库的首次启动自动建表（B48，提交 `e7eec87`）。
 此前后端在这两种空库上打印「初始化完成」后立即退出，库里只有 6 张表。现在启动时若 `gb_device`
 或 `gb_log` 缺失，就按初始化脚本补齐：只重放 `CREATE TABLE / CREATE INDEX`，`COMMENT ON`
