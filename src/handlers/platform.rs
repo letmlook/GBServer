@@ -1537,7 +1537,8 @@ pub async fn platform_delete(
         .map_err(|e| {
             AppError::business(ErrorCode::Error500, format!("删除平台通道关联失败: {}", e))
         })?;
-    platform_db::delete_by_id(&state.pool, id).await?;
+    let affected = platform_db::delete_by_id(&state.pool, id).await?;
+    crate::handlers::require_affected(affected, "平台", id)?;
     Ok(Json(ApiResult::success(serde_json::json!({
         "id": id,
         "message": "平台删除成功",
@@ -2930,5 +2931,59 @@ mod platform_contract_tests {
         .await
         .expect_err("不存在的平台必须报错");
         assert!(matches!(err, AppError::Business(_, _)));
+    }
+}
+
+#[cfg(test)]
+mod affected_rows_guard_tests {
+    use super::*;
+    use crate::test_support::app_state;
+
+    fn add_body(v: serde_json::Value) -> PlatformAddBody {
+        serde_json::from_value(v).expect("PlatformAddBody 反序列化")
+    }
+
+    /// platform/delete：定位之后行被并发删掉（DELETE 影响 0 行）→ 必须报错，
+    /// 不能回「平台删除成功」。RAISE(IGNORE) 确定性复现。
+    #[tokio::test]
+    async fn platform_delete_that_misses_the_row_is_an_error() {
+        let state = app_state().await;
+        let _ = platform_add(
+            State(state.clone()),
+            Json(add_body(serde_json::json!({
+                "name": "守护平台",
+                "serverGBId": "34020000002000000901",
+                "serverIp": "127.0.0.1",
+                "serverPort": 5060
+            }))),
+        )
+        .await
+        .unwrap();
+        let created = platform_db::get_by_server_gb_id(&state.pool, "34020000002000000901")
+            .await
+            .unwrap()
+            .expect("平台应已创建");
+        crate::dispatch_exec!(&state.pool, |p| {
+            sqlx::query(
+                "CREATE TRIGGER block_platform_delete BEFORE DELETE ON gb_platform \
+                 FOR EACH ROW BEGIN SELECT RAISE(IGNORE); END",
+            )
+            .execute(p)
+        })
+        .unwrap();
+
+        let err = platform_delete(
+            State(state),
+            Query(PlatformDeleteQuery {
+                id: Some(created.id as i64),
+                server_gb_id: None,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, AppError::Business(_, _)),
+            "影响 0 行被当成了成功"
+        );
     }
 }

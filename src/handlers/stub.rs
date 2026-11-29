@@ -3440,7 +3440,9 @@ pub async fn record_plan_update(
         validate_record_plan_items(items)?;
     }
     let now = local_now_str();
-    record_plan::update(&state.pool, id, body.name.as_deref(), body.snap, &now).await?;
+    let affected =
+        record_plan::update(&state.pool, id, body.name.as_deref(), body.snap, &now).await?;
+    crate::handlers::require_affected(affected, "录制计划", id)?;
     if let Some(ref items) = body.plan_item_list {
         // 先清后写；空列表等价于"清空所有时段"
         record_plan::replace_items(&state.pool, id, items, &now).await?;
@@ -5108,5 +5110,38 @@ mod region_group_contract_tests {
         let data = res.0.data.unwrap();
         assert_eq!(data["id"], root_id);
         assert_eq!(data["name"], "顶级分组");
+    }
+}
+
+#[cfg(test)]
+mod affected_rows_guard_tests {
+    use super::*;
+    use axum::extract::{Json, State};
+
+    /// 先查后写的 TOCTOU 用「超出 i32 的 id」确定性复现：`get_by_id(id as i32)`
+    /// 截断后命中已存在的计划（预检查通过），`update(id)` 却按原始 id 写库
+    /// → 影响 0 行。影响 0 行必须报错，不能回 200「更新成功」。
+    #[tokio::test]
+    async fn updating_a_plan_that_the_write_misses_is_an_error() {
+        let state = crate::test_support::app_state().await;
+        let seeded =
+            crate::db::record_plan::add_with_id(&state.pool, "p", false, "2026-01-01 00:00:00")
+                .await
+                .unwrap();
+        let truncated_away = (1i64 << 32) + seeded as i64;
+
+        let body = crate::db::record_plan::RecordPlanUpdate {
+            id: Some(truncated_away),
+            name: Some("改名".into()),
+            snap: None,
+            plan_item_list: None,
+        };
+        let err = record_plan_update(State(state), Json(body))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AppError::Business(_, _)),
+            "影响 0 行被当成了成功"
+        );
     }
 }

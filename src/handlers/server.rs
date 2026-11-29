@@ -1802,7 +1802,7 @@ pub async fn media_server_save(
     let existing = get_media_server_by_id(&state.pool, &id).await?;
 
     if existing.is_some() {
-        media_server::update(
+        let affected = media_server::update(
             &state.pool,
             &id,
             Some(&ip),
@@ -1811,6 +1811,7 @@ pub async fn media_server_save(
             &now,
         )
         .await?;
+        crate::handlers::require_affected(affected, "媒体节点", &id)?;
     } else {
         // 添加
         media_server::add(&state.pool, &id, &ip, http_port, &now).await?;
@@ -2819,4 +2820,48 @@ pub async fn server_shutdown() -> Json<ApiResult<serde_json::Value>> {
         "message": "服务将在 1 秒后关闭",
         "shutdown": true,
     })))
+}
+
+#[cfg(test)]
+mod affected_rows_guard_tests {
+    use super::*;
+    use axum::extract::{Json, State};
+
+    /// media_server/save 的更新分支：预检查命中、写侧影响 0 行（并发删除窗口）
+    /// → 必须报错而不是回「成功」。RAISE(IGNORE) 确定性复现。
+    #[tokio::test]
+    async fn media_server_save_that_misses_the_row_is_an_error() {
+        let state = crate::test_support::app_state().await;
+        media_server::add(
+            &state.pool,
+            "srv-guard",
+            "127.0.0.1",
+            8080,
+            "2026-01-01 00:00:00",
+        )
+        .await
+        .unwrap();
+        crate::dispatch_exec!(&state.pool, |p| {
+            sqlx::query(
+                "CREATE TRIGGER block_ms_update BEFORE UPDATE ON gb_media_server \
+                 FOR EACH ROW BEGIN SELECT RAISE(IGNORE); END",
+            )
+            .execute(p)
+        })
+        .unwrap();
+
+        let body: MediaServerSaveBody = serde_json::from_value(serde_json::json!({
+            "id": "srv-guard",
+            "ip": "10.0.0.5",
+            "httpPort": 8081
+        }))
+        .unwrap();
+        let err = media_server_save(State(state), Json(body))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AppError::Business(_, _)),
+            "影响 0 行被当成了成功"
+        );
+    }
 }

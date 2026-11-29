@@ -909,11 +909,12 @@ pub async fn proxy_save(
     let now = local_now_str();
     match stream_proxy::get_by_app_stream(&state.pool, &app, &stream).await? {
         Some(existing) => {
-            stream_proxy::update(&state.pool, existing.id as i64, &w, &now)
+            let affected = stream_proxy::update(&state.pool, existing.id as i64, &w, &now)
                 .await
                 .map_err(|e| {
                     AppError::business(ErrorCode::Error500, format!("保存代理失败: {e}"))
                 })?;
+            crate::handlers::require_affected(affected, "代理", existing.id)?;
         }
         None => {
             stream_proxy::add(&state.pool, &w, &now)
@@ -968,9 +969,10 @@ pub async fn proxy_update(
         .await?
         .ok_or_else(|| AppError::business(ErrorCode::Error404, format!("代理不存在: {id}")))?;
     let w = body.to_write();
-    stream_proxy::update(&state.pool, id, &w, &local_now_str())
+    let affected = stream_proxy::update(&state.pool, id, &w, &local_now_str())
         .await
         .map_err(|e| AppError::business(ErrorCode::Error500, format!("更新代理失败: {e}")))?;
+    crate::handlers::require_affected(affected, "代理", id)?;
     // 保存后回读（app/stream 可能被改过，用哪个键回读以库里的最新值为准）
     let app = opt_trim(&body.app)
         .unwrap_or_else(|| existing.app.as_deref().unwrap_or("proxy"))
@@ -2247,5 +2249,94 @@ mod proxy_tests {
         .await
         .unwrap();
         assert_ne!(resp.0.code, 0);
+    }
+}
+
+#[cfg(test)]
+mod affected_rows_guard_tests {
+    use super::*;
+    use crate::test_support::app_state;
+    use axum::extract::{Json, State};
+
+    fn body(v: serde_json::Value) -> ProxyBody {
+        serde_json::from_value(v).expect("ProxyBody 反序列化")
+    }
+
+    /// 让本测试库上一切 UPDATE 恰好影响 0 行（行还在库里）——
+    /// RAISE(IGNORE) 跳过当前语句且不改任何行，确定性复现并发删除窗口。
+    async fn block_updates(pool: &crate::db::Pool) {
+        crate::dispatch_exec!(pool, |p| {
+            sqlx::query(
+                "CREATE TRIGGER block_proxy_update BEFORE UPDATE ON gb_stream_proxy \
+                 FOR EACH ROW BEGIN SELECT RAISE(IGNORE); END",
+            )
+            .execute(p)
+        })
+        .unwrap();
+    }
+
+    async fn seed(pool: &crate::db::Pool, stream: &str) -> i64 {
+        let w = stream_proxy::StreamProxyWrite {
+            app: Some("lb"),
+            stream: Some(stream),
+            src_url: Some("rtsp://cam/1"),
+            media_server_id: None,
+            name: Some(stream),
+            r#type: Some("default"),
+            timeout: None,
+            ffmpeg_cmd_key: None,
+            rtsp_type: None,
+            enable: Some(true),
+            enable_audio: None,
+            enable_mp4: None,
+            enable_disable_none_reader: None,
+            relates_media_server_id: None,
+        };
+        stream_proxy::add(pool, &w, &local_now_str()).await.unwrap();
+        stream_proxy::get_by_app_stream(pool, "lb", stream)
+            .await
+            .unwrap()
+            .expect("代理行应存在")
+            .id as i64
+    }
+
+    /// proxy/update：预检查命中、写侧影响 0 行 → 必须报错，不能回「更新成功」。
+    #[tokio::test]
+    async fn proxy_update_that_misses_the_row_is_an_error() {
+        let state = app_state().await;
+        let id = seed(&state.pool, "guard-1").await;
+        block_updates(&state.pool).await;
+
+        let err = proxy_update(State(state), Json(body(serde_json::json!({ "id": id }))))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AppError::Business(_, _)),
+            "影响 0 行被当成了成功"
+        );
+    }
+
+    /// proxy/save 的更新分支（存在则更新）同样以影响行数为准。
+    #[tokio::test]
+    async fn proxy_save_update_branch_that_misses_the_row_is_an_error() {
+        let state = app_state().await;
+        seed(&state.pool, "guard-2").await;
+        block_updates(&state.pool).await;
+
+        let err = proxy_save(
+            State(state),
+            Json(body(serde_json::json!({
+                "app": "lb",
+                "stream": "guard-2",
+                "srcUrl": "rtsp://cam/2",
+                "name": "guard-2"
+            }))),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, AppError::Business(_, _)),
+            "影响 0 行被当成了成功"
+        );
     }
 }
