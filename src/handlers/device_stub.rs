@@ -542,7 +542,7 @@ pub struct SubscribeAlarmQuery {
 pub async fn subscribe_mobile_position(
     State(state): State<AppState>,
     Query(q): Query<SubscribePositionQuery>,
-) -> Json<ApiResult<serde_json::Value>> {
+) -> Result<Json<ApiResult<serde_json::Value>>, AppError> {
     let device_id = q.id.clone().unwrap_or_default();
     let cycle = q.cycle.unwrap_or(5) as u32;
     let interval = q.interval.unwrap_or(5);
@@ -554,10 +554,18 @@ pub async fn subscribe_mobile_position(
         interval
     );
 
-    let persisted =
-        update_device_mobile_position_subscription(&state.pool, &device_id, cycle as i32, interval)
-            .await
-            .unwrap_or_default();
+    // B29 P2：数据库写失败要如实上报，不能吞成"订阅已发送"。
+    let persisted = update_device_mobile_position_subscription(
+        &state.pool,
+        &device_id,
+        cycle as i32,
+        interval,
+    )
+    .await
+    .map_err(|e| {
+        tracing::error!("位置订阅写库失败 device={device_id}: {e}");
+        AppError::Db(e)
+    })?;
 
     if let Some(ref sip_server) = state.sip_server {
         let server = &*sip_server;
@@ -568,14 +576,14 @@ pub async fn subscribe_mobile_position(
                     .await
                 {
                     Ok(_) => {
-                        return Json(ApiResult::success(serde_json::json!({
+                        return Ok(Json(ApiResult::success(serde_json::json!({
                             "deviceId": device_id,
                             "cycle": cycle,
                             "interval": interval,
                             "updated": persisted,
                             "message": "位置订阅已发送",
                             "code": 0
-                        })));
+                        }))));
                     }
                     Err(e) => {
                         tracing::error!("Failed to send position subscription: {}", e);
@@ -585,7 +593,7 @@ pub async fn subscribe_mobile_position(
         }
     }
 
-    Json(ApiResult::error("设备不在线或订阅失败"))
+    Ok(Json(ApiResult::error("设备不在线或订阅失败")))
 }
 
 /// GET /api/device/config/query/{device_id}/BasicParam
@@ -1934,4 +1942,58 @@ mod device_write_tests {
         for id in ["", "3", "340", "34020x", "3402000000131000000x"] { assert!(!valid_catalog_target(id)); }
     }
 
+}
+
+
+#[cfg(test)]
+mod position_subscription_tests {
+    use super::*;
+    use axum::extract::{Query, State};
+
+    /// DB 写失败（比如列缺失）不能被吞成"订阅已发送"—— 那会把静默失败
+    /// 伪装成成功。此前 `unwrap_or_default()` 正是这样。
+    #[tokio::test]
+    async fn a_database_failure_on_position_subscription_is_reported() {
+        let mut state = crate::test_support::app_state().await;
+        // 设备在线，让 handler 走到"写库 + 发订阅"的主路径。
+        use crate::sip::gb28181::register_nonce::RegistrationIngress;
+        let sip = crate::sip::SipServer::new(
+            crate::config::SipConfig::default(),
+            state.pool.clone(),
+            None,
+        );
+        sip.set_test_udp_socket(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap())
+            .await;
+        sip.device_manager()
+            .register_authenticated(
+                "34020000001320000001",
+                "127.0.0.1:51000".parse().unwrap(),
+                60,
+                RegistrationIngress::Udp,
+            )
+            .await;
+        state.sip_server = Some(std::sync::Arc::new(sip));
+        // 把订阅写库要用的列弄没：UPDATE 会真的报错（而不是命中 0 行）。
+        crate::dispatch_exec!(&state.pool, |p| {
+            sqlx::query("ALTER TABLE gb_device DROP COLUMN subscribe_cycle_for_mobile_position")
+                .execute(p)
+        })
+        .unwrap();
+
+        // DB 写失败要以 Err 形式浮上来，而不是被吞成"订阅已发送"。
+        let response = subscribe_mobile_position(
+            State(state),
+            Query(SubscribePositionQuery {
+                id: Some("34020000001320000001".into()),
+                cycle: Some(5),
+                interval: Some(5),
+            }),
+        )
+        .await;
+        let problem = response.expect_err("the DB failure was swallowed into a success");
+        assert!(
+            problem.to_string().contains("no such column"),
+            "unexpected error: {problem}"
+        );
+    }
 }

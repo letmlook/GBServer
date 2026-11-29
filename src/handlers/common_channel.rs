@@ -869,17 +869,23 @@ pub struct ChannelRegionBody {
 pub async fn channel_region_add(
     State(state): State<AppState>,
     Json(body): Json<ChannelRegionBody>,
-) -> Result<Json<ApiResult<()>>, AppError> {
+) -> Result<Json<ApiResult<serde_json::Value>>, AppError> {
     let civil_code = body.civil_code.as_deref().unwrap_or("").trim();
     if civil_code.is_empty() {
         return Err(AppError::business(ErrorCode::Error400, "缺少 civilCode"));
     }
     let channel_ids = body.channel_ids.unwrap_or_default();
     let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let mut affected = 0u64;
     for id in channel_ids {
-        common_channel::update_civil_code(&state.pool, id, civil_code, &now).await?;
+        affected += common_channel::update_civil_code(&state.pool, id, civil_code, &now).await?;
     }
-    Ok(Json(ApiResult::<()>::success_empty()))
+    if affected == 0 {
+        return Err(AppError::business(ErrorCode::Error404, "没有通道被更新"));
+    }
+    Ok(Json(ApiResult::success(
+        serde_json::json!({ "affected": affected }),
+    )))
 }
 
 /// POST /api/common/channel/region/delete
@@ -903,13 +909,19 @@ pub struct ChannelRegionDeleteBody {
 pub async fn channel_region_delete(
     State(state): State<AppState>,
     Json(body): Json<ChannelRegionDeleteBody>,
-) -> Result<Json<ApiResult<()>>, AppError> {
+) -> Result<Json<ApiResult<serde_json::Value>>, AppError> {
     let channel_ids = body.channel_ids.unwrap_or_default();
     let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let mut affected = 0u64;
     for id in channel_ids {
-        common_channel::clear_civil_code(&state.pool, id, &now).await?;
+        affected += common_channel::clear_civil_code(&state.pool, id, &now).await?;
     }
-    Ok(Json(ApiResult::<()>::success_empty()))
+    if affected == 0 {
+        return Err(AppError::business(ErrorCode::Error404, "没有通道被清空"));
+    }
+    Ok(Json(ApiResult::success(
+        serde_json::json!({ "affected": affected }),
+    )))
 }
 
 /// POST /api/common/channel/region/device/add
@@ -935,17 +947,25 @@ pub struct DeviceRegionBody {
 pub async fn device_region_add(
     State(state): State<AppState>,
     Json(body): Json<DeviceRegionBody>,
-) -> Result<Json<ApiResult<()>>, AppError> {
+) -> Result<Json<ApiResult<serde_json::Value>>, AppError> {
     let civil_code = body.civil_code.as_deref().unwrap_or("").trim();
     if civil_code.is_empty() {
         return Err(AppError::business(ErrorCode::Error400, "缺少 civilCode"));
     }
     let device_ids = body.device_ids.unwrap_or_default();
     let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let mut affected = 0u64;
     for device_id in device_ids {
-        common_channel::update_device_civil_code(&state.pool, &device_id, civil_code, &now).await?;
+        affected +=
+            common_channel::update_device_civil_code(&state.pool, &device_id, civil_code, &now)
+                .await?;
     }
-    Ok(Json(ApiResult::<()>::success_empty()))
+    if affected == 0 {
+        return Err(AppError::business(ErrorCode::Error404, "没有设备被更新"));
+    }
+    Ok(Json(ApiResult::success(
+        serde_json::json!({ "affected": affected }),
+    )))
 }
 
 /// POST /api/common/channel/region/device/delete
@@ -969,13 +989,19 @@ pub struct DeviceRegionDeleteBody {
 pub async fn device_region_delete(
     State(state): State<AppState>,
     Json(body): Json<DeviceRegionDeleteBody>,
-) -> Result<Json<ApiResult<()>>, AppError> {
+) -> Result<Json<ApiResult<serde_json::Value>>, AppError> {
     let device_ids = body.device_ids.unwrap_or_default();
     let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let mut affected = 0u64;
     for device_id in device_ids {
-        common_channel::clear_device_civil_code(&state.pool, &device_id, &now).await?;
+        affected += common_channel::clear_device_civil_code(&state.pool, &device_id, &now).await?;
     }
-    Ok(Json(ApiResult::<()>::success_empty()))
+    if affected == 0 {
+        return Err(AppError::business(ErrorCode::Error404, "没有设备被清空"));
+    }
+    Ok(Json(ApiResult::success(
+        serde_json::json!({ "affected": affected }),
+    )))
 }
 
 /// POST /api/common/channel/group/add
@@ -1001,15 +1027,22 @@ pub struct ChannelGroupBody {
 pub async fn channel_group_add(
     State(state): State<AppState>,
     Json(body): Json<ChannelGroupBody>,
-) -> Result<Json<ApiResult<()>>, AppError> {
+) -> Result<Json<ApiResult<serde_json::Value>>, AppError> {
     let parent_id = body.parent_id.unwrap_or(0);
     let business_group = body.business_group.as_deref().unwrap_or("0");
     let channel_ids = body.channel_ids.unwrap_or_default();
     let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let mut affected = 0u64;
     for id in channel_ids {
-        common_channel::update_group(&state.pool, id, parent_id, business_group, &now).await?;
+        affected +=
+            common_channel::update_group(&state.pool, id, parent_id, business_group, &now).await?;
     }
-    Ok(Json(ApiResult::<()>::success_empty()))
+    if affected == 0 {
+        return Err(AppError::business(ErrorCode::Error404, "没有通道被更新"));
+    }
+    Ok(Json(ApiResult::success(
+        serde_json::json!({ "affected": affected }),
+    )))
 }
 
 /// POST /api/common/channel/group/delete
@@ -1033,13 +1066,19 @@ pub struct ChannelGroupDeleteBody {
 pub async fn channel_group_delete(
     State(state): State<AppState>,
     Json(body): Json<ChannelGroupDeleteBody>,
-) -> Result<Json<ApiResult<()>>, AppError> {
+) -> Result<Json<ApiResult<serde_json::Value>>, AppError> {
     let channel_ids = body.channel_ids.unwrap_or_default();
     let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let mut affected = 0u64;
     for id in channel_ids {
-        common_channel::clear_group(&state.pool, id, &now).await?;
+        affected += common_channel::clear_group(&state.pool, id, &now).await?;
     }
-    Ok(Json(ApiResult::<()>::success_empty()))
+    if affected == 0 {
+        return Err(AppError::business(ErrorCode::Error404, "没有通道被清空"));
+    }
+    Ok(Json(ApiResult::success(
+        serde_json::json!({ "affected": affected }),
+    )))
 }
 
 /// POST /api/common/channel/group/device/add
@@ -1065,13 +1104,14 @@ pub struct DeviceGroupBody {
 pub async fn device_group_add(
     State(state): State<AppState>,
     Json(body): Json<DeviceGroupBody>,
-) -> Result<Json<ApiResult<()>>, AppError> {
+) -> Result<Json<ApiResult<serde_json::Value>>, AppError> {
     let parent_id = body.parent_id.unwrap_or(0);
     let business_group = body.business_group.as_deref().unwrap_or("0");
     let device_ids = body.device_ids.unwrap_or_default();
     let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let mut affected = 0u64;
     for device_id in device_ids {
-        common_channel::update_device_group(
+        affected += common_channel::update_device_group(
             &state.pool,
             &device_id,
             parent_id,
@@ -1080,7 +1120,12 @@ pub async fn device_group_add(
         )
         .await?;
     }
-    Ok(Json(ApiResult::<()>::success_empty()))
+    if affected == 0 {
+        return Err(AppError::business(ErrorCode::Error404, "没有设备被更新"));
+    }
+    Ok(Json(ApiResult::success(
+        serde_json::json!({ "affected": affected }),
+    )))
 }
 
 /// POST /api/common/channel/group/device/delete
@@ -1104,13 +1149,19 @@ pub struct DeviceGroupDeleteBody {
 pub async fn device_group_delete(
     State(state): State<AppState>,
     Json(body): Json<DeviceGroupDeleteBody>,
-) -> Result<Json<ApiResult<()>>, AppError> {
+) -> Result<Json<ApiResult<serde_json::Value>>, AppError> {
     let device_ids = body.device_ids.unwrap_or_default();
     let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let mut affected = 0u64;
     for device_id in device_ids {
-        common_channel::clear_device_group(&state.pool, &device_id, &now).await?;
+        affected += common_channel::clear_device_group(&state.pool, &device_id, &now).await?;
     }
-    Ok(Json(ApiResult::<()>::success_empty()))
+    if affected == 0 {
+        return Err(AppError::business(ErrorCode::Error404, "没有设备被清空"));
+    }
+    Ok(Json(ApiResult::success(
+        serde_json::json!({ "affected": affected }),
+    )))
 }
 
 /// GET /api/common/channel/play?channelId=
@@ -4269,4 +4320,163 @@ pub async fn front_end_drag_zoom_out(
     Query(q): Query<CommonChannelDragZoomQuery>,
 ) -> Json<serde_json::Value> {
     common_channel_drag_zoom(&state, &q, false).await
+}
+
+#[cfg(test)]
+mod batch_relation_tests {
+    use super::*;
+    use axum::extract::State;
+
+    async fn seed(pool: &crate::db::Pool, region: bool) -> Vec<i64> {
+        let mut ids = Vec::new();
+        for index in 0..3 {
+            let device_id = format!("3402000000131000000{index:02}");
+            let id: i64 = crate::dispatch!(&pool, |p| {
+                sqlx::query_scalar::<_, i64>(
+                    "INSERT INTO gb_device_channel (device_id, gb_device_id, civil_code, create_time, update_time, data_type, data_device_id) \
+                     VALUES ('34020000001320000001', ?, '', '2026-01-01', '2026-01-01', 0, 0) RETURNING id",
+                )
+                .bind(&device_id)
+                .fetch_one(p)
+            })
+            .unwrap();
+            ids.push(id);
+        }
+        if region {
+            for (index, id) in ids.iter().enumerate() {
+                crate::dispatch_exec!(&pool, |p| {
+                    sqlx::query("UPDATE gb_device_channel SET civil_code = ? WHERE id = ?")
+                        .bind(format!("11010{:02}", index))
+                        .bind(id)
+                        .execute(p)
+                })
+                .unwrap();
+            }
+        }
+        ids
+    }
+
+    #[tokio::test]
+    async fn region_add_reports_its_affected_count() {
+        let state = crate::test_support::app_state().await;
+        let ids = seed(&state.pool, false).await;
+        let response = channel_region_add(
+            State(state.clone()),
+            Json(ChannelRegionBody {
+                civil_code: Some("110101".into()),
+                channel_ids: Some(ids),
+            }),
+        )
+        .await
+        .unwrap();
+        let body = serde_json::to_value(&response.0).unwrap();
+        assert_eq!(body["data"]["affected"], 3, "{body}");
+    }
+
+    #[tokio::test]
+    async fn region_add_with_no_matching_channels_is_an_error() {
+        let state = crate::test_support::app_state().await;
+        seed(&state.pool, false).await;
+        let response = channel_region_add(
+            State(state),
+            Json(ChannelRegionBody {
+                civil_code: Some("110101".into()),
+                channel_ids: Some(vec![999_999_001, 999_999_002]),
+            }),
+        )
+        .await
+        .expect_err("all misses must be an error, not a success");
+        // Business 错误的信封值可直接从枚举取（HTTP 层由 IntoResponse 序列化）。
+        assert!(
+            format!("{response:?}").contains("404"),
+            "expected 404, got {response:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn region_delete_reports_its_affected_count() {
+        let state = crate::test_support::app_state().await;
+        let mut ids = seed(&state.pool, true).await;
+        ids.push(999_999_009);
+        let response = channel_region_delete(
+            State(state.clone()),
+            Json(ChannelRegionDeleteBody {
+                channel_ids: Some(ids),
+            }),
+        )
+        .await
+        .unwrap();
+        let body = serde_json::to_value(&response.0).unwrap();
+        assert_eq!(body["data"]["affected"], 3, "{body}");
+        // 清空必须真的发生：三行的 civil_code 都回到空。
+        let cleared: i64 = crate::dispatch!(&state.pool, |p| {
+            sqlx::query_scalar("SELECT COUNT(*) FROM gb_device_channel WHERE civil_code IS NULL")
+                .fetch_one(p)
+        })
+        .unwrap();
+        assert_eq!(cleared, 3, "the clear did not reach the database");
+    }
+
+    #[tokio::test]
+    async fn group_add_reports_its_affected_count() {
+        let state = crate::test_support::app_state().await;
+        let ids = seed(&state.pool, false).await;
+        let response = channel_group_add(
+            State(state.clone()),
+            Json(ChannelGroupBody {
+                parent_id: Some(1),
+                business_group: Some("B".into()),
+                channel_ids: Some(vec![ids[0], ids[1], 999_999_003]),
+            }),
+        )
+        .await
+        .unwrap();
+        let body = serde_json::to_value(&response.0).unwrap();
+        assert_eq!(body["data"]["affected"], 2, "{body}");
+        // 写入必须真的发生：命中的两行带着新分组，未命中的第三行不受影响。
+        let grouped: i64 = crate::dispatch!(&state.pool, |p| {
+            sqlx::query_scalar(
+                "SELECT COUNT(*) FROM gb_device_channel WHERE parent_id = '1' AND business_group_id = 'B'",
+            )
+            .fetch_one(p)
+        })
+        .unwrap();
+        assert_eq!(grouped, 2, "the group update did not reach the database");
+    }
+
+    #[tokio::test]
+    async fn group_delete_reports_its_affected_count() {
+        let state = crate::test_support::app_state().await;
+        let ids = seed(&state.pool, false).await;
+        // 先把三行都划进分组，再清空。
+        for id in &ids {
+            crate::dispatch_exec!(&state.pool, |p| {
+                sqlx::query("UPDATE gb_device_channel SET parent_id = '9', business_group_id = 'OLD' WHERE id = ?")
+                    .bind(id)
+                    .execute(p)
+            })
+            .unwrap();
+        }
+        let mut ids = ids;
+        ids.push(999_999_009);
+        let response = channel_group_delete(
+            State(state.clone()),
+            Json(ChannelGroupDeleteBody {
+                channel_ids: Some(ids),
+            }),
+        )
+        .await
+        .unwrap();
+        let body = serde_json::to_value(&response.0).unwrap();
+        assert_eq!(body["data"]["affected"], 3, "{body}");
+        // 清空必须真的发生：三行的分组字段都回到默认。
+        let cleared: i64 = crate::dispatch!(&state.pool, |p| {
+            sqlx::query_scalar(
+                "SELECT COUNT(*) FROM gb_device_channel WHERE parent_id = '0' AND business_group_id IS NULL",
+            )
+            .fetch_one(p)
+        })
+        .unwrap();
+        assert_eq!(cleared, 3, "the group clear did not reach the database");
+    }
 }
