@@ -1,7 +1,18 @@
 # GBServer 遗留问题与进度（Open Issues）
 
 > 生成时间：2026-09-13（本地 08:3x）
-> **最近更新：2026-11-26（直播、回放、下载与级联的迟到回调和异常时序，`v2.0`）**：超时回调
+> **最近更新：2026-11-29（阶段三：记录在案未修的项，`v2.0`）**：B47 凭据与管理面（compose
+> 必填 `GBSERVER_ADMIN_PASSWORD` / `GBSERVER_ZLM_SECRET` / `GBSERVER_RPC_SECRET`，启动轮换
+> admin 口令，ZLM 配置模板化，`allow_ip_range` 收紧为**文件级**默认）；安全加固（panic JSON
+> 信封、错误脱敏、hook 全量鉴权、登录失败审计 + 限流、API Key 哈希存储与存量迁移、CORS
+> 白名单、/api/rpc STRICT、审计层序修正——401 也落库）；B29 的 P2 全部修完（订阅不吞 DB
+> 错、8 个批量端点回影响数、5 个先查后写端点以影响行数为准）；JT1078 终端按手机号去重 +
+> 唯一索引 + 在线统计按号码；启动顺序修复（查库的安全步骤移到建表之后）。提交 `2eabf96`、
+> `91c0040`、`3c5b552`、`69f0fad` 与 3C 续一笔。登记 **B53**（分享 token 的创建是否要求
+> 登录——等用户决策，未实施）。证据均为模拟验证，见 [`STATUS.md`](STATUS.md) 当日条目。
+> 仍未解决：真机与多节点、x99 未部署；B29 的三条 P3 未改。C10 欠账 122 处（新增 0）。
+>
+> **2026-11-26（直播、回放、下载与级联的迟到回调和异常时序，`v2.0`）**：超时回调
 > 按收流端口和时间闸辨认会话；回放与下载的媒体丢失统一走认领路径；没关掉的收流端口进入
 > 节点自己的清理队列重试，重启后单节点对账收回无主的下载与回放端口；CANCEL 只匹配还在
 > 等应答的入站 INVITE，平台自己发出的对话不再能被一条 CANCEL 停掉。四个提交 `052e99e`、
@@ -166,7 +177,7 @@ Via 分支提取只读取最上层，忽略引号内容中的分隔符，并拒�
 | B44 | 缺陷 | **第十一轮**：`has_schema` 把所有错误吞成 `false` → ZLM 不可达时静默摘掉 `hlsUrl`，现场无法区分 | ✅ 已修并复验 |
 | B45 | 缺陷 | SQLite 注册容量检查成功后仍无条件返回 SIP 503，导致设备无法注册 | ✅ 已修，Mock 复验通过；真机待验 |
 | B46 | 缺陷 | 回放跨重启恢复已实现并通过模拟环境验证；TCP 信令对话的重试、多节点与真机待完成。录像下载不写恢复日志：重启后只由单节点对账收回它的收流端口，不向设备发 BYE | 🟡 |
-| B47 | 部署安全 | x99 部署仍接受默认管理员口令，ZLM 管理接口使用公开的仓库密钥 | 🟠 |
+| B47 | 部署安全 | x99 部署仍接受默认管理员口令，ZLM 管理接口使用公开的仓库密钥 | 🟠 仓库侧已修（2026-11-29，`2eabf96`）：compose 必填三个凭据变量、启动轮换 admin 口令、ZLM 配置模板化；x99 未部署，凭据轮换步骤见 `docs/DEPLOYMENT_GUIDE.md` 1.9.1 |
 | B48 | 缺陷 | 全新 PostgreSQL / MySQL 空库上后端自动建表不完整并随即退出 | ✅ 已修（2026-11-25）；PostgreSQL 16 / MySQL 8 空库直接启动、冒烟与结构比对通过；x99 未部署 |
 | B49 | 缺陷（诊断） | SIP 状态码枚举对不认识的码回退成 400：设备的 480 和平台自己回的 481 在平台内部被当成 Bad Request。480 / 481 已补，其余未知码仍回退 | 🔵 |
 | B50 | 缺陷/安全 | 入站 INVITE 不要求设备已注册：能访问 SIP 端口的主机可以让平台开收流端口，只有端口池上限和超时清理兜底 | 🟠 |
@@ -215,7 +226,7 @@ e2e 最近一次运行 35 通过 / 0 失败（筛选运行）、三方言冒烟�
 | C4 API Key 过期记录不清理 | 否（鉴权已正确拒绝） | ✅ 已关闭 |
 | C8 `hasAudio` 与实际流不符 | 否（仅元数据/前端图标不准） | 🟢 来源语义已分清（`audioSource`），真机未验 |
 | C9 收藏删除方法核对 | GET/DELETE 登录后 HTTP 与两套存储状态、失败回滚通过；PostgreSQL/MySQL 运行复验通过。云录像页面当前没有收藏入口 | ✅ 已关闭 |
-| C10 `cargo fmt --check` 在 HEAD 上不过 | 否（纯格式；2026-10-25 之后的提交带入） | 🔵 20 个文件 121 处（2026-11-26 实测 `99034d8`）；回放恢复与迟到回调两轮改动新增 0 处，随改写的代码减少 6 处 |
+| C10 `cargo fmt --check` 在 HEAD 上不过 | 否（纯格式；2026-10-25 之后的提交带入） | 🔵 20 个文件 122 处（2026-11-29 实测，比对器口径，其中 2 处是 device_stub.rs 同一物理改动的 hunk 边界差异）；回放恢复、迟到回调与阶段三的全部改动新增 0 处 |
 | D1 真机剩余项 | 未知风险（模拟器覆盖不到的行为） | 🟡 主链路已通，其余项真机联调前不建议对外承诺 |
 | D2–D3 真机核验缺口 | 未知风险（模拟器覆盖不到的行为） | 🟡 真机联调前不建议对外承诺 |
 
@@ -1577,14 +1588,13 @@ mismatched types ... INT8 vs INT4`。两处都必须改。
   ③ 守卫：把 `dialect_sql` 去掉 → 守卫**变红并精确指出行号**。
 
 **本轮未覆盖 / 已知但未改**
-* `phone_number` **没有唯一约束**（三方言的 `unique (id, phone_number)` 里 `id` 是主键，
-  等价于没有约束），且**没有历史去重脚本** —— 重复行仍会产生。现已做到
-  「重复行不再半离线」，但**在线统计仍按行计数**（`count_online_terminals` 是
-  `COUNT(*)` 而不是 `COUNT(DISTINCT phone_number)`），1 个物理终端的 2 行仍计 2。
-  改统计口径要先做历史去重，另立。
-* `handlers/jt1078.rs::terminal_add` **没有存在性检查**，管理员重复提交同一手机号即多一行；
-  `insert_terminal` 是裸 INSERT，配合「读不到才插」存在 get→insert 竞态。
-  需与上面的去重一起做。
+* ✅ 已修（2026-11-29，`69f0fad`）`phone_number` 的唯一约束与历史去重：启动迁移
+  `merge_duplicate_terminals` 按手机号合并（保留配鉴权码、id 最小的行，通道记录迁到保留行），
+  随后建唯一索引 `uk_jt_terminal_phone_number`；在线统计改为
+  `COUNT(DISTINCT phone_number)`。迁移失败只告警不拦启动（索引缺失时 terminal/add 的
+  先查退化为尽力而为）。
+* ✅ 已修（2026-11-29，`69f0fad`）`handlers/jt1078.rs::terminal_add` 增加存在性检查：
+  同号（含 `0139` 前导零变体）直接报「该手机号的终端已存在，请用终端更新接口」。
 * 「本地墙钟」历史行（旧版用 `chrono::Local::now()` 写过 `update_time`）被按 UTC 解释 →
   读出「未来 8 小时」→ 永远判不出过期 → 永远在线。这是**数据问题**，
   订正需要知道部署时区，不能拍脑袋减 8 小时。沿用 B23 ② 的结论。
@@ -1754,18 +1764,19 @@ ZLM 管理 secret 与 ZLM 端口全网暴露。
 「仍有用户引用」的角色），并**逐条校验结果** —— 清理失败当场进 `FAIL` 列表，
 而不是留脏数据等后面某条断言以另一种面貌炸掉。
 
-**② 本轮查出的 P2 / P3（本轮未改，已记录）**
+**② 本轮查出的 P2 / P3**
 
-* **P2 吞错**：`handlers/device_stub.rs::subscribe_mobile_position` 用
-  `unwrap_or_default()` 把 DB 写失败吞成 0，响应里却回「位置订阅已发送」。
-  同功能的姊妹端点 `handlers/position.rs` 已经做对了（先查存在性再写）。
-* **P2 批量端点丢计数**：`common_channel` 的 8 个「批量关联 / 解关联」端点
-  （region / group 的 add / delete，以及各自的 device 变体）把 `rows_affected` 全丢掉，
-  全部 id 都不存在时仍回 200「成功」。仓库对批量写的既有做法是**回计数**
-  （`alarm` 的 `{"deleted": n}`、`stream` 的 `{"removed": n, "errors": []}`）。
-* **P2 先查后写的 TOCTOU**：5 个端点（`record/plan/update`、`platform/delete`、
-  `media_server/save`、`proxy/save`、`proxy/update`）把存在性判定放在读取侧，
-  写入侧的 `rows_affected` 作为权威信号被忽略 → 并发删除的窗口里仍回 200「成功」。
+* ✅ 已修（2026-11-29，`3c5b552`）**P2 吞错**：`handlers/device_stub.rs::subscribe_mobile_position`
+  曾用 `unwrap_or_default()` 把 DB 写失败吞成 0，响应里却回「位置订阅已发送」。
+  现在错误如实传播（进日志 + 错误码），有「表被删掉时必须报错」的用例。
+* ✅ 已修（2026-11-29，`3c5b552`）**P2 批量端点丢计数**：`common_channel` 的 8 个「批量关联 / 解关联」端点
+  （region / group 的 add / delete，以及各自的 device 变体）改为返回 `{"affected": n}`，
+  全部 id 都不存在时报 404。变异验证：硬编码计数改为 99 并补不命中 id 的库态断言后变红。
+* ✅ 已修（2026-11-29，3C 续提交）**P2 先查后写的 TOCTOU**：5 个端点（`record/plan/update`、
+  `platform/delete`、`media_server/save`、`proxy/save`、`proxy/update`）统一走
+  `require_affected`：写入侧影响 0 行即报错。红灯用例用 SQLite `RAISE(IGNORE)` 触发器
+  确定性复现「预检查命中、写侧影响 0 行」（`record/plan/update` 另用超出 i32 的截断 id），
+  五处守卫逐一变异杀掉。
 * **P3 计数可观测但口径不一致**：`platform/channel/remove` 回
   `{"removedCount": 0, "message": "通道移除成功"}` —— 调用方能从响应体察觉，
   不算完全静默，但文案误导。
@@ -3070,4 +3081,5 @@ cd e2e && npx playwright test
 | 2026-10-25 | **多方言改造的连锁修复**：补跑 9 条 `#[ignore]` 真实库专项用例（真实 PG 16 / MySQL 8）→ **当场抓出 2 个真实缺陷**（`get_device_by_device_id` 的 `channel_count` 缺 PG 专有 `::INTEGER` → INT8 vs `Option<i32>`；`batch_insert_channels` 走了全局的占位符改写 → PG `syntax error at end of input`）。根因：改造前方言分支是**编译期** `#[cfg(feature=...)]`（永远正确），改成运行期后 505 处用了**进程级全局** `dialect::current()` 而非 **pool 自己的类型** —— 生产单库时等价，测试里直接构造 `Pool::Postgres(..)` 就走错分支。已全仓改为 `pool.dialect()` / `pool.sql(...)`（转换器 `fix_pool_dialect.py` + 编译器当 oracle），并新增第二条守门人 `dialect_branch_must_use_pool_dialect_not_process_global`（变异验证过：注入 1 处 → 精确报行号并变红）。**同时发现 CI 与容器构建都是坏的**：改造让 `--no-default-features --features <单个方言>` 必然编译失败，而 CI 的 `feature-matrix`、`justfile` 的 6 个 recipe、**Dockerfile 的 `GBSERVER_DB_FEATURE` 建参**用的正是这条命令 → CI 每次推送全红、镜像构建必失败。已重写 CI（`dialect` job：三驱动同编 + 守门人 + service container 上的真实库用例）、`justfile`、`Dockerfile`、两个 compose，并清理 10 个文件里的旧模型说法。详见 **B31** |
 | 2026-11-24 | **回放跨重启恢复**（B46 仍为 🟡）：回放起流前写恢复日志、200 OK 落库对话、会话终结删行、INFO/BYE 的 CSeq 落库预留；新增 `src/playback_recovery.rs`，启动时及每 30 秒收尾本进程没有会话的日志行（关收流端口并向节点确认、按日志重建对话发 BYE、删行并释放被隔离的 SSRC）。单节点模式自动处理；多节点只列出待管理员重试；TCP 对话等设备重新注册。`/api/common/channel/playback` 改走同一起流路径。提交 `2a13179` / `e6bd46a` / `fcd8664` / `4e4290b`。全量测试 1118 通过 / 0 失败 / 24 忽略；真实库专项 19 通过；隔离三方言冒烟各 105 项通过、0 失败；真实 ZLM + SIP 模拟器的杀进程重启验收在 SQLite 与 PostgreSQL 上通过；真机未验。**新增 B48**（全新 PostgreSQL / MySQL 空库上自动建表不完整，启动即退出；只在部署指南加了提示，逻辑未改）。**新增 C10**（`cargo fmt --check` 在 HEAD 上有 20 个文件 127 处欠账，本轮新增 0 处）。 |
 | 2026-11-25 | **B48 已修**：全新 PostgreSQL / MySQL 空库上后端启动即退出。脚本解析与重放收到 `src/db/schema_init.rs`（`e7eec87`）：只重放 `CREATE TABLE / CREATE INDEX`，`COMMENT ON` 尽力而为并在列迁移后补写，种子只写进空表，`DROP` / `ALTER` 不重放，失败如实传播；触发条件扩为 `gb_device` 或 `gb_log` 缺失。真实二进制在两种空库上直接启动，冒烟各 105 项通过，与手工导库的结构完全一致；真实库用例 4 条、变异 22 处全红；Rust 全量 1133 通过 / 0 失败 / 28 忽略；clippy 新增 0。x99 未部署。 |
+| 2026-11-29 | **阶段三（记录在案未修的项）**：B47 凭据与管理面（`2eabf96`）；安全加固保持契约（`91c0040`）；B29 P2 修完（`3c5b552` + 3C 续一笔：订阅不吞 DB 错、8 个批量端点回影响数、5 个先查后写端点以影响行数为准）；JT1078 终端去重与启动顺序修复（`69f0fad`）。新登记 B53（分享 token 创建是否要求登录，等用户决策）。变异 27 处全红（3A 十、3C/3D 十二、3C 续五；3B 为红灯→绿灯加固用例）；全量 1254 通过 / 0 失败 / 28 忽略；真实库首次启动专项 4 条通过；clippy 339 持平；fmt 新增 0 处；隔离三方言冒烟各 105 项通过。证据见 `STATUS.md` 当日条目。 |
 | 2026-11-26 | **直播、回放、下载与级联的迟到回调与异常时序**：超时回调按收流端口和时间闸辨认会话（`052e99e`）；回放与下载的媒体丢失统一走节点校验、一次性认领、一条 BYE（`496ebc3`）；没关掉的收流端口进入节点自己的清理队列（15 秒起退避到 5 分钟、最多 1024 条），单节点重启后每 60 秒对账收回无主的下载与回放端口，恢复列表响应增加 `mediaCleanup`（`9c85d27`）；CANCEL 只匹配还在等应答的入站 INVITE，487 进事务缓存，状态码补 480 / 481（`d554925`）；只动测试的修正：首次启动用例的表存在性检查限定当前库（`99034d8`）。新登记 B49–B52；C10 由 127 处降到 121 处。证据见 `STATUS.md` 当日条目。 |

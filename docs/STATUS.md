@@ -54,6 +54,51 @@ tag），被取消的 INVITE 自己收回端口；平台发出的对话、已应
 应答期间不可取消，B52）；入站 INVITE 不要求设备已注册（B50，留待安全加固）；SIP 状态码里其余
 未知码仍回退成 400（B49）。x99 未部署。
 
+2026-11-29：阶段三——记录在案未修的项（提交 `2eabf96`、`91c0040`、`3c5b552`、`69f0fad`，
+另有 3C 续一笔：5 个先查后写端点以影响行数为准）。
+
+* **B47 凭据与管理面（3A）**：compose 必填 `GBSERVER_ADMIN_PASSWORD`、`GBSERVER_ZLM_SECRET`、
+  `GBSERVER_RPC_SECRET`（缺省拒绝启动，与 JWT 弱密钥同一先例）；启动时用 Argon2id 把 admin
+  口令换成配置值；ZLM 仓库默认密钥的 API `allow_ip_range` 收紧为回环 + 172.16/12
+  （**文件级**默认——实测 `setServerConfig` 对该键回 `changed:0`、`getServerConfig` 从不回显，
+  运行期无法下发；部署文档写明改文件 + 重启）；`docker/zlm/config.template.ini` 模板化密钥。
+  `docs/DEPLOYMENT_GUIDE.md` 1.9.1 给出 x99 的操作步骤（未操作 x99）。
+* **安全加固（3B，保持契约）**：panic 回 JSON 信封而不是断连；`AppError::Db/Config` 不再把
+  原始错误回给客户端（细节只进日志）；ZLM hook 全部事件走统一鉴权入口；登录失败仍回 200
+  加错误码，但落审计并按「用户名 + 来源 IP」限流（10 次失败 / 5 分钟）；API Key 落库改为
+  SHA-256，启动把存量明文行升级（LENGTH≠64 启发式），查询串仍收但告警；CORS 改可配置
+  白名单（默认不收紧）；STRICT 模式下 `[rpc].secret` 留空拒绝启动；审计层序修正——auth
+  先于 audit 应用，401 也落库（用例先实证了此前不落库）。
+* **B29 P2/P3（3C）**：`subscribe_mobile_position` 不再吞 DB 错；8 个批量关联端点回
+  `{"affected": n}`、全未命中 404；5 个先查后写端点（`record/plan/update`、
+  `platform/delete`、`media_server/save`、`proxy/save`、`proxy/update`）以影响行数为准
+  （统一走 `require_affected`）。红灯用例用 SQLite `RAISE(IGNORE)` 触发器确定性复现
+  「预检查命中、写侧影响 0 行」，不靠竞态；`record/plan/update` 另用超出 i32 的截断 id。
+* **JT1078 终端去重（3D）**：`terminal_add` 先查存在性（同号与 `0139` 变体都拒绝）；启动
+  迁移合并重复手机号（保留配鉴权码、id 最小的行，通道迁移），随后建唯一索引
+  `uk_jt_terminal_phone_number`；在线统计改按 `DISTINCT phone_number`。迁移失败不拦启动。
+* **启动顺序修复（冒烟抓出，在 `69f0fad` 内）**：`migrate_hash_stored_keys` 与
+  `apply_admin_password` 都要查库，此前排在建表之前——全新 SQLite 库上启动即崩。已移到
+  `init_db_tables` 之后；全新库启动、口令生效、登录 200 复验过。
+
+证据（均为**模拟验证 / 本机容器**，不是真机验收）：
+
+* 变异验证 **27 处全部变红**：B47 十处；3C/3D 十二处（其中三处因「硬编码数恰好等于期望」
+  改成 99 并补不命中 id 与库态断言）；3C 续五处（删各自守卫即变红）。3B 为红灯→绿灯加固
+  用例（panic 信封、CORS 双向、401 落库轮询）。
+* Rust 全量 `cargo test --no-fail-fast --locked` **1254 通过 / 0 失败 / 28 忽略**。
+  真实库首次启动专项 4 条（PostgreSQL 16 / MySQL 8）在启动顺序修复后复跑通过；真实库集成
+  17 条见 2026-11-26 条目（本轮未改其覆盖的 SQL）。隔离三方言 API 冒烟各 **105 项 / 0 失败**
+  （SQLite 临时库、PostgreSQL 一次性库、MySQL 一次性容器）。
+* 门禁：clippy 339 条持平、新增 0；`cargo fmt --check` 欠账 122 处（比对器口径），阶段三
+  新增 0（其中 2 处为 device_stub.rs 同一物理改动的 hunk 边界差异）；前端构建通过。
+* 冒烟期间另修复一处（在 3D 提交内）：全新 SQLite 库启动即崩（见上）。
+
+**仍未验证 / 未覆盖**：真机与 x99 部署（B47 的凭据轮换步骤已写进部署文档，由用户执行）；
+B53 分享 token 创建是否要求登录——已登记，等你决策；B29 的三条 P3（`platform/channel/remove`
+计数口径、`parse_update_time` 脏值永久在线、置离线覆盖 `update_time`）未改；登录限流为单
+进程内存口径（多实例不共享）；CORS 默认值未收紧。
+
 2026-11-25：全新 PostgreSQL / MySQL 空库的首次启动自动建表（B48，提交 `e7eec87`）。
 此前后端在这两种空库上打印「初始化完成」后立即退出，库里只有 6 张表。现在启动时若 `gb_device`
 或 `gb_log` 缺失，就按初始化脚本补齐：只重放 `CREATE TABLE / CREATE INDEX`，`COMMENT ON`
