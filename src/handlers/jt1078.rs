@@ -614,6 +614,14 @@ pub async fn terminal_add(
     if phone.is_empty() {
         return Err(AppError::business(ErrorCode::Error400, "缺少 phoneNumber"));
     }
+    // 3D：先查存在性 —— 同号两行会让在线统计与按号码的查询都不确定。
+    if let Some(existing) = jt_db::get_terminal_by_phone(&state.pool, phone).await? {
+        let _ = existing;
+        return Err(AppError::business(
+            ErrorCode::Error400,
+            "该手机号的终端已存在，请用终端更新接口",
+        ));
+    }
     let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
     // 前端编辑框的字段（车牌/车牌颜色/厂商/省域/市域）此前后端 DTO 里没有，
     // 填了静默丢弃；现在如实落库。`device_id` 作为 regist 的 terminal_id 保留。
@@ -3320,5 +3328,57 @@ mod terminal_write_tests {
             0,
             "终端删除后不应残留通道"
         );
+    }
+}
+
+#[cfg(test)]
+mod terminal_dedupe_tests {
+    use super::*;
+    use axum::extract::{Json, State};
+
+    fn body(phone: &str) -> TerminalAddBody {
+        serde_json::from_value(serde_json::json!({
+            "phoneNumber": phone,
+        }))
+        .unwrap()
+    }
+
+    /// 同一个号码加两次：第二次必须报错，库里仍只有一行。
+    #[tokio::test]
+    async fn adding_the_same_phone_number_twice_is_refused() {
+        let state = crate::test_support::app_state().await;
+        let _ = terminal_add(State(state.clone()), Json(body("13912345678")))
+            .await
+            .unwrap();
+
+        let second = terminal_add(State(state.clone()), Json(body("13912345678")))
+            .await
+            .unwrap_err();
+        assert!(
+            second.to_string().contains("已存在"),
+            "unexpected error: {second}"
+        );
+
+        let count: i64 = crate::dispatch!(&state.pool, |p| {
+            sqlx::query_scalar(
+                "SELECT COUNT(*) FROM gb_jt_terminal WHERE phone_number = '13912345678'",
+            )
+            .fetch_one(p)
+        })
+        .unwrap();
+        assert_eq!(count, 1, "the duplicate insert went through");
+    }
+
+    /// 规范化之后相同的号码也算重复（"0139…" 与 "139…"）。
+    #[tokio::test]
+    async fn a_leading_zero_variant_is_also_refused() {
+        let state = crate::test_support::app_state().await;
+        let _ = terminal_add(State(state.clone()), Json(body("13912345678")))
+            .await
+            .unwrap();
+        let second = terminal_add(State(state.clone()), Json(body("013912345678")))
+            .await
+            .unwrap_err();
+        assert!(second.to_string().contains("已存在"), "{second}");
     }
 }

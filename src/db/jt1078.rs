@@ -418,24 +418,30 @@ pub async fn get_online_terminals(pool: &Pool) -> sqlx::Result<Vec<JtTerminal>> 
     )
 }
 
-/// 统计在线终端数量
+/// 统计在线终端数量（按手机号去重 —— 历史重复行不能把同一个终端算两次）。
 pub async fn count_online_terminals(pool: &Pool) -> sqlx::Result<i64> {
     crate::dispatch_dialect!(
         pool,
         |p| {
-            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM gb_jt_terminal WHERE status = true")
-                .fetch_one(p)
-                .await
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(DISTINCT phone_number) FROM gb_jt_terminal WHERE status = true",
+            )
+            .fetch_one(p)
+            .await
         },
         |p| {
-            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM gb_jt_terminal WHERE status = 1")
-                .fetch_one(p)
-                .await
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(DISTINCT phone_number) FROM gb_jt_terminal WHERE status = 1",
+            )
+            .fetch_one(p)
+            .await
         },
         |p| {
-            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM gb_jt_terminal WHERE status = 1")
-                .fetch_one(p)
-                .await
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(DISTINCT phone_number) FROM gb_jt_terminal WHERE status = 1",
+            )
+            .fetch_one(p)
+            .await
         },
     )
 }
@@ -2121,5 +2127,183 @@ mod offline_tests {
 
         assert!(parse_update_time("").is_none());
         assert!(parse_update_time("not-a-time").is_none());
+    }
+}
+
+/// 启动迁移（3D）：合并重复手机号的终端行 —— 保留配了鉴权码的行，都没配时
+/// 保留 id 最小的行；被删行的通道记录迁到保留行名下。返回 (合并组数, 删除行数)。
+pub async fn merge_duplicate_terminals(pool: &Pool) -> sqlx::Result<(usize, u64)> {
+    // 每个重复组里保留哪一行：配了鉴权码的优先；都没配时 id 最小。
+    let keep_rows: Vec<(i32, String)> = crate::dispatch!(pool, |p| {
+        sqlx::query_as(
+            "SELECT id, phone_number FROM gb_jt_terminal t \
+             WHERE phone_number IN (SELECT phone_number FROM gb_jt_terminal GROUP BY phone_number HAVING COUNT(*) > 1) \
+             AND id = COALESCE( \
+                 (SELECT id FROM gb_jt_terminal t2 \
+                  WHERE t2.phone_number = t.phone_number AND t2.auth_code IS NOT NULL \
+                  ORDER BY id LIMIT 1), \
+                 (SELECT MIN(id) FROM gb_jt_terminal t3 WHERE t3.phone_number = t.phone_number))",
+        )
+        .fetch_all(p)
+    })?;
+    if keep_rows.is_empty() {
+        return Ok((0, 0));
+    }
+
+    let mut removed = 0u64;
+    for (keep_id, phone) in &keep_rows {
+        // 被删行的通道记录迁到保留行名下（保留行已有的 (通道, 名字) 不覆盖）。
+        let moved = crate::dispatch_exec!(pool, |p| {
+            sqlx::query(
+                "UPDATE gb_jt_channel SET terminal_db_id = ? \
+                 WHERE terminal_db_id IN (SELECT id FROM gb_jt_terminal WHERE phone_number = ? AND id != ?) \
+                 AND terminal_db_id != ?",
+            )
+            .bind(keep_id)
+            .bind(phone)
+            .bind(keep_id)
+            .bind(keep_id)
+            .execute(p)
+        })?;
+        let _ = moved;
+
+        let deleted = crate::dispatch_exec!(pool, |p| {
+            sqlx::query("DELETE FROM gb_jt_terminal WHERE phone_number = ? AND id != ?")
+                .bind(phone)
+                .bind(keep_id)
+                .execute(p)
+        })?;
+        removed += deleted.rows_affected;
+    }
+    tracing::info!(
+        "JT1078 终端去重：合并 {} 组重复手机号，删除 {} 行",
+        keep_rows.len(),
+        removed
+    );
+    Ok((keep_rows.len(), removed))
+}
+
+/// 合并完成后建 phone_number 唯一索引（幂等）。仍有重复时报错。
+pub async fn enforce_unique_phone_number(pool: &Pool) -> sqlx::Result<()> {
+    let remaining: i64 = crate::dispatch!(pool, |p| {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM (SELECT phone_number FROM gb_jt_terminal GROUP BY phone_number HAVING COUNT(*) > 1)",
+        )
+        .fetch_one(p)
+    })?;
+    if remaining > 0 {
+        return Err(sqlx::Error::Configuration(
+            format!("仍有 {remaining} 个手机号存在重复行，唯一索引建不起来").into(),
+        ));
+    }
+    let sql = match pool.dialect() {
+        crate::db::Dialect::Postgres => {
+            "CREATE UNIQUE INDEX IF NOT EXISTS uk_jt_terminal_phone_number ON gb_jt_terminal (phone_number)"
+        }
+        crate::db::Dialect::MySql => {
+            "CREATE UNIQUE INDEX uk_jt_terminal_phone_number ON gb_jt_terminal (phone_number)"
+        }
+        crate::db::Dialect::Sqlite => {
+            "CREATE UNIQUE INDEX IF NOT EXISTS uk_jt_terminal_phone_number ON gb_jt_terminal (phone_number)"
+        }
+    };
+    crate::dispatch_exec!(pool, |p| { sqlx::query(sql).execute(p) })?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod dedupe_tests {
+    use super::*;
+
+    async fn insert_with_auth(pool: &Pool, phone: &str, auth: Option<&str>) -> i32 {
+        crate::dispatch!(pool, |p| {
+            sqlx::query_scalar::<_, i32>(
+                "INSERT INTO gb_jt_terminal (phone_number, auth_code, status, create_time, update_time) \
+                 VALUES (?, ?, 0, '2026-01-01', '2026-01-01') RETURNING id",
+            )
+            .bind(phone)
+            .bind(auth)
+            .fetch_one(p)
+        })
+        .unwrap()
+    }
+
+    /// 重复手机号合并：保留配了鉴权码的行；都没配时保留 id 最小的行。
+    /// 合并后其余行被删除，终端的通道记录迁到保留行名下。
+    #[tokio::test]
+    async fn duplicates_merge_into_one_row() {
+        let pool = crate::test_support::sqlite_pool_with_schema().await;
+        let plain_small = insert_with_auth(&pool, "13912345678", None).await;
+        let authed = insert_with_auth(&pool, "13912345678", Some("A1")).await;
+        insert_with_auth(&pool, "13912345678", None).await;
+        // 给第一行（将被删的行）挂一个通道，合并后要迁到保留行。
+        crate::dispatch_exec!(&pool, |p| {
+            sqlx::query("INSERT INTO gb_jt_channel (terminal_db_id, channel_id, name, update_time, create_time) VALUES (?, 1, 'ch', '2026-01-01', '2026-01-01')")
+                .bind(plain_small)
+                .execute(p)
+        })
+        .unwrap();
+
+        let (merged, removed) = merge_duplicate_terminals(&pool).await.unwrap();
+        assert!(merged >= 1, "no rows were merged");
+        assert!(removed >= 2, "duplicate rows were not removed");
+
+        let remaining: (i32, Option<String>) = crate::dispatch!(&pool, |p| {
+            sqlx::query_as(
+                "SELECT id, auth_code FROM gb_jt_terminal WHERE phone_number = '13912345678'",
+            )
+            .fetch_one(p)
+        })
+        .unwrap();
+        assert_eq!(remaining.0, authed, "the authenticated row must survive");
+        let _ = plain_small;
+        let total: i64 = crate::dispatch!(&pool, |p| {
+            sqlx::query_scalar(
+                "SELECT COUNT(*) FROM gb_jt_terminal WHERE phone_number = '13912345678'",
+            )
+            .fetch_one(p)
+        })
+        .unwrap();
+        assert_eq!(total, 1);
+        // 通道记录跟着保留行走。
+        let channels: i64 = crate::dispatch!(&pool, |p| {
+            sqlx::query_scalar("SELECT COUNT(*) FROM gb_jt_channel WHERE terminal_db_id = ?")
+                .bind(remaining.0)
+                .fetch_one(p)
+        })
+        .unwrap();
+        assert_eq!(channels, 1, "channels were lost in the merge");
+    }
+
+    /// 无重复时迁移是幂等的（0 合并、0 删除），且之后唯一索引可建。
+    #[tokio::test]
+    async fn migration_is_idempotent_and_builds_the_unique_index() {
+        let pool = crate::test_support::sqlite_pool_with_schema().await;
+        insert_with_auth(&pool, "13912345678", None).await;
+        insert_with_auth(&pool, "13987654321", None).await;
+        let (merged, removed) = merge_duplicate_terminals(&pool).await.unwrap();
+        assert_eq!((merged, removed), (0, 0));
+        enforce_unique_phone_number(&pool).await.unwrap();
+        // 唯一索引生效：再插同号会被拒。
+        let duplicate = crate::dispatch_exec!(&pool, |p| {
+            sqlx::query("INSERT INTO gb_jt_terminal (phone_number, status, create_time, update_time) VALUES ('13912345678', 0, '2026-01-02', '2026-01-02')")
+                .execute(p)
+        });
+        assert!(duplicate.is_err(), "the unique index did not engage");
+    }
+
+    /// 在线统计按号码去重：同一号码的两行在线只算一次。
+    #[tokio::test]
+    async fn online_count_counts_phone_numbers_not_rows() {
+        let pool = crate::test_support::sqlite_pool_with_schema().await;
+        for _ in 0..2 {
+            insert_with_auth(&pool, "13912345678", None).await;
+        }
+        crate::dispatch_exec!(&pool, |p| {
+            sqlx::query("UPDATE gb_jt_terminal SET status = 1 WHERE phone_number = '13912345678'")
+                .execute(p)
+        })
+        .unwrap();
+        assert_eq!(count_online_terminals(&pool).await.unwrap(), 1);
     }
 }

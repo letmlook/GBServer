@@ -421,6 +421,22 @@ async fn init_db_tables(pool: &db::Pool) -> anyhow::Result<()> {
     db::stream_push::ensure_gb_binding_columns(pool).await?;
     db::media_server::ensure_columns(pool).await?;
     db::stream_proxy::ensure_stream_status_column(pool).await?;
+    // 3D：合并重复手机号的 JT1078 终端行（幂等），随后建唯一索引。
+    // 合并失败（如旧库的脏数据清不掉）不拦启动 —— 只会让唯一索引缺失、
+    // terminal/add 的先查判据暂时退化为"尽力而为"。
+    match db::jt1078::merge_duplicate_terminals(pool).await {
+        Ok((merged, removed)) if merged > 0 || removed > 0 => {
+            if let Err(e) = db::jt1078::enforce_unique_phone_number(pool).await {
+                tracing::warn!("JT1078 终端唯一索引未建成（终端去重失败）: {e}");
+            }
+        }
+        Ok(_) => {
+            if let Err(e) = db::jt1078::enforce_unique_phone_number(pool).await {
+                tracing::warn!("JT1078 终端唯一索引未建成: {e}");
+            }
+        }
+        Err(e) => tracing::warn!("JT1078 终端去重迁移失败: {e}"),
+    }
 
     // ---- 阶段 4：旧版 SQLite 库升级补建（幂等） ----
     // gb_platform_channel / gb_platform_group / gb_platform_region / gb_jt_channel
@@ -636,21 +652,9 @@ pub async fn run(cfg: AppConfig) -> anyhow::Result<()> {
     let pool = db::create_pool(&cfg).await?;
 
     // B 阶段加固：安全配置检查。STRICT 模式下 rpc.secret 留空 → 拒绝启动
-    // （/api/rpc 是集群管理面）；非 STRICT 只告警。
+    // （/api/rpc 是集群管理面）；非 STRICT 只告警。这步不查库，放在建表之前。
     let strict = crate::security::strict_mode();
     crate::security::validate_security_config(&cfg, strict)?;
-
-    // B 阶段加固：存量明文 API Key 迁移为哈希存储（幂等；失败不拦启动，
-    // 只告警 —— 认证路径在迁移完成前仍按哈希查找，未迁移的明文行将失效）。
-    if let Err(e) = db::user_api_key::migrate_hash_stored_keys(&pool).await {
-        tracing::warn!("API Key 哈希迁移失败（未迁移的明文 Key 将无法认证）: {e}");
-    }
-
-    // B47：管理员口令。配置了 GBSERVER__SECURITY__ADMIN_PASSWORD 就把种子 admin
-    // 行换成它（与登录同一哈希口径）；STRICT 模式下库里还是默认口令且没配置时
-    // 拒绝启动 —— 与上面的 JWT 弱密钥同一先例。必须在建表/播种之后跑。
-    crate::security::apply_admin_password(&pool, cfg.security.admin_password.as_deref(), strict)
-        .await?;
 
     // ── 系统日志采集落库（2026-09-12）────────────────────────────────────
     // tracing 事件由 `logging::CaptureLayer` 采集进内存队列，这里每秒批量落库。
@@ -759,6 +763,16 @@ pub async fn run(cfg: AppConfig) -> anyhow::Result<()> {
     // Initialize required DB tables on startup
     init_db_tables(&pool).await?;
 
+    // B 阶段加固：这两步都要查库（gb_user / gb_user_api_key），必须排在建表
+    // 之后 —— 全新 SQLite 库上此前排在建表之前，启动即崩（冒烟抓出）。
+    // 存量明文 API Key 迁移为哈希存储（幂等；失败不拦启动，只告警 ——
+    // 认证路径在迁移完成前仍按哈希查找，未迁移的明文行将失效）。
+    if let Err(e) = db::user_api_key::migrate_hash_stored_keys(&pool).await {
+        tracing::warn!("API Key 哈希迁移失败（未迁移的明文 Key 将无法认证）: {e}");
+    }
+    // B47：管理员口令对齐（见 security::apply_admin_password）。
+    crate::security::apply_admin_password(&pool, cfg.security.admin_password.as_deref(), strict)
+        .await?;
     // 解析 SIP 对外通告 IP。
     //
     // `sip.ip` 常配成 `0.0.0.0`（"绑定所有网卡"）—— 用它**监听**没问题，

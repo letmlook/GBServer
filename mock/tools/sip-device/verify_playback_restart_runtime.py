@@ -93,6 +93,14 @@ def discover_host_ip(explicit=None):
 def configure_port_range(text, old, new):
     if text.count(old) != 1:
         raise ValueError("expected exactly one port range in configuration")
+    # 本脚本的后端从宿主机经发布端口访问 ZLM；ZLM 的 API 白名单按部署文件的
+    # 默认收紧后不覆盖这条路径（macOS Docker Desktop 的源地址是网关），
+    # 所以隔离环境里把白名单放宽回历史默认 —— ACL 本身由部署文档与配置
+    # 单测覆盖，不在这里测。
+    text = text.replace(
+        "allow_ip_range=::1,127.0.0.1,172.16.0.0-172.31.255.255",
+        "allow_ip_range=::1,127.0.0.1,0.0.0.0/0",
+    )
     return text.replace(old, new)
 
 
