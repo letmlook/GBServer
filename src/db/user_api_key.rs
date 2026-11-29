@@ -402,3 +402,120 @@ mod ordering_tests {
         );
     }
 }
+
+/// 启动迁移（B 阶段加固）：把存量**明文** API Key 行替换成 SHA-256 十六进制。
+/// 平台生成的新 Key 是 32 位十六进制，平台存的哈希是 64 位 —— 用长度区分，
+/// 已迁移的行幂等跳过。迁移后原明文不出现在库里；认证改走 [`get_by_api_key_hash`]。
+pub async fn migrate_hash_stored_keys(pool: &Pool) -> sqlx::Result<u64> {
+    use sha2::{Digest, Sha256};
+
+    // 明文行的判据：长度 != 64（平台哈希恒为 SHA-256 十六进制 64 位，
+    // 平台生成的新 Key 是 32 位）。LENGTH 在三种方言里都有。
+    let rows: Vec<(i32, String)> = crate::dispatch!(pool, |p| {
+        sqlx::query_as(
+            "SELECT id, api_key FROM gb_user_api_key WHERE api_key IS NOT NULL AND LENGTH(api_key) != 64",
+        )
+        .fetch_all(p)
+    })?;
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let mut migrated = 0u64;
+    for (id, plaintext) in rows {
+        let mut hasher = Sha256::new();
+        hasher.update(plaintext.trim().as_bytes());
+        let hash = format!("{:x}", hasher.finalize());
+        let sql = pool
+            .sql("UPDATE gb_user_api_key SET api_key = ? WHERE id = ?")
+            .into_owned();
+        let n = crate::dispatch_exec!(pool, |p| {
+            sqlx::query(&sql).bind(&hash).bind(id).execute(p)
+        })?;
+        migrated += n.rows_affected;
+    }
+    if migrated > 0 {
+        tracing::info!("已把 {migrated} 行明文 API Key 迁移为哈希存储（原值请继续使用）");
+    }
+    Ok(migrated)
+}
+
+/// 按呈现密钥的 SHA-256 十六进制查找（认证路径用）。
+pub async fn get_by_api_key_hash(
+    pool: &Pool,
+    key_hash: &str,
+) -> sqlx::Result<Option<crate::db::user_api_key::UserApiKey>> {
+    let sql = pool
+        .sql("SELECT id, user_id, app, api_key, expired_at, remark, enable, create_time, update_time FROM gb_user_api_key WHERE api_key = ? LIMIT 1")
+        .into_owned();
+    crate::dispatch!(pool, |p| {
+        sqlx::query_as::<_, crate::db::user_api_key::UserApiKey>(&sql)
+            .bind(key_hash)
+            .fetch_optional(p)
+    })
+}
+
+#[cfg(test)]
+mod b_hash_tests {
+    use super::*;
+
+    fn sha256_hex(input: &str) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(input.as_bytes());
+        format!("{:x}", hasher.finalize())
+    }
+
+    async fn seed_key(pool: &Pool, key: &str) -> i32 {
+        crate::dispatch!(&pool, |p| {
+            sqlx::query_scalar::<_, i64>(
+                "INSERT INTO gb_user_api_key (user_id, app, api_key, enable, create_time, update_time) \
+                 VALUES (1, 'default', ?, 1, '2026-01-01', '2026-01-01') RETURNING rowid",
+            )
+            .bind(key)
+            .fetch_one(p)
+        })
+        .unwrap() as i32
+    }
+
+    /// 存量明文行在启动迁移后变成 SHA-256 十六进制，原值不再出现在库里。
+    #[tokio::test]
+    async fn migration_replaces_plaintext_keys_with_their_hash() {
+        let pool = crate::test_support::sqlite_pool_with_schema().await;
+        seed_key(&pool, "plaintext-key-abc").await;
+        migrate_hash_stored_keys(&pool).await.unwrap();
+        let stored: String = crate::dispatch!(&pool, |p| {
+            sqlx::query_scalar("SELECT api_key FROM gb_user_api_key WHERE app = 'default'")
+                .fetch_one(p)
+        })
+        .unwrap();
+        assert_eq!(stored, sha256_hex("plaintext-key-abc"), "stored: {stored}");
+        assert_ne!(stored, "plaintext-key-abc");
+        // 已经是哈希的行：再跑一遍迁移不再变化（幂等）。
+        migrate_hash_stored_keys(&pool).await.unwrap();
+        let again: String = crate::dispatch!(&pool, |p| {
+            sqlx::query_scalar("SELECT api_key FROM gb_user_api_key WHERE app = 'default'")
+                .fetch_one(p)
+        })
+        .unwrap();
+        assert_eq!(again, stored, "migration must be idempotent");
+    }
+
+    /// 迁移后的行：按「呈现密钥的哈希」查找能得到它 —— 认证路径改为哈希匹配后，
+    /// 原密钥照常可用。
+    #[tokio::test]
+    async fn the_presented_key_authenticates_through_its_hash() {
+        let pool = crate::test_support::sqlite_pool_with_schema().await;
+        seed_key(&pool, "plaintext-key-xyz").await;
+        migrate_hash_stored_keys(&pool).await.unwrap();
+        let row = get_by_api_key_hash(&pool, &sha256_hex("plaintext-key-xyz"))
+            .await
+            .unwrap()
+            .expect("the migrated key was not found by its hash");
+        assert_eq!(row.app.as_deref(), Some("default"));
+        // 错的密钥找不到。
+        assert!(get_by_api_key_hash(&pool, &sha256_hex("nope"))
+            .await
+            .unwrap()
+            .is_none());
+    }
+}

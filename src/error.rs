@@ -127,18 +127,65 @@ impl IntoResponse for AppError {
                 };
                 (ec.code(), status, m.clone())
             }
-            AppError::Db(e) => (
-                ErrorCode::Error500.code(),
-                StatusCode::INTERNAL_SERVER_ERROR,
-                e.to_string(),
-            ),
-            AppError::Config(e) => (
-                ErrorCode::Error500.code(),
-                StatusCode::INTERNAL_SERVER_ERROR,
-                e.to_string(),
-            ),
+            // B 阶段加固：原始错误串（SQL 片段、表名、配置路径）只进日志，
+            // 不回给客户端 —— 客户端拿到统一的 500 话术。
+            AppError::Db(e) => {
+                tracing::error!("数据库错误（已对客户端脱敏）: {e}");
+                (
+                    ErrorCode::Error500.code(),
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    ErrorCode::Error500.msg().to_string(),
+                )
+            }
+            AppError::Config(e) => {
+                tracing::error!("配置错误（已对客户端脱敏）: {e}");
+                (
+                    ErrorCode::Error500.code(),
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    ErrorCode::Error500.msg().to_string(),
+                )
+            }
         };
         let body = Json(ApiResult::<()>::fail(code, msg));
         (status, body).into_response()
+    }
+}
+
+#[cfg(test)]
+mod sanitization_tests {
+    use super::*;
+
+    /// B 阶段加固：`Db` / `Config` 的原始错误串只进日志，不回给客户端 ——
+    /// 里面可能带着表名、SQL 片段或配置路径。
+    #[tokio::test]
+    async fn database_errors_do_not_leak_their_details_to_the_client() {
+        let raw =
+            "error returned from database: table gb_secret_internal has no column named token_hash";
+        let response = AppError::Db(sqlx::Error::Configuration(raw.into())).into_response();
+        let body = String::from_utf8(
+            axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(!body.contains("gb_secret_internal"), "leaked: {body}");
+        assert!(!body.contains("token_hash"), "leaked: {body}");
+        assert!(body.contains("500"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn config_errors_do_not_leak_their_details_to_the_client() {
+        let raw = "configuration path /opt/gbserver/etc/application.toml missing field enabled";
+        let response = AppError::Config(anyhow::anyhow!(raw)).into_response();
+        let body = String::from_utf8(
+            axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(!body.contains("/opt/gbserver"), "leaked: {body}");
+        assert!(!body.contains("missing field"), "leaked: {body}");
     }
 }

@@ -1,5 +1,6 @@
 use axum::{extract::State, middleware, Json, Router};
 use std::path::PathBuf;
+use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::cors::{Any, CorsLayer};
 
 use crate::auth::auth_middleware;
@@ -72,14 +73,16 @@ pub fn app(state: AppState) -> Router<AppState> {
     // 在结构上不可能发生。聚合文件见 `src/openapi/registry_protected_routes.rs`。
     let (_, _, api_protected) = crate::openapi::registry_protected_routes::protected_routes();
     let api_protected = api_protected
-        // Phase 7.4: audit middleware outermost — captures all responses (including 401)
-        .route_layer(middleware::from_fn_with_state(
-            state_clone.clone(),
-            audit_middleware,
-        ))
+        // axum 的 route_layer 是「后应用的在外层」：audit 必须放在 auth **之后**
+        // 应用才是最外层。此前顺序反了 —— auth 的 401 短路后请求根本到不了
+        // audit，未授权访问在审计里不留任何痕迹（本阶段的加固用例抓出）。
         .route_layer(middleware::from_fn_with_state(
             state_clone.clone(),
             auth_middleware,
+        ))
+        .route_layer(middleware::from_fn_with_state(
+            state_clone.clone(),
+            audit_middleware,
         ));
 
     // 公开路由同样由注解驱动，见 `registry_public_routes.rs`。
@@ -167,11 +170,68 @@ pub fn app(state: AppState) -> Router<AppState> {
         app
     };
 
-    let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any);
-    app.layer(cors)
+    // CORS：默认维持放行全部（契约不变）；配置了白名单才收紧。
+    let cors = if let Some(origins) = state
+        .config
+        .security
+        .cors_origins
+        .as_ref()
+        .map(|list| {
+            list.iter()
+                .map(|o| o.trim().to_string())
+                .filter(|o| !o.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .filter(|list| !list.is_empty())
+    {
+        let origins: Vec<axum::http::HeaderValue> =
+            origins.iter().filter_map(|o| o.parse().ok()).collect();
+        if origins.len() != origins.iter().filter(|o| o.as_bytes() != b"").count() {
+            tracing::warn!("security.cors_origins 含无法解析的 Origin，已忽略非法项");
+        }
+        tracing::info!("CORS 白名单已启用（{} 个来源）", origins.len());
+        CorsLayer::new()
+            .allow_origin(origins)
+            .allow_methods(Any)
+            .allow_headers(Any)
+    } else {
+        CorsLayer::new()
+            .allow_origin(Any)
+            .allow_methods(Any)
+            .allow_headers(Any)
+    };
+    let app = app.layer(cors);
+
+    // panic 兜底：业务 handler 里任何 panic 都变成 500 + JSON 信封，
+    // 而不是断开连接。放在最外层（含审计层之外），保证无论哪层 panic 都兜得住。
+    // 仅测试用的 panic 路由：验证兜底层把 panic 变成 500 + JSON 信封，
+    // 而不是断开连接（生产代码里没有会 panic 的端点）。必须加在兜底层**之前**
+    // —— axum 的 layer 只包住已经存在的路由。
+    #[cfg(test)]
+    let app = {
+        use axum::routing::get;
+        // panic 的 `!` 直接推断会让 async 块依赖 never 回退（edition 2024 下 `!`
+        // 不再实现 IntoResponse）；包一层返回具体 Response 的函数把类型钉住。
+        fn explode_intentionally() -> axum::response::Response {
+            panic!("intentional test panic")
+        }
+        app.route("/__test/panic", get(|| async { explode_intentionally() }))
+    };
+
+    app.layer(CatchPanicLayer::custom(|_panic| {
+        axum::response::Response::builder()
+            .status(axum::http::StatusCode::INTERNAL_SERVER_ERROR)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                serde_json::json!({
+                    "code": 500,
+                    "msg": "系统异常",
+                    "data": null
+                })
+                .to_string(),
+            ))
+            .unwrap()
+    }))
 }
 
 #[cfg(test)]
@@ -1115,6 +1175,160 @@ mod tests {
             let status = post_status_of(&base, path).await;
             assert_ne!(status, 404, "{} 未注册到路由表（返回 404）", path);
             assert_eq!(status, 401, "{} 未受鉴权保护（越权风险）", path);
+        }
+    }
+}
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    async fn oneshot(
+        state: &AppState,
+        request: Request<axum::body::Body>,
+    ) -> axum::response::Response {
+        app(state.clone())
+            .with_state(state.clone())
+            .oneshot(request)
+            .await
+            .unwrap()
+    }
+
+    async fn body_text(response: axum::response::Response) -> String {
+        String::from_utf8(
+            axum::body::to_bytes(response.into_body(), 256 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap()
+    }
+
+    /// panic 不能断开连接：兜底层把它变成 500 + JSON 信封（契约与业务错误一致）。
+    #[tokio::test]
+    async fn a_panicking_handler_returns_the_json_envelope() {
+        let state = crate::test_support::app_state().await;
+        let response = oneshot(
+            &state,
+            Request::builder()
+                .uri("/__test/panic")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = body_text(response).await;
+        assert!(
+            body.contains("\"code\""),
+            "not the ApiResult envelope: {body}"
+        );
+    }
+
+    /// CORS 默认不收紧（保持契约）：任何 Origin 都拿到放行头。
+    #[tokio::test]
+    async fn cors_stays_permissive_by_default() {
+        let state = crate::test_support::app_state().await;
+        let response = oneshot(
+            &state,
+            Request::builder()
+                .method("OPTIONS")
+                .uri("/api/health")
+                .header("Origin", "https://attacker.example")
+                .header("Access-Control-Request-Method", "GET")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert!(response.status().is_success(), "{:?}", response.status());
+        let has_origin = response
+            .headers()
+            .get("access-control-allow-origin")
+            .is_some();
+        assert!(has_origin, "the default must stay permissive");
+    }
+
+    /// 配置了白名单：名单内的 Origin 拿到放行头，名单外的拿不到。
+    #[tokio::test]
+    async fn a_configured_cors_allowlist_only_admits_listed_origins() {
+        let mut state = crate::test_support::app_state().await;
+        let mut config = (*state.config).clone();
+        config.security.cors_origins = Some(vec!["https://good.example".to_string()]);
+        state.config = std::sync::Arc::new(config);
+
+        let preflight = |origin: &str| {
+            Request::builder()
+                .method("OPTIONS")
+                .uri("/api/health")
+                .header("Origin", origin)
+                .header("Access-Control-Request-Method", "GET")
+                .body(axum::body::Body::empty())
+                .unwrap()
+        };
+
+        let allowed = oneshot(&state, preflight("https://good.example")).await;
+        assert_eq!(
+            allowed
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("https://good.example"),
+            "a listed origin was not admitted"
+        );
+
+        let denied = oneshot(&state, preflight("https://evil.example")).await;
+        assert!(
+            denied
+                .headers()
+                .get("access-control-allow-origin")
+                .is_none(),
+            "an unlisted origin was admitted"
+        );
+    }
+
+    /// 401 也要落审计：审计层在鉴权层之外（先记录，鉴权在其内层拒绝）。
+    #[tokio::test]
+    async fn an_unauthorized_request_is_audited() {
+        let state = crate::test_support::app_state().await;
+        // 审计表不在初始化 SQL 里（由 ensure_table 在启动时建）—— 测试里同样先建。
+        crate::db::audit_log::ensure_table(&state.pool)
+            .await
+            .unwrap();
+        let response = oneshot(
+            &state,
+            Request::builder()
+                .uri("/api/device/query/devices?count=1")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        // 审计写库是 fire-and-forget：轮询等待，而不是立刻断言。
+        let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(3);
+        loop {
+            let rows: i64 = crate::dispatch!(&state.pool, |p| {
+                sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM gb_audit_log WHERE path = '/api/device/query/devices' AND status_code = 401",
+                )
+                .fetch_one(p)
+            })
+            .unwrap();
+            if rows >= 1 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the 401 was not audited; all rows: {:?}",
+                crate::dispatch!(&state.pool, |p| {
+                    sqlx::query_as::<_, (String, String, String)>(
+                        "SELECT username, path, status_code FROM gb_audit_log",
+                    )
+                    .fetch_all(p)
+                })
+                .unwrap_or_default()
+            );
+            tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
         }
     }
 }

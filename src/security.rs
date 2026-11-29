@@ -115,6 +115,30 @@ pub async fn apply_admin_password(
     }
 }
 
+/// 启动期安全配置检查（B 阶段加固）：STRICT 模式下除 JWT 密钥外，
+/// 跨节点 RPC 的共享密钥也不允许留空 —— `/api/rpc` 是一个能操纵集群状态的面。
+/// 非 STRICT 模式只由调用方告警。错误信息不回显密钥值。
+pub fn validate_security_config(
+    cfg: &crate::config::AppConfig,
+    strict: bool,
+) -> anyhow::Result<()> {
+    let secret = cfg.rpc.secret.as_deref().unwrap_or("").trim();
+    if !secret.is_empty() {
+        return Ok(());
+    }
+    if strict {
+        return Err(anyhow::anyhow!(
+            "跨节点 RPC 密钥未配置（rpc.secret 为空），STRICT 模式拒绝启动 —— \
+             /api/rpc 是能操纵集群状态的管理面，请设置环境变量 GBSERVER__RPC__SECRET"
+        ));
+    }
+    tracing::warn!(
+        "rpc.secret 未配置：/api/rpc 不做鉴权（仅适用于单节点/受信内网）。\"
+        生产部署请设置 GBSERVER__RPC__SECRET"
+    );
+    Ok(())
+}
+
 /// Returns Ok(()) if `secret` is acceptable for a production JWT signing key.
 /// Returns Err with a human-readable reason otherwise.
 pub fn validate_jwt_secret(secret: &str) -> Result<(), String> {
@@ -467,6 +491,45 @@ mod tests {
         apply_admin_password(&pool, None, false)
             .await
             .expect("non-STRICT mode must not fail");
+    }
+
+    // ── rpc secret：STRICT 模式拒绝留空 ────────────────────────────────────
+
+    fn config_with_rpc(secret: &str, peers: &[&str]) -> crate::config::AppConfig {
+        let mut cfg = crate::test_support::app_config();
+        cfg.rpc.secret = Some(secret.to_string());
+        cfg.rpc.peer_endpoints = peers.iter().map(|s| s.to_string()).collect();
+        cfg
+    }
+
+    #[tokio::test]
+    async fn strict_mode_refuses_an_empty_rpc_secret() {
+        let cfg = config_with_rpc("", &["http://node2:18080"]);
+        let error = validate_security_config(&cfg, true)
+            .expect_err("STRICT mode must refuse an empty rpc secret");
+        assert!(error.to_string().contains("rpc.secret"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn strict_mode_accepts_a_configured_rpc_secret() {
+        let cfg = config_with_rpc("cluster-secret", &["http://node2:18080"]);
+        validate_security_config(&cfg, true).expect("configured rpc secret must pass");
+    }
+
+    /// 没有配置任何对端的单节点部署：rpc 面仍暴露，但 STRICT 下留空同样拒绝 ——
+    /// 生产路径（compose）默认 STRICT，所以 compose 也把密钥设为必填。
+    #[tokio::test]
+    async fn strict_mode_refuses_an_empty_rpc_secret_even_without_peers() {
+        let cfg = config_with_rpc("", &[]);
+        let error = validate_security_config(&cfg, true)
+            .expect_err("STRICT mode must refuse an empty rpc secret without peers");
+        assert!(error.to_string().contains("rpc.secret"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn without_strict_mode_an_empty_rpc_secret_is_only_a_warning() {
+        let cfg = config_with_rpc("", &[]);
+        validate_security_config(&cfg, false).expect("non-STRICT must not fail");
     }
 
     /// F3: redact_sensitive 对 query-string 形式也生效

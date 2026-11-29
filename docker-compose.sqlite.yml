@@ -49,6 +49,7 @@ services:
       # 管理员初始口令与 ZLM 密钥（B47）：口径与 docker-compose.yml 相同。
       GBSERVER__SECURITY__ADMIN_PASSWORD: ${GBSERVER_ADMIN_PASSWORD:?Set GBSERVER_ADMIN_PASSWORD to the initial admin password (then change it after first login)}
       GBSERVER_ZLM_PRIMARY_SECRET: ${GBSERVER_ZLM_SECRET:?Set GBSERVER_ZLM_SECRET to a fresh secret (openssl rand -hex 24)}
+      GBSERVER__RPC__SECRET: ${GBSERVER_RPC_SECRET:?Set GBSERVER_RPC_SECRET to a fresh secret (openssl rand -hex 24)}
       GBSERVER__SIP__PASSWORD: ${GBSERVER_SIP_PASSWORD:-admin123}
       # ZLM 在桥接网络中，但媒体 URL 和 ICE 候选必须指向浏览器可达的宿主地址。
       GBSERVER_ZLM_PRIMARY_IP: ${GBSERVER_ZLM_IP:-${GBSERVER_SIP_ADVERTISE_IP}}

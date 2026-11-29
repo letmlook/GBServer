@@ -40,6 +40,9 @@ services:
       # ZLM 的管理接口（setServerConfig / 关流 / 拉配置）。没设就拒绝启动。
       # 生成方式：openssl rand -hex 24
       GBSERVER_ZLM_PRIMARY_SECRET: ${GBSERVER_ZLM_SECRET:?Set GBSERVER_ZLM_SECRET to a fresh secret (openssl rand -hex 24)}
+      # 跨节点 RPC 的共享密钥（B 阶段加固）：/api/rpc 是集群管理面。
+      # 单节点部署同样必填（端点仍暴露）；生成方式：openssl rand -hex 24
+      GBSERVER__RPC__SECRET: ${GBSERVER_RPC_SECRET:?Set GBSERVER_RPC_SECRET to a fresh secret (openssl rand -hex 24)}
       GBSERVER__SIP__PASSWORD: ${GBSERVER_SIP_PASSWORD:-admin123}
       # ---- ZLM 节点地址（默认 compose：ZLM 用 host 网络）----
       # ZLM 与后端不在同一个网络命名空间：后端在桥接网络里，ZLM 直接占用宿主端口。

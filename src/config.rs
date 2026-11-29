@@ -469,6 +469,10 @@ pub fn load_config() -> Result<AppConfig> {
 pub struct SecurityConfig {
     #[serde(default)]
     pub admin_password: Option<String>,
+    /// CORS 来源白名单（B 阶段加固）。None / 空 = 维持现状放行全部（默认）；
+    /// 给出值时只放行名单内的 Origin。前端与后端同源部署时无需配置。
+    #[serde(default)]
+    pub cors_origins: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

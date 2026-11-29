@@ -257,8 +257,24 @@ pub async fn auth_middleware(
     // 2. Try API Key authentication (X-API-Key header or query param)
     let api_key = extract_api_key(&request);
     if let Some(ref key) = api_key {
+        if let Some(query) = request.uri().query() {
+            if query.split('&').any(|pair| pair.starts_with("apiKey=")) {
+                tracing::warn!(
+                    "API Key 经 URL 查询串传入（{} {}）—— 密钥会进访问日志与代理日志，建议改用 X-API-Key 头",
+                    request.method(),
+                    request.uri().path()
+                );
+            }
+        }
         let pool = state.pool.clone();
-        match crate::db::user_api_key::get_by_api_key(&pool, key).await {
+        // 库里存的是 SHA-256 十六进制（B 阶段加固）：按呈现密钥的哈希查找。
+        let key_hash = {
+            use sha2::{Digest, Sha256};
+            let mut hasher = Sha256::new();
+            hasher.update(key.as_bytes());
+            format!("{:x}", hasher.finalize())
+        };
+        match crate::db::user_api_key::get_by_api_key_hash(&pool, &key_hash).await {
             Ok(Some(api_key_record)) => {
                 // Check if enabled
                 if api_key_record.enable.unwrap_or(false) == false {

@@ -1455,6 +1455,17 @@ pub(crate) async fn handle_webhook_inner(
     event: serde_json::Value,
     query: Option<&str>,
 ) -> Json<serde_json::Value> {
+    // B 阶段加固：鉴权对**全部** hook 事件无条件执行（此前只有 on_play / on_publish
+    // 有检查，其余事件（改流、超时、无人观看、录像……）任何人都能伪造 —— 拿它们
+    // 可以触发平台的自动清理或伪造流状态。真实 ZLM 经 admin_params 给每个事件
+    // 都带上 secret；expected 为空时维持向后兼容放行）。
+    {
+        let client_ip = event.get("ip").and_then(|v| v.as_str()).unwrap_or("");
+        if let Some(resp) = check_hook_auth(state, &event, client_ip, query).await {
+            return resp;
+        }
+    }
+
     let hook_name = event
         .get("hook_name")
         .and_then(|v| v.as_str())
@@ -1672,10 +1683,6 @@ pub(crate) async fn handle_webhook_inner(
             // 任何我们没预料到的载荷都会在无 secret 的情况下被允许播放。
             // 现在先按 body 里的 ip 字段（尽力而为）做鉴权，失败即拒绝；
             // 解析失败只影响后续的业务处理，不影响鉴权结论。
-            let client_ip = event.get("ip").and_then(|v| v.as_str()).unwrap_or("");
-            if let Some(resp) = check_hook_auth(state, &event, client_ip, query).await {
-                return resp;
-            }
             if let Some(data) = serde_json::from_value::<PlayData>(event.clone()).ok() {
                 record_authenticated_hook_summary(
                     state,
@@ -1701,10 +1708,6 @@ pub(crate) async fn handle_webhook_inner(
         }
         "on_publish" => {
             // 鉴权必须先做、且与 body 解析无关（理由同 on_play：此前是 fail-open）
-            let client_ip = event.get("ip").and_then(|v| v.as_str()).unwrap_or("");
-            if let Some(resp) = check_hook_auth(state, &event, client_ip, query).await {
-                return resp;
-            }
             if let Some(data) = serde_json::from_value::<PublishData>(event.clone()).ok() {
                 record_authenticated_hook_summary(
                     state,
@@ -3069,7 +3072,7 @@ mod tests {
         let event = serde_json::json!({"hook_name":"on_stream_not_found", "schema":"rtsp", "app":"rtp", "stream":"dev_ch", "vhost":"__defaultVhost__", "mediaServerId":"primary"});
         let response = tokio::time::timeout(
             std::time::Duration::from_millis(500),
-            handle_webhook_inner(&state, event, None),
+            handle_webhook_inner(&state, event, Some("secret=secret")),
         )
         .await;
         release.notify_one();
@@ -3103,7 +3106,7 @@ mod tests {
             ("rtp", "__defaultVhost__", None),
         ] {
             let event = serde_json::json!({"hook_name":"on_stream_not_found", "schema":"rtsp", "app":app, "stream":"dev_ch", "vhost":vhost, "mediaServerId":node});
-            let _ = handle_webhook_inner(&state, event, None).await;
+            let _ = handle_webhook_inner(&state, event, Some("secret=secret")).await;
             assert!(
                 sip.stream_reconnect_manager()
                     .get_reconnectable()
@@ -3112,7 +3115,7 @@ mod tests {
             );
         }
         let event = serde_json::json!({"hook_name":"on_stream_not_found", "schema":"rtsp", "app":"rtp", "stream":"dev_ch", "vhost":"__defaultVhost__", "mediaServerId":"primary"});
-        let _ = handle_webhook_inner(&state, event, None).await;
+        let _ = handle_webhook_inner(&state, event, Some("secret=secret")).await;
         assert_eq!(sip.stream_reconnect_manager().get_reconnectable().len(), 1);
     }
 
@@ -3164,7 +3167,7 @@ mod tests {
             ("rtp", None),
         ] {
             let event = serde_json::json!({"hook_name":"on_stream_none_reader", "schema":"rtsp", "app":app, "stream":stream, "vhost":vhost, "mediaServerId":"primary"});
-            let response = handle_webhook_inner(&state, event, None).await;
+            let response = handle_webhook_inner(&state, event, Some("secret=secret")).await;
             assert_eq!(response.0["close"], false);
             assert_eq!(
                 closes.load(Ordering::SeqCst),
@@ -3181,7 +3184,7 @@ mod tests {
             );
         }
         let event = serde_json::json!({"hook_name":"on_stream_none_reader", "schema":"rtsp", "app":"rtp", "stream":stream, "vhost":"__defaultVhost__", "mediaServerId":"primary"});
-        let response = handle_webhook_inner(&state, event, None).await;
+        let response = handle_webhook_inner(&state, event, Some("secret=secret")).await;
         assert_eq!(
             response.0["close"], false,
             "ZLM must not close a later stream after the response"
@@ -3246,7 +3249,7 @@ mod tests {
         let event = serde_json::json!({"hook_name":"on_stream_none_reader", "schema":"rtsp", "app":"rtp", "stream":stream, "vhost":"__defaultVhost__", "mediaServerId":"primary"});
         let response = tokio::time::timeout(
             std::time::Duration::from_secs(1),
-            handle_webhook_inner(&state, event, None),
+            handle_webhook_inner(&state, event, Some("secret=secret")),
         )
         .await
         .unwrap();
@@ -3422,7 +3425,11 @@ mod tests {
         state.zlm_client = Some(client);
         state.sip_server = Some(sip);
         let event = serde_json::json!({"hook_name":"on_stream_none_reader","schema":"rtsp","app":"rtp","stream":stream,"vhost":"__defaultVhost__","mediaServerId":"primary"});
-        let task = tokio::spawn(async move { handle_webhook_inner(&state, event, None).await.0 });
+        let task = tokio::spawn(async move {
+            handle_webhook_inner(&state, event, Some("secret=secret"))
+                .await
+                .0
+        });
         tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
             .await
             .unwrap();
@@ -3655,7 +3662,7 @@ mod tests {
         state.sip_server = Some(sip.clone());
 
         let event = serde_json::json!({"hook_name":"on_rtp_server_timeout", "stream_id":"dev_ch", "port":30000, "mediaServerId":"other"});
-        let _ = handle_webhook_inner(&state, event, None).await;
+        let _ = handle_webhook_inner(&state, event, Some("secret=secret")).await;
         let mut buf = [0u8; 2048];
         assert!(tokio::time::timeout(
             std::time::Duration::from_millis(800),
@@ -3904,7 +3911,8 @@ mod tests {
 
         /// 投递一条回调，等延迟检查跑完，返回这期间收到的 BYE 条数。
         async fn deliver(&self, event: serde_json::Value) -> usize {
-            let _ = handle_webhook_inner(&self.state, event, None).await;
+            // 3B 加固后 hook 全量鉴权：rig 的节点密钥是 "secret"。
+            let _ = handle_webhook_inner(&self.state, event, Some("secret=secret")).await;
             let mut buf = [0u8; 2048];
             let mut byes = 0;
             while let Ok(Ok(count)) = tokio::time::timeout(
@@ -4297,7 +4305,7 @@ mod tests {
             "stream_id": "device_channel",
             "port": 30000
         });
-        let _ = handle_webhook_inner(&state, opened, None).await;
+        let _ = handle_webhook_inner(&state, opened, Some("secret=secret")).await;
         assert!(matches!(
             rx.try_recv(),
             Err(tokio::sync::oneshot::error::TryRecvError::Empty)
@@ -4342,7 +4350,7 @@ mod tests {
                 "hook_name": hook, "schema": "rtsp", "app": app,
                 "stream": "device_channel", "vhost": vhost, "regist": registered, "mediaServerId": node
             });
-            let _ = handle_webhook_inner(&state, event, None).await;
+            let _ = handle_webhook_inner(&state, event, Some("secret=secret")).await;
             assert!(
                 matches!(
                     rx.try_recv(),
@@ -4361,14 +4369,14 @@ mod tests {
             "mediaServerId": "primary",
             "regist": true
         });
-        let _ = handle_webhook_inner(&state, arrived, None).await;
+        let _ = handle_webhook_inner(&state, arrived, Some("secret=secret")).await;
         assert!(matches!(
             rx.await,
             Ok(crate::sip::gb28181::media_waiter::MediaWaitResult::MediaReady { .. })
         ));
 
         let mut event = serde_json::json!({"hook_name":"on_stream_changed", "schema":"rtsp", "app":"rtp", "stream":"early", "vhost":"__defaultVhost__", "regist":true, "mediaServerId":"secondary"});
-        let _ = handle_webhook_inner(&state, event.clone(), None).await;
+        let _ = handle_webhook_inner(&state, event.clone(), Some("secret=secret")).await;
         let (_, mut early_rx) = waiter.register("early-call", "early", "rtp", 10);
         assert!(
             matches!(
@@ -4378,7 +4386,7 @@ mod tests {
             "foreign node created early-ready entry"
         );
         event["mediaServerId"] = "primary".into();
-        let _ = handle_webhook_inner(&state, event, None).await;
+        let _ = handle_webhook_inner(&state, event, Some("secret=secret")).await;
         assert!(matches!(
             early_rx.await,
             Ok(crate::sip::gb28181::media_waiter::MediaWaitResult::MediaReady { .. })
@@ -4990,5 +4998,73 @@ mod stream_count_tests {
         let s = store.get_media_server("zlm-new").expect("entry created");
         assert_eq!(s.stream_count, 3);
         assert_eq!(s.server_id, "zlm-new");
+    }
+}
+
+#[cfg(test)]
+mod universal_auth_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    /// 带节点密钥的 state + 一个 on_stream_none_reader 事件：
+    /// 错 secret / 缺 secret 被拒，对 secret 才被处理。
+    async fn state_with_node_secret() -> AppState {
+        let mut state = crate::test_support::app_state().await;
+        state.zlm_client = Some(Arc::new(crate::zlm::ZlmClient::new(
+            "127.0.0.1",
+            9,
+            "configured-secret",
+        )));
+        state
+    }
+
+    fn none_reader_event(stream: &str) -> serde_json::Value {
+        serde_json::json!({
+            "hook_name": "on_stream_none_reader",
+            "schema": "rtp", "app": "rtp", "stream": stream,
+            "vhost": "__defaultVhost__", "mediaServerId": "primary",
+            "secret": {"present": false}
+        })
+    }
+
+    #[tokio::test]
+    async fn a_none_reader_event_with_the_wrong_secret_is_refused() {
+        let state = state_with_node_secret().await;
+        let event = none_reader_event("auth-wrong");
+        let response = handle_webhook_inner(&state, event, Some("secret=wrong")).await;
+        assert_ne!(
+            response.0["code"], 0,
+            "a wrong secret was processed: {}",
+            response.0
+        );
+    }
+
+    #[tokio::test]
+    async fn a_none_reader_event_without_a_secret_is_refused() {
+        let state = state_with_node_secret().await;
+        let event = none_reader_event("auth-missing");
+        let response = handle_webhook_inner(&state, event, None).await;
+        assert_ne!(
+            response.0["code"], 0,
+            "a missing secret was processed: {}",
+            response.0
+        );
+    }
+
+    #[tokio::test]
+    async fn a_none_reader_event_with_the_right_secret_is_processed() {
+        let state = state_with_node_secret().await;
+        let event = none_reader_event("auth-right");
+        let response = handle_webhook_inner(&state, event, Some("secret=configured-secret")).await;
+        assert_eq!(response.0["code"], 0, "{}", response.0);
+    }
+
+    /// 节点没配密钥（expected 为空）：维持向后兼容，放行。
+    #[tokio::test]
+    async fn events_pass_when_no_node_secret_is_configured() {
+        let state = crate::test_support::app_state().await;
+        let event = none_reader_event("auth-empty");
+        let response = handle_webhook_inner(&state, event, None).await;
+        assert_eq!(response.0["code"], 0, "{}", response.0);
     }
 }

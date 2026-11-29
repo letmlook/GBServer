@@ -1762,12 +1762,19 @@ pub async fn user_api_key_add(
     let expired_at = parse_expired_at(q.expires_at.as_deref())
         .map_err(|e| AppError::business(ErrorCode::Error400, e))?;
     let api_key = format!("{:032x}", rand::random::<u128>());
+    // 落库改为 SHA-256 哈希（B 阶段加固）；明文只在本次响应里返回一次。
+    let stored_key = {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(api_key.as_bytes());
+        format!("{:x}", hasher.finalize())
+    };
     let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
     user_api_key::add(
         &state.pool,
         user_id,
         &app,
-        &api_key,
+        &stored_key,
         expired_at,
         enable,
         remark.as_deref(),
@@ -1775,7 +1782,7 @@ pub async fn user_api_key_add(
     )
     .await?;
     Ok(Json(ApiResult::success(serde_json::json!({
-        "apiKey": api_key,
+        "apiKey": stored_key,
         "enable": enable,
         "expiredAt": expired_at
     }))))

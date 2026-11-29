@@ -13,6 +13,7 @@ pub mod front_end;
 pub mod health;
 pub mod jt1078;
 pub mod jt1078_extra;
+pub mod login_guard;
 pub mod metrics;
 pub mod parity_extras;
 pub mod platform;

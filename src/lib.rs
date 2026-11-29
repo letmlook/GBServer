@@ -635,10 +635,20 @@ pub async fn run(cfg: AppConfig) -> anyhow::Result<()> {
     }
     let pool = db::create_pool(&cfg).await?;
 
+    // B 阶段加固：安全配置检查。STRICT 模式下 rpc.secret 留空 → 拒绝启动
+    // （/api/rpc 是集群管理面）；非 STRICT 只告警。
+    let strict = crate::security::strict_mode();
+    crate::security::validate_security_config(&cfg, strict)?;
+
+    // B 阶段加固：存量明文 API Key 迁移为哈希存储（幂等；失败不拦启动，
+    // 只告警 —— 认证路径在迁移完成前仍按哈希查找，未迁移的明文行将失效）。
+    if let Err(e) = db::user_api_key::migrate_hash_stored_keys(&pool).await {
+        tracing::warn!("API Key 哈希迁移失败（未迁移的明文 Key 将无法认证）: {e}");
+    }
+
     // B47：管理员口令。配置了 GBSERVER__SECURITY__ADMIN_PASSWORD 就把种子 admin
     // 行换成它（与登录同一哈希口径）；STRICT 模式下库里还是默认口令且没配置时
     // 拒绝启动 —— 与上面的 JWT 弱密钥同一先例。必须在建表/播种之后跑。
-    let strict = crate::security::strict_mode();
     crate::security::apply_admin_password(&pool, cfg.security.admin_password.as_deref(), strict)
         .await?;
 
@@ -1360,7 +1370,12 @@ pub async fn run(cfg: AppConfig) -> anyhow::Result<()> {
     let addr = std::net::SocketAddr::from(([0, 0, 0, 0], port));
     tracing::info!("GBServer 启动: http://{}", addr);
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, app).await?;
+    // ConnectInfo：登录限流要按来源 IP 计数。
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await?;
     Ok(())
 }
 
