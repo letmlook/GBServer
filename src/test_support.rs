@@ -98,6 +98,7 @@ pub(crate) fn app_config() -> crate::config::AppConfig {
         cluster: ClusterAppConfig::default(),
         audit: AuditConfig::default(),
         rpc: RpcAppConfig::default(),
+        security: crate::config::SecurityConfig::default(),
     }
 }
 

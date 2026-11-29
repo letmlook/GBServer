@@ -34,6 +34,10 @@ pub struct AppConfig {
     /// 传输，两者可并存。node_id 缺省复用 cluster.node_id。
     #[serde(default)]
     pub rpc: RpcAppConfig,
+    /// 安全相关开关（B47）。`strict` 与 JWT 弱密钥检查共用
+    /// `GBSERVER__SECURITY__STRICT` 环境变量，不走配置文件。
+    #[serde(default)]
+    pub security: SecurityConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -449,8 +453,22 @@ pub fn load_config() -> Result<AppConfig> {
         if let Ok(rtc_ip) = std::env::var("GBSERVER_ZLM_PRIMARY_RTC_EXTERN_IP") {
             server.rtc_extern_ip = (!rtc_ip.is_empty()).then_some(rtc_ip);
         }
+        // B47：compose 必填的 ZLM 密钥（与发给 ZLM 容器的是同一个值）。
+        if let Ok(secret) = std::env::var("GBSERVER_ZLM_PRIMARY_SECRET") {
+            if !secret.is_empty() {
+                server.secret = secret;
+            }
+        }
     }
     Ok(cfg)
+}
+
+/// B47：管理员口令通过 `GBSERVER__SECURITY__ADMIN_PASSWORD` 注入（compose 必填），
+/// 启动时应用到种子 admin 行；STRICT 模式下库里还是默认口令且未配置时拒绝启动。
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct SecurityConfig {
+    #[serde(default)]
+    pub admin_password: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -605,4 +623,62 @@ impl Default for AuditConfig {
 
 fn default_true() -> bool {
     true
+}
+
+#[cfg(test)]
+mod b47_scalar_override_tests {
+    use super::*;
+
+    /// compose 的标量覆盖（不要用 `GBSERVER__ZLM__SERVERS__0__*`，那会把节点数组
+    /// 解析成 map）：注入的 ZLM 密钥要能覆盖到主节点上；没覆盖时保持仓库配置的值。
+    #[test]
+    fn scalar_override_applies_the_zlm_secret() {
+        std::env::remove_var("GBSERVER_ZLM_PRIMARY_SECRET");
+        let cfg = load_config().expect("load config");
+        let committed = cfg
+            .zlm
+            .as_ref()
+            .and_then(|zlm| zlm.servers.first())
+            .expect("the committed config has a primary node")
+            .secret
+            .clone();
+        std::env::set_var("GBSERVER_ZLM_PRIMARY_SECRET", "rotated-secret");
+        let cfg = load_config().expect("load config");
+        std::env::remove_var("GBSERVER_ZLM_PRIMARY_SECRET");
+        let server = cfg
+            .zlm
+            .as_ref()
+            .and_then(|zlm| zlm.servers.first())
+            .expect("the committed config has a primary node");
+        assert_eq!(
+            server.secret, "rotated-secret",
+            "the secret override was ignored"
+        );
+        // 覆盖是标量替换，不是永久污染：再读一次回到仓库值。
+        let cfg = load_config().expect("load config");
+        let server = cfg
+            .zlm
+            .as_ref()
+            .and_then(|zlm| zlm.servers.first())
+            .unwrap();
+        assert_eq!(server.secret, committed);
+    }
+
+    /// 提交进仓库的 ZLM 配置模板必须带收紧后的 API 白名单（B47：不再放开到所有
+    /// 内网段）。运行期 setServerConfig 改不动这个键（实测 changed:0 且 getServerConfig
+    /// 不回），所以它只能随挂载的 config.ini 生效 —— 这里守住文件本身。
+    #[test]
+    fn the_committed_zlm_config_tightens_the_api_allow_range() {
+        let ini = include_str!("../docker/zlm/config.ini");
+        let line = ini
+            .lines()
+            .find(|line| line.starts_with("allow_ip_range="))
+            .expect("config.ini declares allow_ip_range");
+        assert!(line.contains("127.0.0.1"), "{line}");
+        assert!(line.contains("172.16.0.0-172.31.255.255"), "{line}");
+        assert!(
+            !line.contains("192.168.0.0-192.168.255.255") && !line.contains("10.0.0.0"),
+            "the committed default must not open the whole intranet: {line}"
+        );
+    }
 }

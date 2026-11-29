@@ -621,9 +621,7 @@ pub async fn run(cfg: AppConfig) -> anyhow::Result<()> {
     match crate::security::validate_jwt_secret(&cfg.jwt.secret) {
         Ok(()) => tracing::info!("JWT secret OK (len={})", cfg.jwt.secret.len()),
         Err(e) => {
-            let strict = std::env::var("GBSERVER__SECURITY__STRICT")
-                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                .unwrap_or(false);
+            let strict = crate::security::strict_mode();
             if strict {
                 tracing::error!("❌ JWT secret validation failed (STRICT mode): {}", e);
                 tracing::error!("Generate a fresh secret with: openssl rand -hex 32");
@@ -636,6 +634,13 @@ pub async fn run(cfg: AppConfig) -> anyhow::Result<()> {
         }
     }
     let pool = db::create_pool(&cfg).await?;
+
+    // B47：管理员口令。配置了 GBSERVER__SECURITY__ADMIN_PASSWORD 就把种子 admin
+    // 行换成它（与登录同一哈希口径）；STRICT 模式下库里还是默认口令且没配置时
+    // 拒绝启动 —— 与上面的 JWT 弱密钥同一先例。必须在建表/播种之后跑。
+    let strict = crate::security::strict_mode();
+    crate::security::apply_admin_password(&pool, cfg.security.admin_password.as_deref(), strict)
+        .await?;
 
     // ── 系统日志采集落库（2026-09-12）────────────────────────────────────
     // tracing 事件由 `logging::CaptureLayer` 采集进内存队列，这里每秒批量落库。
@@ -1746,6 +1751,7 @@ mod tests {
             audit: crate::config::AuditConfig::default(),
             log: crate::config::LogConfig::default(),
             rpc: crate::config::RpcAppConfig::default(),
+            security: crate::config::SecurityConfig::default(),
         }
     }
 

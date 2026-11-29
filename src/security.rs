@@ -41,6 +41,80 @@ const WEAK_SECRETS: &[(&str, &str)] = &[
     ("0123456789abcdef", "a short hex placeholder"),
 ];
 
+/// 种子 admin 行的口令值（前端登录口径的 `md5("admin")`）。B47：部署必须
+/// 通过 `GBSERVER__SECURITY__ADMIN_PASSWORD` 换掉它；STRICT 模式下不换就拒绝启动。
+pub const DEFAULT_ADMIN_PASSWORD_MD5: &str = "21232f297a57a5a743894a0e4a801fc3";
+
+/// 存储的口令哈希是否还是默认的 admin 口令（兼容旧 MD5 行与已升级的 Argon2id 行：
+/// 登录成功会把种子行机会式升级，但口令本身没换 —— 一样算默认口令）。
+pub fn admin_password_is_default(stored: &str) -> bool {
+    if stored.eq_ignore_ascii_case(DEFAULT_ADMIN_PASSWORD_MD5) {
+        return true;
+    }
+    // 登录成功会把种子行机会式升级成 Argon2id；口令没换就不算换。
+    stored.starts_with("$argon2")
+        && crate::auth::verify_password(DEFAULT_ADMIN_PASSWORD_MD5, stored)
+}
+
+/// `GBSERVER__SECURITY__STRICT` 是否开启（与 JWT 弱密钥检查同一开关）。
+pub fn strict_mode() -> bool {
+    std::env::var("GBSERVER__SECURITY__STRICT")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
+/// 启动时对齐管理员口令（B47）：
+///
+/// * 配置了口令（`GBSERVER__SECURITY__ADMIN_PASSWORD`）→ 把种子 admin 行换成它
+///   （哈希口径与登录一致：Argon2id(md5(口令))）；已是同一个口令时不重写；
+/// * 没配置而库里还是默认口令 → STRICT 模式拒绝启动，否则告警。
+///
+/// 错误与日志都不回显口令本身。
+pub async fn apply_admin_password(
+    pool: &crate::db::Pool,
+    configured: Option<&str>,
+    strict: bool,
+) -> anyhow::Result<()> {
+    let Some(user) = crate::db::find_by_username(pool, "admin").await? else {
+        // 没有管理员账号就没有可登录的面，谈不上默认口令；如实记录即可。
+        tracing::warn!("gb_user 里没有 admin 行，跳过管理员口令检查");
+        return Ok(());
+    };
+    let stored = user.password.clone().unwrap_or_default();
+
+    match configured {
+        Some(password) => {
+            let secret = crate::auth::password_secret(password);
+            // 已是同一口令（重写的哈希带随机盐，重启时没必要动它）。
+            if !admin_password_is_default(&stored) && crate::auth::verify_password(&secret, &stored)
+            {
+                tracing::info!("管理员口令与 GBSERVER__SECURITY__ADMIN_PASSWORD 一致，无需更新");
+                return Ok(());
+            }
+            let hash = crate::auth::hash_password(&secret)
+                .map_err(|e| anyhow::anyhow!("生成管理员口令哈希失败: {e}"))?;
+            crate::db::change_password(pool, user.id, &hash).await?;
+            tracing::info!("已按 GBSERVER__SECURITY__ADMIN_PASSWORD 更新 admin 的口令");
+            Ok(())
+        }
+        None => {
+            if admin_password_is_default(&stored) {
+                if strict {
+                    return Err(anyhow::anyhow!(
+                        "管理员仍是默认口令，STRICT 模式拒绝启动 —— 用环境变量 \
+                         GBSERVER__SECURITY__ADMIN_PASSWORD 设置初始口令后重试"
+                    ));
+                }
+                tracing::warn!(
+                    "管理员仍是默认口令（admin/admin）。生产部署请设置 \
+                     GBSERVER__SECURITY__ADMIN_PASSWORD，或登录后立即修改"
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
 /// Returns Ok(()) if `secret` is acceptable for a production JWT signing key.
 /// Returns Err with a human-readable reason otherwise.
 pub fn validate_jwt_secret(secret: &str) -> Result<(), String> {
@@ -283,6 +357,116 @@ mod tests {
     #[test]
     fn test_min_jwt_secret_len_is_32() {
         assert_eq!(MIN_JWT_SECRET_LEN, 32);
+    }
+
+    // ── B47：管理员口令 ────────────────────────────────────────────────────
+
+    /// 默认口令的两种存储形态都要认出来：种子行是旧 MD5，登录过一次后会
+    /// 被机会式升级成 Argon2id —— 口令没换就不算换。
+    #[test]
+    fn the_default_admin_password_is_recognised_in_both_storage_forms() {
+        assert!(admin_password_is_default(DEFAULT_ADMIN_PASSWORD_MD5));
+        assert!(admin_password_is_default(
+            DEFAULT_ADMIN_PASSWORD_MD5.to_uppercase().as_str()
+        ));
+        let upgraded = crate::auth::hash_password(DEFAULT_ADMIN_PASSWORD_MD5).unwrap();
+        assert!(crate::auth::is_argon2_hash(&upgraded));
+        assert!(admin_password_is_default(&upgraded));
+        // 真正换过的口令不算默认。
+        let changed =
+            crate::auth::hash_password(&crate::auth::password_secret("s3cret-days")).unwrap();
+        assert!(!admin_password_is_default(&changed));
+        assert!(!admin_password_is_default(""));
+        assert!(!admin_password_is_default("not-a-hash"));
+    }
+
+    /// 配置了 `GBSERVER__SECURITY__ADMIN_PASSWORD`：种子的 admin 行被换成该口令，
+    /// 且与登录完全同一口径 —— 前端送 `md5(口令)` 要能过，脚本送明文也要能过。
+    #[tokio::test]
+    async fn a_configured_admin_password_replaces_the_seed_password() {
+        let pool = crate::test_support::sqlite_pool_with_schema().await;
+        apply_admin_password(&pool, Some("s3cret-days"), false)
+            .await
+            .expect("apply admin password");
+        let user = crate::db::find_by_username(&pool, "admin")
+            .await
+            .unwrap()
+            .expect("seed admin row");
+        let stored = user.password.expect("password set");
+        assert!(
+            crate::auth::is_argon2_hash(&stored),
+            "seed MD5 row was left in place: {stored}"
+        );
+        assert!(!admin_password_is_default(&stored));
+        assert!(crate::auth::verify_password_flexible(
+            crate::auth::password_secret("s3cret-days").as_str(),
+            &stored
+        ));
+        assert!(crate::auth::verify_password_flexible(
+            "s3cret-days",
+            &stored
+        ));
+        assert!(!crate::auth::verify_password_flexible("admin", &stored));
+    }
+
+    /// 重启时口令已是配置的那个：不再重写（哈希带随机盐，重写会让审计里
+    /// 每次重启都多一条无意义的改密）。
+    #[tokio::test]
+    async fn applying_the_configured_password_again_changes_nothing() {
+        let pool = crate::test_support::sqlite_pool_with_schema().await;
+        apply_admin_password(&pool, Some("s3cret-days"), false)
+            .await
+            .unwrap();
+        let before = crate::db::find_by_username(&pool, "admin")
+            .await
+            .unwrap()
+            .unwrap()
+            .password;
+        apply_admin_password(&pool, Some("s3cret-days"), false)
+            .await
+            .unwrap();
+        let after = crate::db::find_by_username(&pool, "admin")
+            .await
+            .unwrap()
+            .unwrap()
+            .password;
+        assert_eq!(before, after, "the hash was rewritten on a no-op restart");
+    }
+
+    /// STRICT 模式 + 默认口令 + 没配置：拒绝启动，并指明要设哪个变量。
+    #[tokio::test]
+    async fn strict_mode_refuses_the_default_admin_password() {
+        let pool = crate::test_support::sqlite_pool_with_schema().await;
+        let error = apply_admin_password(&pool, None, true)
+            .await
+            .expect_err("STRICT mode must refuse the default admin password");
+        assert!(
+            error
+                .to_string()
+                .contains("GBSERVER__SECURITY__ADMIN_PASSWORD"),
+            "{error}"
+        );
+    }
+
+    /// STRICT 模式 + 口令已换过：正常通过。
+    #[tokio::test]
+    async fn strict_mode_accepts_a_changed_admin_password() {
+        let pool = crate::test_support::sqlite_pool_with_schema().await;
+        apply_admin_password(&pool, Some("s3cret-days"), true)
+            .await
+            .expect("apply before the strict check");
+        apply_admin_password(&pool, None, true)
+            .await
+            .expect("STRICT mode passes once the password was changed");
+    }
+
+    /// 非 STRICT 模式 + 默认口令 + 没配置：只告警，不拦启动（本地 `cargo run` 的路径）。
+    #[tokio::test]
+    async fn without_strict_mode_the_default_password_is_only_a_warning() {
+        let pool = crate::test_support::sqlite_pool_with_schema().await;
+        apply_admin_password(&pool, None, false)
+            .await
+            .expect("non-STRICT mode must not fail");
     }
 
     /// F3: redact_sensitive 对 query-string 形式也生效

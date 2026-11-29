@@ -46,6 +46,9 @@ services:
       GBSERVER__JWT__SECRET: ${GBSERVER_JWT_SECRET:?Set GBSERVER_JWT_SECRET to a random >=32-char string (openssl rand -hex 32)}
       # 弱密钥 / 默认密钥 → 启动即失败（容器化即生产路径）
       GBSERVER__SECURITY__STRICT: "1"
+      # 管理员初始口令与 ZLM 密钥（B47）：口径与 docker-compose.yml 相同。
+      GBSERVER__SECURITY__ADMIN_PASSWORD: ${GBSERVER_ADMIN_PASSWORD:?Set GBSERVER_ADMIN_PASSWORD to the initial admin password (then change it after first login)}
+      GBSERVER_ZLM_PRIMARY_SECRET: ${GBSERVER_ZLM_SECRET:?Set GBSERVER_ZLM_SECRET to a fresh secret (openssl rand -hex 24)}
       GBSERVER__SIP__PASSWORD: ${GBSERVER_SIP_PASSWORD:-admin123}
       # ZLM 在桥接网络中，但媒体 URL 和 ICE 候选必须指向浏览器可达的宿主地址。
       GBSERVER_ZLM_PRIMARY_IP: ${GBSERVER_ZLM_IP:-${GBSERVER_SIP_ADVERTISE_IP}}
@@ -62,6 +65,14 @@ services:
     container_name: gbserver-zlm-sqlite
     environment:
       TZ: ${GBSERVER_TZ:-Asia/Shanghai}
+      ZLM_API_SECRET: ${GBSERVER_ZLM_SECRET:?Set GBSERVER_ZLM_SECRET to a fresh secret (openssl rand -hex 24)}
+    command:
+      - /bin/sh
+      - -c
+      - |
+        sed "s/^secret=.*/secret=$${ZLM_API_SECRET}/" /opt/media/conf/config.template.ini \
+          > /opt/media/conf/config.ini
+        exec ./MediaServer -s default.pem -c /opt/media/conf/config.ini -l 1
     ports:
       - "8080:8080"
       - "8443:8443"
@@ -72,7 +83,7 @@ services:
       - "9000:9000/udp"
       - "30000-30100:30000-30100/udp"
     volumes:
-      - ./docker/zlm/config.ini:/opt/media/conf/config.ini:ro
+      - ./docker/zlm/config.ini:/opt/media/conf/config.template.ini:ro
       - zlmrecord:/opt/media/bin/www/record
       - zlmsnap:/opt/media/bin/www/snap
     networks: [gbservernet]

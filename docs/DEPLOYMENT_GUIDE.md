@@ -224,6 +224,51 @@ GBSERVER_SIP_ADVERTISE_IP=<host-ip-reachable-by-devices>
 `src/security.rs::COMMITTED_DEMO_JWT_SECRET` 相同，会被 `validate_jwt_secret`
 判为弱密钥并在启动日志里告警）。**生产必须显式设置 `GBSERVER_JWT_SECRET`。**
 
+### 1.9.1 凭据与管理面（B47，2026-11-28）
+
+Compose 里还有两个**必填**变量，缺了同样拒绝启动：
+
+| 变量 | 作用 | 生成方式 |
+|---|---|---|
+| `GBSERVER_ADMIN_PASSWORD` | 管理员初始口令。首次启动把种子 `admin/admin` 换成它（哈希口径与登录一致）；**登录后请再改一次** —— 该值会留在 `.env` 里 | `openssl rand -base64 18` |
+| `GBSERVER_ZLM_SECRET` | ZLM HTTP API 的密钥，同一个值注入后端节点配置（标量覆盖 `GBSERVER_ZLM_PRIMARY_SECRET`）与 ZLM 容器 | `openssl rand -hex 24` |
+
+背景：此前两侧用的都是随仓库提交的公开值 —— 管理面是 `admin/admin`，ZLM API 密钥就在
+`docker/zlm/config.ini` 里，任何拿到仓库的人都能伪造管理员 token 或调用 ZLM 管理接口
+（改配置、关流、读摄像头列表）。容器化就是生产路径，所以这两个变量与
+`GBSERVER_SIP_ADVERTISE_IP`、`GBSERVER_JWT_SECRET` 同一口径：**没设就拒绝启动**。
+
+非 Compose 部署（裸机 systemd 等）没有 compose 帮你注入，等价做法：
+
+```bash
+# 1) 管理员口令：环境变量（启动时应用；STRICT 模式下默认口令拒启）
+export GBSERVER__SECURITY__ADMIN_PASSWORD='<initial-admin-password>'
+#    本地开发不想设：别开 GBSERVER__SECURITY__STRICT，启动只告警；
+#    或登录后立即在界面里改密（机会式升级为 Argon2id）。
+
+# 2) ZLM 密钥：两侧改成同一个新值
+#    docker/zlm/config.ini 的 [api] secret=
+#    config/application.toml 的 [[zlm.servers]] secret=
+#    （或只给后端设 GBSERVER_ZLM_PRIMARY_SECRET，ZLM 侧改文件后重启容器）
+```
+
+STRICT 模式（compose 默认开启 `GBSERVER__SECURITY__STRICT=1`）下的启动检查：
+
+* JWT 弱密钥 → 拒启（既有行为）；
+* **管理员仍是默认口令且未设置 `GBSERVER__SECURITY__ADMIN_PASSWORD` → 拒启**（2026-11-28 起）。
+
+重启时口令与配置一致则不做任何写库（哈希带随机盐，重写只会制造无意义的改密记录）。
+
+**ZLM API 来源白名单**（`allow_ip_range`）：仓库 `docker/zlm/config.ini` 的默认值已从
+「放行全部内网段」收紧为「回环 + Docker 网桥段（172.16–31）」。compose 部署下后端经网桥
+访问 ZLM，正好落在名单内。**实测本 ZLM 版本不接受运行期 `setServerConfig` 改这个键**
+（`changed:0`、`getServerConfig` 不回读），所以它只能改文件 —— 后端到 ZLM 走其它网段时
+（例如 ZLM 独立主机），直接编辑挂载的 `config.ini` 把该网段加进 `allow_ip_range` 再
+`docker compose restart zlm`；**加错了会把后端自己的 API 访问一起挡掉**，先用
+`curl 'http://<zlm>/index/api/listRtpServer?secret=<新密钥>'` 从**后端所在主机**验证。
+媒体端点（FLV/HLS/WebRTC 拉流）不受该名单影响（实测：被拒来源访问 `/rtp/*.live.flv`
+得到的是 404 流不存在，不是 ACL 拒绝），浏览器拉流不因此中断。
+
 ### 1.10 内网代码镜像（Gitea）
 
 本仓库在内网 allstack 部署机（`192.168.3.87`）的 Gitea 上有一份**私有镜像**：
