@@ -419,6 +419,110 @@ mod command_state_tests {
         assert!(message.contains("CSeq: 2 BYE"), "{message}");
     }
 
+    /// 重建的对话：给一次没发出去的 BYE 预留的序号已经落库，重试的 BYE 用更大的序号，
+    /// 设备见过（或可能见过）的序号不会被再用一次。进程在预留之后、发送之前被终止是
+    /// 同一个局面，重启后的第一个请求同样越过它（见 playback_recovery 的重启用例）。
+    #[tokio::test]
+    async fn a_recovered_dialog_never_reuses_a_cseq_reserved_for_a_request_that_did_not_leave() {
+        use crate::db::playback_recovery as journal;
+        use crate::sip::gb28181::invite_session::{InviteSession, InviteSessionStatus, StreamType};
+        let (state, _, stream) = state_with_session().await;
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        // 还没有 UDP socket：什么 BYE 都发不出去。
+        let sip = Arc::new(crate::sip::SipServer::new(
+            crate::config::SipConfig::default(),
+            state.pool.clone(),
+            None,
+        ));
+        let lease = sip.test_playback_lease("device", "channel").unwrap();
+        let mut saved = journal_record(&stream, "reserved-call", "active");
+        saved.ssrc = lease.ssrc().to_owned();
+        saved.last_cseq = 1;
+        saved.peer_addr = peer.local_addr().unwrap().to_string();
+        journal::insert(&state.pool, &saved).await.unwrap();
+        journal::insert_observed_route(
+            &state.pool,
+            &journal::ObservedRoute {
+                stream_id: stream.clone(),
+                peer_addr: saved.peer_addr.clone(),
+                transport: "udp".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let mut invite = InviteSession::new(
+            "reserved-call",
+            "device",
+            "channel",
+            StreamType::Playback,
+            peer.local_addr().unwrap(),
+        );
+        invite.status = InviteSessionStatus::Active;
+        // 重启后按日志重建的对话：它的序号基准只存在于日志里。
+        invite.recovered = true;
+        invite.set_local_dialog("secret-local-tag", 1);
+        invite.set_remote_tag("secret-remote-tag");
+        invite.set_zlm_stream(&stream, "rtp");
+        invite.ssrc = Some(lease.ssrc().to_owned());
+        sip.invite_session_manager()
+            .create_owned(invite, lease)
+            .await;
+
+        // 预留了序号 2 并落库，报文却没有离开平台；对话留着等重试。
+        assert!(sip
+            .send_session_bye_by_call_id("reserved-call")
+            .await
+            .is_err());
+        assert_eq!(
+            journal::get(&state.pool, &stream)
+                .await
+                .unwrap()
+                .unwrap()
+                .last_cseq,
+            2
+        );
+        assert_eq!(
+            sip.invite_session_manager()
+                .get("reserved-call")
+                .await
+                .unwrap()
+                .invite_cseq,
+            2
+        );
+        let mut buf = [0u8; 2048];
+        assert!(tokio::time::timeout(
+            std::time::Duration::from_millis(150),
+            peer.recv_from(&mut buf)
+        )
+        .await
+        .is_err());
+
+        // 重试的 BYE 从 3 起码。
+        sip.set_test_udp_socket(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap())
+            .await;
+        sip.send_session_bye_by_call_id("reserved-call")
+            .await
+            .unwrap();
+        let (n, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), peer.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+        let message = std::str::from_utf8(&buf[..n]).unwrap();
+        assert!(
+            message.starts_with("BYE ") && message.contains("CSeq: 3 BYE"),
+            "{message}"
+        );
+        // 对话结束，日志行随之删除（终结回调是异步落库的，等它一下）。
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while journal::get(&state.pool, &stream).await.unwrap().is_some() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the journal row outlived its ended dialog");
+    }
+
     #[tokio::test]
     async fn recovery_endpoints_require_admin_and_list_pending_only() {
         let (state, manager, stream) = state_with_session().await;

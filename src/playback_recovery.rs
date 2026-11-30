@@ -31,6 +31,46 @@ const RESTORED_CSEQ_MARGIN: u32 = 64;
 /// 正在起流的回放（从写日志行到请求结束）。这些行归各自的请求管，恢复循环不碰。
 static STARTING: std::sync::OnceLock<dashmap::DashMap<String, ()>> = std::sync::OnceLock::new();
 
+/// 正在收尾的回放，每条流一把锁：管理员的两次重试、重试与恢复循环不能同时处理同一行。
+static SETTLING: std::sync::OnceLock<dashmap::DashMap<String, Arc<tokio::sync::Mutex<()>>>> =
+    std::sync::OnceLock::new();
+
+/// 排到这条回放的收尾权；持有期间别的收尾尝试（管理员的另一次重试、恢复循环）排队等着。
+struct RecoveryTurn<'a> {
+    stream_id: &'a str,
+    held: Option<Arc<tokio::sync::Mutex<()>>>,
+    _locked: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Drop for RecoveryTurn<'_> {
+    fn drop(&mut self) {
+        let held = self.held.take();
+        drop(self._locked.take());
+        if let Some(held) = held {
+            // 没有别人拿着这把锁（也没人在等）就把它从表里拿掉：表不随收尾过的回放增长。
+            SETTLING
+                .get_or_init(dashmap::DashMap::new)
+                .remove_if(self.stream_id, |_, current| {
+                    Arc::ptr_eq(current, &held) && Arc::strong_count(current) == 2
+                });
+        }
+    }
+}
+
+async fn recovery_turn(stream_id: &str) -> RecoveryTurn<'_> {
+    let held = SETTLING
+        .get_or_init(dashmap::DashMap::new)
+        .entry(stream_id.to_string())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone();
+    let locked = held.clone().lock_owned().await;
+    RecoveryTurn {
+        stream_id,
+        held: Some(held),
+        _locked: Some(locked),
+    }
+}
+
 /// 标记一条正在起流的回放；守卫释放时自动撤销标记。
 pub(crate) struct StartingGuard(String);
 
@@ -132,12 +172,27 @@ pub(crate) async fn recover_once(state: &AppState) -> sqlx::Result<usize> {
 /// `manual` 为管理员显式重试：不受单节点模式限制，也用于还没过起流宽限的行。
 /// 本地清理没有向媒体节点确认成功之前不发 BYE —— BYE 一旦发出会话就结束了，
 /// 日志行随之删除，没关掉的收流端口就再也没有记录可循。
+///
+/// 同一行同一时刻只处理一次：同时到达的重试按流排队，排到时日志行已经不在了的那一次
+/// 直接按「已收尾」返回，不会重建第二个对话、也不会把一次成功的收尾报成失败。
 pub(crate) async fn recover_record(
     state: &AppState,
     sip: &Arc<SipServer>,
-    record: &RecoveryRecord,
+    listed: &RecoveryRecord,
     manual: bool,
 ) -> Result<RecoveryOutcome, String> {
+    let _turn = recovery_turn(&listed.stream_id).await;
+    // 排到自己之前，同时进行的另一次尝试可能已经把这一行收掉了；没收掉就以行里此刻的
+    // 状态为准，不用调用方早先读到的那份。
+    let Some(record) = crate::db::playback_recovery::get(&state.pool, &listed.stream_id)
+        .await
+        .map_err(|error| format!("读取回放恢复日志失败：{error}"))?
+    else {
+        return Ok(RecoveryOutcome::Cleaned {
+            device_notified: true,
+        });
+    };
+    let record = &record;
     let single_node = sip.is_single_node_mode();
     if !single_node && !manual {
         return Ok(RecoveryOutcome::Pending {
@@ -236,9 +291,10 @@ async fn restore_dialog(
     if route_blocker(state, sip, record).await.is_some() {
         return Ok(None);
     }
-    let route = crate::db::playback_recovery::get_observed_route(&state.pool, &record.stream_id)
-        .await
-        .map_err(|error| format!("读取回放信令路由失败：{error}"))?
+    // 与 route_blocker 同一套解析：升级前写入的行没有记录路由，设备此刻登记在日志里的
+    // 地址上时用的是登记地址（见 observed_route），这里直接读路由表会让这种行永远收不了尾。
+    let route = observed_route(state, sip, record)
+        .await?
         .ok_or_else(|| NO_ROUTE_REASON.to_string())?;
     let peer: SocketAddr = route
         .peer_addr
@@ -886,5 +942,347 @@ mod tests {
     #[tokio::test]
     async fn an_administrator_retry_also_recovers_in_multi_node_mode() {
         assert_administrator_retry_recovers(false).await;
+    }
+
+    /// 恢复列表的第一行，并确认列表恰好一行。
+    async fn listed_row(state: &AppState) -> serde_json::Value {
+        let listed = crate::handlers::playback::playback_recovery_list(
+            axum::extract::State(state.clone()),
+            admin_headers(state),
+            axum::extract::Query(crate::handlers::playback::RecoveryListQuery::default()),
+        )
+        .await
+        .unwrap()
+        .0
+        .data
+        .unwrap();
+        assert_eq!(listed["total"], 1, "{listed}");
+        listed["items"][0].clone()
+    }
+
+    /// 收下设备在短时间内收到的全部报文。
+    async fn drain(socket: &tokio::net::UdpSocket) -> Vec<String> {
+        let mut received = Vec::new();
+        loop {
+            let mut buf = [0u8; 4096];
+            match tokio::time::timeout(Duration::from_millis(300), socket.recv_from(&mut buf)).await
+            {
+                Ok(Ok((n, _))) => {
+                    received.push(std::str::from_utf8(&buf[..n]).unwrap().to_string())
+                }
+                _ => return received,
+            }
+        }
+    }
+
+    /// 进程在写完日志行之后、发出 INVITE 之前被终止：没有对话可结束，也没有端口可关。
+    /// 重启后这样的行照常列出来（分页也照常），收尾后删行，并把启动时为它隔离的 SSRC 放回去。
+    #[tokio::test]
+    async fn a_row_left_before_the_invite_was_sent_is_listed_then_removed_and_frees_its_ssrc() {
+        use crate::db::playback_recovery as journal;
+        const UNSTARTED: &str = "playback_dev_ch_unstarted";
+        const UNSTARTED_LATER: &str = "playback_dev_ch_unstarted_later";
+        let pool = crate::test_support::sqlite_pool_with_schema().await;
+        let zlm = fake_zlm(None, vec![]).await;
+        let device = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        journal::ensure_table(&pool).await.unwrap();
+        for (stream, ssrc) in [(UNSTARTED, "1200000001"), (UNSTARTED_LATER, "1200000002")] {
+            let mut unstarted = record("inviting");
+            unstarted.stream_id = stream.into();
+            unstarted.call_id = format!("playback_dev_{stream}");
+            unstarted.ssrc = ssrc.into();
+            unstarted.remote_tag = None;
+            unstarted.media_port = None;
+            journal::insert(&pool, &unstarted).await.unwrap();
+        }
+        let state = restarted(pool.clone(), Some(Arc::new(zlm.client.clone())), true).await;
+        let sip = state.sip_server.clone().unwrap();
+        // 启动时两行占着的编号都已隔离，新回放拿不到。
+        assert!(sip.ssrc_manager().get("1200000001").is_some());
+        assert!(sip.ssrc_manager().get("1200000002").is_some());
+
+        let page = crate::handlers::playback::playback_recovery_list(
+            axum::extract::State(state.clone()),
+            admin_headers(&state),
+            axum::extract::Query(crate::handlers::playback::RecoveryListQuery {
+                offset: Some(1),
+                limit: Some(1),
+            }),
+        )
+        .await
+        .unwrap()
+        .0
+        .data
+        .unwrap();
+        assert_eq!(page["total"], 2, "{page}");
+        assert_eq!(page["items"].as_array().unwrap().len(), 1, "{page}");
+        assert_eq!(page["items"][0]["streamId"], UNSTARTED_LATER);
+        assert_eq!(page["items"][0]["status"], "recovery_required");
+        assert_eq!(page["items"][0]["deviceResult"], "unconfirmed");
+        assert_eq!(page["items"][0]["retryable"], true);
+        assert_eq!(
+            page["items"][0]["retryReason"],
+            "对话未建立，等待确认收流端口已关闭"
+        );
+
+        assert_eq!(recover_once(&state).await.unwrap(), 2);
+        // 设备那一侧没有对话，不通知；端口本来就没开，但仍向节点确认过，每行一次。
+        assert!(drain(&device).await.is_empty());
+        assert_eq!(zlm.closed.load(Ordering::SeqCst), 2);
+        assert!(zlm.client.list_rtp_servers().await.unwrap().is_empty());
+        for stream in [UNSTARTED, UNSTARTED_LATER] {
+            assert!(
+                journal::get(&pool, stream).await.unwrap().is_none(),
+                "{stream}"
+            );
+        }
+        assert!(
+            sip.ssrc_manager().get("1200000001").is_none()
+                && sip.ssrc_manager().get("1200000002").is_none(),
+            "the SSRCs quarantined for the removed rows were not released"
+        );
+        let listed = crate::handlers::playback::playback_recovery_list(
+            axum::extract::State(state.clone()),
+            admin_headers(&state),
+            axum::extract::Query(crate::handlers::playback::RecoveryListQuery::default()),
+        )
+        .await
+        .unwrap()
+        .0
+        .data
+        .unwrap();
+        assert_eq!(listed["total"], 0, "{listed}");
+    }
+
+    /// 重启后设备换了一个地址重新注册：对话内的 BYE 发往设备此刻登记的地址（旧路由多半
+    /// 已随 NAT 映射失效），不发往日志里记下的那个；列表如实标出路由与登记对不上，
+    /// 但 UDP 对话不需要设备回到原地址就能重试。
+    #[tokio::test]
+    async fn a_restored_dialog_is_byed_where_the_device_registered_after_the_restart() {
+        use crate::db::playback_recovery as journal;
+        use crate::sip::gb28181::register_nonce::RegistrationIngress;
+        const MOVED: &str = "playback_dev_ch_moved";
+        let pool = crate::test_support::sqlite_pool_with_schema().await;
+        let zlm = fake_zlm(None, vec![MOVED.into()]).await;
+        let old = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let current = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        journal_interrupted_playback(&pool, old.local_addr().unwrap(), "udp", MOVED).await;
+        let state = restarted(pool.clone(), Some(Arc::new(zlm.client.clone())), true).await;
+        let sip = state.sip_server.clone().unwrap();
+        sip.device_manager()
+            .register_authenticated(
+                "dev",
+                current.local_addr().unwrap(),
+                60,
+                RegistrationIngress::Udp,
+            )
+            .await;
+
+        let item = listed_row(&state).await;
+        assert_eq!(item["streamId"], MOVED);
+        assert_eq!(item["signalingRoute"], "unverified");
+        assert_eq!(item["retryable"], true);
+        assert_eq!(item["retryReason"], "等待媒体节点可达以清理收流端口");
+
+        assert_eq!(recover_once(&state).await.unwrap(), 1);
+        let mut buf = [0u8; 4096];
+        let message = receive(&mut buf, &current).await;
+        assert!(message.starts_with("BYE "), "{message}");
+        assert!(message.contains("Call-ID: playback_dev_"), "{message}");
+        assert!(message.contains(";tag=local-tag") && message.contains(";tag=remote-tag"));
+        assert_eq!(commanded_cseq(&message), 70, "{message}");
+        assert_no_request(&old).await;
+        assert!(zlm.client.list_rtp_servers().await.unwrap().is_empty());
+        assert!(journal::get(&pool, MOVED).await.unwrap().is_none());
+    }
+
+    /// 升级前写入的行没有记录对话实际使用的路由：只有设备在本进程从日志里的地址重新
+    /// 注册，才知道 BYE 往哪儿发。地址对不上就留在列表里说明原因，什么都不发。
+    #[tokio::test]
+    async fn a_legacy_row_without_a_route_waits_for_the_device_at_its_recorded_address() {
+        use crate::db::playback_recovery as journal;
+        use crate::sip::gb28181::register_nonce::RegistrationIngress;
+        const LEGACY: &str = "playback_dev_ch_legacy";
+        let pool = crate::test_support::sqlite_pool_with_schema().await;
+        let zlm = fake_zlm(None, vec![LEGACY.into()]).await;
+        let recorded = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let elsewhere = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        journal::ensure_table(&pool).await.unwrap();
+        let mut legacy = record("active");
+        legacy.stream_id = LEGACY.into();
+        legacy.call_id = format!("playback_dev_{LEGACY}");
+        legacy.ssrc = SSRC.into();
+        legacy.peer_addr = recorded.local_addr().unwrap().to_string();
+        legacy.transport = "unknown".into();
+        legacy.media_port = Some(30000);
+        journal::insert(&pool, &legacy).await.unwrap();
+        let state = restarted(pool.clone(), Some(Arc::new(zlm.client.clone())), true).await;
+        let sip = state.sip_server.clone().unwrap();
+
+        // 设备还没在本进程注册。
+        assert_eq!(recover_once(&state).await.unwrap(), 0);
+        let item = listed_row(&state).await;
+        assert_eq!(item["retryable"], false);
+        assert_eq!(
+            item["retryReason"],
+            "未记录设备的实际信令地址，无法通知设备"
+        );
+        assert!(drain(&recorded).await.is_empty());
+        assert!(drain(&elsewhere).await.is_empty());
+
+        // 设备从别的地址注册：仍与日志里的地址对不上。
+        sip.device_manager()
+            .register_authenticated(
+                "dev",
+                elsewhere.local_addr().unwrap(),
+                60,
+                RegistrationIngress::Udp,
+            )
+            .await;
+        assert_eq!(recover_once(&state).await.unwrap(), 0);
+        assert_eq!(
+            listed_row(&state).await["retryReason"],
+            "未记录设备的实际信令地址，无法通知设备"
+        );
+        assert!(drain(&recorded).await.is_empty());
+        assert!(drain(&elsewhere).await.is_empty());
+
+        // 设备回到日志里的地址注册：按它登记的传输方式通知，日志行随之删除。
+        sip.device_manager()
+            .register_authenticated(
+                "dev",
+                recorded.local_addr().unwrap(),
+                60,
+                RegistrationIngress::Udp,
+            )
+            .await;
+        assert_eq!(listed_row(&state).await["retryable"], true);
+        assert_eq!(recover_once(&state).await.unwrap(), 1);
+        let mut buf = [0u8; 4096];
+        let message = receive(&mut buf, &recorded).await;
+        assert!(message.starts_with("BYE "), "{message}");
+        // 这一行记录的最大序号是 1：留出 64 的余量，下一个请求是 66。
+        assert_eq!(commanded_cseq(&message), 66, "{message}");
+        assert!(drain(&elsewhere).await.is_empty());
+        assert!(journal::get(&pool, LEGACY).await.unwrap().is_none());
+    }
+
+    /// 重试没能收尾时，错误里说明是哪个节点的哪个接口没成，但不带 ZLM 密钥和对话标识；
+    /// 日志行保留，设备不被打扰。
+    #[tokio::test]
+    async fn a_retry_that_cannot_reach_the_media_node_says_so_without_credentials() {
+        use crate::db::playback_recovery as journal;
+        const DARK: &str = "playback_dev_ch_dark_node";
+        // 先占住端口再放掉，得到一个此刻没有服务在监听的端口。
+        let holder = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = holder.local_addr().unwrap().port();
+        drop(holder);
+        let pool = crate::test_support::sqlite_pool_with_schema().await;
+        let device = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        journal_interrupted_playback(&pool, device.local_addr().unwrap(), "udp", DARK).await;
+        let state = restarted(
+            pool.clone(),
+            Some(Arc::new(crate::zlm::ZlmClient::new(
+                "127.0.0.1",
+                port,
+                "zlm-secret-marker",
+            ))),
+            true,
+        )
+        .await;
+
+        let result = crate::handlers::playback::playback_recovery_retry(
+            axum::extract::State(state.clone()),
+            admin_headers(&state),
+            axum::extract::Path(DARK.to_string()),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_ne!(result.code, 0, "{result:?}");
+        assert!(result.data.is_none(), "{result:?}");
+        let message = result.msg.as_str();
+        assert!(
+            message.contains(&format!("关闭收流端口失败（节点 127.0.0.1:{port}）")),
+            "{message}"
+        );
+        assert!(message.contains("closeRtpServer"), "{message}");
+        assert!(!message.contains("zlm-secret-marker"), "{message}");
+        assert!(
+            !message.to_ascii_lowercase().contains("secret"),
+            "{message}"
+        );
+        assert!(
+            !message.contains("local-tag") && !message.contains("remote-tag"),
+            "{message}"
+        );
+
+        // 自动恢复这一轮同样不删行、不通知设备。
+        assert_eq!(recover_once(&state).await.unwrap(), 0);
+        assert!(journal::get(&pool, DARK).await.unwrap().is_some());
+        assert!(drain(&device).await.is_empty());
+    }
+
+    /// 两个管理员同时重试同一条日志：都能收尾，不会留下第二个对话、没放回的 SSRC 或
+    /// 删不掉的日志行；设备收到的每条 BYE 都在原对话里、序号都越过日志里的最大值。
+    #[tokio::test]
+    async fn simultaneous_retries_of_one_persisted_dialog_settle_it_once() {
+        use crate::db::playback_recovery as journal;
+        const RACED: &str = "playback_dev_ch_raced";
+        let pool = crate::test_support::sqlite_pool_with_schema().await;
+        let zlm = fake_zlm(None, vec![RACED.into()]).await;
+        let device = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        journal_interrupted_playback(&pool, device.local_addr().unwrap(), "udp", RACED).await;
+        let state = restarted(pool.clone(), Some(Arc::new(zlm.client.clone())), true).await;
+        let sip = state.sip_server.clone().unwrap();
+
+        let retry = || async {
+            crate::handlers::playback::playback_recovery_retry(
+                axum::extract::State(state.clone()),
+                admin_headers(&state),
+                axum::extract::Path(RACED.to_string()),
+            )
+            .await
+            .unwrap()
+            .0
+        };
+        let (first, second) = tokio::join!(retry(), retry());
+        assert_eq!(first.code, 0, "{first:?}");
+        assert_eq!(second.code, 0, "{second:?}");
+        for result in [&first, &second] {
+            assert_eq!(result.data.as_ref().unwrap()["deviceResult"], "unconfirmed");
+        }
+
+        // 两次重试排队执行：第二次发现日志行已经没了，设备只收到一条 BYE。
+        let byes = drain(&device).await;
+        assert_eq!(byes.len(), 1, "{byes:?}");
+        for message in &byes {
+            assert!(message.starts_with("BYE "), "{message}");
+            assert!(
+                message.contains(&format!("Call-ID: playback_dev_{RACED}")),
+                "{message}"
+            );
+            assert!(message.contains(";tag=local-tag") && message.contains(";tag=remote-tag"));
+            assert!(commanded_cseq(message) > 5, "{message}");
+        }
+        assert!(zlm.client.list_rtp_servers().await.unwrap().is_empty());
+        assert!(journal::get(&pool, RACED).await.unwrap().is_none());
+        assert!(state
+            .playback_manager
+            .as_ref()
+            .unwrap()
+            .get(RACED)
+            .await
+            .is_none());
+        // 只重建了一个对话，且它已经结束（结束的条目由例行的过期清理拿掉）。
+        assert!(sip
+            .invite_session_manager()
+            .get(&format!("playback_dev_{RACED}"))
+            .await
+            .is_none_or(|session| !session.is_active()));
+        assert!(
+            sip.ssrc_manager().get(SSRC).is_none(),
+            "the quarantined SSRC was not released"
+        );
     }
 }
