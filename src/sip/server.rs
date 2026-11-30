@@ -3746,6 +3746,7 @@ impl SipServer {
                 &req,
                 addr,
                 config,
+                session_manager,
                 pool,
                 zlm_client,
                 socket,
@@ -4077,6 +4078,7 @@ impl SipServer {
         req: &SipRequest,
         addr: SocketAddr,
         config: &Arc<SipConfig>,
+        session_manager: &Arc<SessionManager>,
         pool: &Pool,
         zlm_client: &Option<Arc<ZlmClient>>,
         socket: &Arc<UdpSocket>,
@@ -4136,9 +4138,51 @@ impl SipServer {
             }
         };
 
-        let tag = generate_tag();
-        let to_tagged = format!("{};tag={}", to.trim_end_matches('>').trim(), tag);
+        let to_untagged = to.trim_end_matches('>').trim().to_string();
         let contact = format!("<sip:{}@{}:{}>", config.device_id, config.ip, config.port);
+        let invite_via = req.header("via").map(String::as_str).unwrap_or_default();
+
+        // 等待应答期间同一事务的 INVITE 重传（200 还没发出去，事务缓存里还没有它）：
+        // 只重发 180，沿用第一次的 To tag，不再分配第二个发送端口。
+        if let Some(pending) = session_manager.get(call_id).await {
+            let same_transaction = pending.to_tag.is_some()
+                && pending
+                    .via_header
+                    .as_deref()
+                    .is_some_and(|seen| same_invite_transaction(seen, invite_via));
+            if same_transaction {
+                let to_tagged = match pending.to_tag.as_deref() {
+                    Some(tag) => format!("{to_untagged};tag={tag}"),
+                    None => to_untagged.clone(),
+                };
+                let ringing = Parser::generate_response(
+                    180,
+                    "Ringing",
+                    &[
+                        ("Via", via),
+                        ("From", from),
+                        ("To", &to_tagged),
+                        ("Call-ID", call_id),
+                        ("CSeq", cseq),
+                        ("Contact", &contact),
+                    ],
+                    None,
+                );
+                Self::send_response(socket, addr, &ringing).await?;
+                return Ok(());
+            }
+        }
+
+        let tag = generate_tag();
+        let to_tagged = format!("{};tag={tag}", to_untagged);
+        // 登记成「等应答的入站 INVITE」：100/180 之后、200 之前（等 ZLM 分配发送端口的
+        // 那段时间）到的 CANCEL 才有对象可取消，才能回 200 加 487（见 handle_cancel）。
+        session_manager
+            .create(call_id, platform_id, &channel_id, "CascadePull")
+            .await;
+        session_manager
+            .set_inbound_invite(call_id, invite_via, &tag)
+            .await;
 
         // 100 Trying / 180 Ringing：先稳住上级的事务层
         for (code, reason) in [(100u16, "Trying"), (180, "Ringing")] {
@@ -4183,6 +4227,30 @@ impl SipServer {
             }
         }
 
+        // 等端口期间 CANCEL 到了（200 和 487 已由 handle_cancel 发出）：不再应答，
+        // 把刚分配的发送端口还回去，也不登记对话、不排拉流任务。
+        if !session_manager.begin_answer(call_id).await {
+            if let (Some(zlm), true) = (zlm_client.as_ref(), local_send_port != 0) {
+                if let Err(error) = zlm
+                    .close_rtp_server_eventually(
+                        &send_stream_id,
+                        Some(local_send_port),
+                        cleanup_queue::AFTER_FAILED_START,
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        "级联 INVITE 被 CANCEL 后没能收回发送端口 {}（{}）: {}",
+                        local_send_port,
+                        send_stream_id,
+                        error
+                    );
+                }
+            }
+            session_manager.remove(call_id).await;
+            return Ok(());
+        }
+
         let media_ip = config
             .stream_ip
             .clone()
@@ -4205,6 +4273,9 @@ impl SipServer {
             Some(&answer_sdp),
         );
         Self::send_response(socket, addr, &response).await?;
+        // 对话此后由 SendRtpManager 跟踪（BYE、媒体丢失都按它走）；事务条目留着会让
+        // 迟到的 CANCEL 被当成「还没应答」。
+        session_manager.remove(call_id).await;
         // 记下这份 200：之后迟到的 CANCEL 据此知道 INVITE 已经应答（见 handle_cancel）。
         crate::sip::gb28181::invite_txn::remember_response(
             crate::sip::gb28181::invite_txn::invite_txn_cache(),
@@ -15484,6 +15555,274 @@ mod cancel_tests {
 
         assert_eq!(codes(&rig.responses().await), [100, 180, 200]);
         assert_eq!(rig.opens(), 1);
+        rig._web.abort();
+    }
+
+    // ── B52：级联点播 INVITE 等待应答期间的 CANCEL ─────────────────────────
+    //
+    // 上级平台点播本级通道时，100/180 之后要等 ZLM 分配发送端口才回 200。这段等待里的
+    // CANCEL 此前只得到 481：对话照常应答，端口留着，拉流任务照排。
+
+    // 与 `a_retransmitted_cascade_invite_…` 用例错开编号：拉流队列是进程级的，
+    // 并行的两个用例不能拿同一个通道去断言「队列里没有我这一条」。
+    const CASCADE_UPSTREAM: &str = "34020000002000000002";
+    /// 两个用例各用一个通道：被取消的那条不会入队，正常应答的那条会入队，
+    /// 共用一个编号就没法断言「队列里没有我这一条」。
+    const CASCADE_CHANNEL: &str = "34020000001310009877";
+    const CASCADE_CHANNEL_ANSWERED: &str = "34020000001310009878";
+    const CASCADE_CHANNEL_LATE: &str = "34020000001310009879";
+
+    /// 上级平台与它要点播的本级通道。
+    async fn seed_upstream_and_channel(rig: &Rig) {
+        crate::db::platform::add(
+            &rig.state.pool,
+            "upstream",
+            CASCADE_UPSTREAM,
+            "127.0.0.1",
+            15062,
+            "",
+            "UDP",
+            "",
+            "",
+            "2026-01-01 00:00:00",
+        )
+        .await
+        .unwrap();
+        crate::dispatch_exec!(&rig.state.pool, |p| {
+            sqlx::query(
+                "INSERT INTO gb_device_channel (device_id, gb_device_id, name, create_time, update_time, data_type, data_device_id) \
+                 VALUES ('34020000001320000001', '34020000001310009877', 'Cascade Camera 2', '2026-01-01', '2026-01-01', 0, 0), \
+                 ('34020000001320000001', '34020000001310009878', 'Cascade Camera 3', '2026-01-01', '2026-01-01', 0, 0), \
+                 ('34020000001320000001', '34020000001310009879', 'Cascade Camera 4', '2026-01-01', '2026-01-01', 0, 0)",
+            )
+            .execute(p)
+        })
+        .unwrap();
+    }
+
+    /// 上级平台点播本级通道的 INVITE：From 是上级国标 ID，URI 是本级通道。
+    fn cascade_invite(call_id: &str, branch: &str, channel: &'static str) -> String {
+        let body = "v=0\r\no=34020000002000000002 0 0 IN IP4 127.0.0.1\r\ns=Play\r\n\
+                    c=IN IP4 127.0.0.1\r\nt=0 0\r\nm=video 30000 RTP/AVP 96\r\ny=0200000001\r\n";
+        format!(
+            "INVITE sip:{channel}@127.0.0.1 SIP/2.0\r\nVia: {}\r\n\
+             From: <sip:{CASCADE_UPSTREAM}@upstream>;tag=upstream\r\nTo: <sip:{DEVICE}@platform>\r\n\
+             Call-ID: {call_id}\r\nCSeq: 1 INVITE\r\n\
+             Contact: <sip:{CASCADE_UPSTREAM}@upstream:15062>\r\n\
+             Subject: {channel}:0200000001,34020000002000000099:0\r\n\
+             Content-Type: application/SDP\r\nMax-Forwards: 70\r\nContent-Length: {}\r\n\r\n{}",
+            via(branch),
+            body.len(),
+            body
+        )
+    }
+
+    fn cascade_cancel(call_id: &str, branch: &str, channel: &str) -> String {
+        format!(
+            "CANCEL sip:{channel}@127.0.0.1 SIP/2.0\r\nVia: {}\r\n\
+             From: <sip:{CASCADE_UPSTREAM}@upstream>;tag=upstream\r\nTo: <sip:{DEVICE}@platform>\r\n\
+             Call-ID: {call_id}\r\nCSeq: 1 CANCEL\r\nMax-Forwards: 70\r\n\
+             Content-Length: 0\r\n\r\n",
+            via(branch)
+        )
+    }
+
+    fn cascade_dialog(channel: &str) -> String {
+        format!("cascade_{CASCADE_UPSTREAM}_{channel}")
+    }
+
+    /// 另一个任务里投递这条 INVITE（它会卡在假 ZLM 的 openRtpServer 上）。
+    fn spawn_cascade_invite(
+        rig: &Rig,
+        call_id: &'static str,
+        channel: &'static str,
+        send_rtp: Arc<SendRtpManager>,
+    ) -> tokio::task::JoinHandle<()> {
+        let (state, config, devices, sessions, invites, talks, client, platform, peer) = (
+            rig.state.clone(),
+            rig.config.clone(),
+            rig.devices.clone(),
+            rig.sessions.clone(),
+            rig.invites.clone(),
+            rig.talks.clone(),
+            rig.client.clone(),
+            rig.platform.clone(),
+            rig.peer.clone(),
+        );
+        tokio::spawn(async move {
+            SipServer::handle_invite(
+                Rig::request(&cascade_invite(call_id, BRANCH, channel)),
+                peer.local_addr().unwrap(),
+                &config,
+                &devices,
+                &sessions,
+                &invites,
+                &talks,
+                &Some(client),
+                &state.pool,
+                &platform,
+                &send_rtp,
+            )
+            .await
+            .unwrap();
+        })
+    }
+
+    async fn forget_cascade_txn(call_id: &str, channel: &str) {
+        let key =
+            crate::sip::gb28181::invite_txn::InviteTxnKey::new(call_id, &via(BRANCH), "1 INVITE");
+        crate::sip::gb28181::invite_txn::invite_txn_cache().remove(&key);
+        cascade_pull_queue()
+            .lock()
+            .await
+            .retain(|request| request.channel_id != channel);
+    }
+
+    /// 等发送端口期间的 CANCEL：200（给 CANCEL）加 487（给 INVITE，带平台在 180 里用过的 tag）；
+    /// 不发 200，刚分配的端口还回去，不登记对话、不排拉流任务。
+    #[tokio::test]
+    async fn a_cascade_invite_cancelled_while_its_send_port_was_being_allocated_is_not_answered() {
+        let rig = Rig::start(true).await;
+        seed_upstream_and_channel(&rig).await;
+        forget_cascade_txn("cascade-waiting", CASCADE_CHANNEL).await;
+        let send_rtp = Arc::new(SendRtpManager::new());
+        let inviting =
+            spawn_cascade_invite(&rig, "cascade-waiting", CASCADE_CHANNEL, send_rtp.clone());
+        rig.zlm.opened.notified().await;
+
+        SipServer::handle_cancel(
+            Rig::request(&cascade_cancel("cascade-waiting", BRANCH, CASCADE_CHANNEL)),
+            rig.peer.local_addr().unwrap(),
+            &rig.sessions,
+            &rig.platform,
+        )
+        .await
+        .unwrap();
+        rig.zlm.release.notify_one();
+        inviting.await.unwrap();
+
+        let responses = rig.responses().await;
+        assert_eq!(codes(&responses), [100, 180, 200, 487]);
+        assert_eq!(header(&responses[1], "To"), header(&responses[3], "To"));
+        assert_eq!(header(&responses[3], "CSeq"), "1 INVITE");
+        assert_eq!(
+            rig.closes(),
+            [cascade_dialog(CASCADE_CHANNEL)],
+            "the send port allocated for the cancelled INVITE was kept"
+        );
+        assert!(
+            send_rtp.get(&cascade_dialog(CASCADE_CHANNEL)).is_none(),
+            "a cancelled pull must not be registered as a dialog"
+        );
+        assert!(
+            cascade_pull_queue()
+                .lock()
+                .await
+                .iter()
+                .all(|request| request.channel_id != CASCADE_CHANNEL),
+            "a cancelled pull must not be queued"
+        );
+        assert!(rig.sessions.get("cascade-waiting").await.is_none());
+        forget_cascade_txn("cascade-waiting", CASCADE_CHANNEL).await;
+        rig._web.abort();
+    }
+
+    /// 应答之后的迟到 CANCEL：事务条目已经删掉，只回 481；对话仍登记在 SendRtpManager 里。
+    #[tokio::test]
+    async fn a_late_cancel_for_an_answered_cascade_invite_is_refused() {
+        let rig = Rig::start(false).await;
+        seed_upstream_and_channel(&rig).await;
+        forget_cascade_txn("cascade-answered", CASCADE_CHANNEL_LATE).await;
+        let send_rtp = Arc::new(SendRtpManager::new());
+        rig.deliver_invite(
+            &cascade_invite("cascade-answered", BRANCH, CASCADE_CHANNEL_LATE),
+            &send_rtp,
+        )
+        .await;
+        assert_eq!(codes(&rig.responses().await), [100, 180, 200]);
+        assert!(send_rtp
+            .get(&cascade_dialog(CASCADE_CHANNEL_LATE))
+            .is_some());
+        // 应答之后 SessionManager 里不留这条事务：对话归 SendRtpManager。留着的话，
+        // 等事务缓存过期，上级重传的 INVITE 会被「等待期间的重传」那段当成还没应答，
+        // 只得到 180 而不再是 200。
+        assert!(
+            rig.sessions.get("cascade-answered").await.is_none(),
+            "the answered INVITE must not stay registered as pending"
+        );
+
+        SipServer::handle_cancel(
+            Rig::request(&cascade_cancel(
+                "cascade-answered",
+                BRANCH,
+                CASCADE_CHANNEL_LATE,
+            )),
+            rig.peer.local_addr().unwrap(),
+            &rig.sessions,
+            &rig.platform,
+        )
+        .await
+        .unwrap();
+        assert_eq!(codes(&rig.responses().await), [481]);
+        assert!(
+            send_rtp
+                .get(&cascade_dialog(CASCADE_CHANNEL_LATE))
+                .is_some(),
+            "a late CANCEL must not touch the answered dialog"
+        );
+        assert_eq!(rig.closes(), Vec::<String>::new());
+        send_rtp.close(&cascade_dialog(CASCADE_CHANNEL_LATE));
+        forget_cascade_txn("cascade-answered", CASCADE_CHANNEL_LATE).await;
+        rig._web.abort();
+    }
+
+    /// 等待期间同一事务的 INVITE 重传：只重发 180（沿用第一次的 To tag），不再开第二个端口；
+    /// 之后第一次处理照常以 200 应答。
+    #[tokio::test]
+    async fn a_cascade_invite_retransmitted_while_waiting_only_repeats_ringing() {
+        let rig = Rig::start(true).await;
+        seed_upstream_and_channel(&rig).await;
+        forget_cascade_txn("cascade-retransmit", CASCADE_CHANNEL_ANSWERED).await;
+        let send_rtp = Arc::new(SendRtpManager::new());
+        let inviting = spawn_cascade_invite(
+            &rig,
+            "cascade-retransmit",
+            CASCADE_CHANNEL_ANSWERED,
+            send_rtp.clone(),
+        );
+        rig.zlm.opened.notified().await;
+
+        let retransmitted = spawn_cascade_invite(
+            &rig,
+            "cascade-retransmit",
+            CASCADE_CHANNEL_ANSWERED,
+            send_rtp.clone(),
+        );
+        tokio::time::timeout(Duration::from_secs(3), retransmitted)
+            .await
+            .expect("the retransmission must not wait for a second port")
+            .unwrap();
+        assert_eq!(
+            rig.opens(),
+            1,
+            "the retransmission opened another send port"
+        );
+
+        rig.zlm.release.notify_one();
+        inviting.await.unwrap();
+        let responses = rig.responses().await;
+        assert_eq!(codes(&responses), [100, 180, 180, 200]);
+        assert_eq!(
+            header(&responses[1], "To"),
+            header(&responses[2], "To"),
+            "the repeated 180 must carry the tag the first one used"
+        );
+        assert_eq!(header(&responses[1], "To"), header(&responses[3], "To"));
+        assert!(send_rtp
+            .get(&cascade_dialog(CASCADE_CHANNEL_ANSWERED))
+            .is_some());
+        send_rtp.close(&cascade_dialog(CASCADE_CHANNEL_ANSWERED));
+        forget_cascade_txn("cascade-retransmit", CASCADE_CHANNEL_ANSWERED).await;
         rig._web.abort();
     }
 }

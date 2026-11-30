@@ -115,6 +115,10 @@ UDP 15060，依次验证确认、拒绝、无回执、重复、迟到及 SN 隔�
 核对平台对 CANCEL 的应答（200 加 487、迟到的 481、抄走平台对话标识的 CANCEL、重传），
 以及没在平台登记过的来电方 INVITE 只回 403、ZLM 上不开收流端口。
 `verify_cleanup_retry_runtime.py` 用 `--keep-rtp-after-bye` 核对没关掉的收流端口会被重试。
+`verify_cascade_pull_runtime.py` 替上级平台发点播本级通道的 INVITE，并在后端到 ZLM 的 HTTP 请求
+前挡一个只拖慢 `openRtpServer` 的代理：等发送端口期间的 CANCEL 得到 200 加 487，端口被收回，
+平台不去 INVITE 设备；没有 CANCEL 的 INVITE 正常回 200，应答之后的 CANCEL 只回 481，上级的
+BYE 收回端口。
 
 ## 故障排查
 
