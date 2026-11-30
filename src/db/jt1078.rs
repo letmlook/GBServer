@@ -1075,7 +1075,6 @@ pub async fn mark_terminal_offline_if_stale(
     phone_number: &str,
     deadline: &str,
 ) -> sqlx::Result<u64> {
-    let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let deadline_ts = parse_update_time(deadline).unwrap_or(0);
 
     // 取该 phone 的**所有**行（phone_number 无唯一约束，可能有重复行）
@@ -1108,17 +1107,27 @@ pub async fn mark_terminal_offline_if_stale(
     //
     // **解析不出来**（历史遗留的未知格式 / 被写坏的值）时按「**还活跃**」处理 ——
     // 方向与整段设计一致：**宁可暂时不置离线，也不能把活着的终端误标成离线**。
-    // 代价是那种行永远不会被自动置离线（属于数据问题，需要一次性订正）。
+    // 代价是那种行永远不会被自动置离线（属于数据问题，需要一次性订正），
+    // 所以它必须与「真的还活跃」区分开并留下告警，否则没人知道该去订正哪一行。
     let mut all_stale = true;
-    for (_, ts) in &rows {
-        let fresh = ts
-            .as_deref()
-            .and_then(parse_update_time)
-            .map(|t| t >= deadline_ts)
-            .unwrap_or(true);
-        if fresh {
-            all_stale = false;
-            break;
+    for (id, ts) in &rows {
+        match row_staleness(ts.as_deref(), deadline_ts) {
+            RowStaleness::Stale => {}
+            RowStaleness::Fresh => {
+                all_stale = false;
+                break;
+            }
+            RowStaleness::Unknown => {
+                all_stale = false;
+                tracing::warn!(
+                    "终端 {} 的第 {} 行 update_time={:?} 解析不出来，无法判断是否过期 —— \
+                     保持在线、不置离线；这一行需要人工订正，否则该终端永远显示在线",
+                    phone_number,
+                    id,
+                    ts
+                );
+                break;
+            }
         }
     }
     if !all_stale {
@@ -1126,6 +1135,10 @@ pub async fn mark_terminal_offline_if_stale(
     }
 
     // 全部过期 → 按 **id** 精确置离线（而不是按 phone 批量改）
+    //
+    // **只改 `status`，不动 `update_time`**：这一列是「最后一次上报」的时刻，管理员
+    // 靠它看出一台离线终端是刚掉线还是早就掉了。此前这里顺手写成「清理那一刻」，
+    // 所有离线行的时间都变成了各自被清理的时间。
     //
     // **条件写**：`WHERE id = ? AND update_time = ?` —— `update_time` 带上**读到的
     // 原值**。这一条是**原子性**的关键：读（SELECT）与写（UPDATE）之间存在窗口，
@@ -1145,33 +1158,30 @@ pub async fn mark_terminal_offline_if_stale(
             pool,
             |p| {
                 sqlx::query(
-                    "UPDATE gb_jt_terminal SET status = $1, update_time = $2 \
-                             WHERE id = $3 AND update_time = $4",
+                    "UPDATE gb_jt_terminal SET status = $1 \
+                             WHERE id = $2 AND update_time = $3",
                 )
                 .bind(false)
-                .bind(&now)
                 .bind(id)
                 .bind(&seen)
                 .execute(p)
             },
             |p| {
                 sqlx::query(&pool.sql(
-                    "UPDATE gb_jt_terminal SET status = ?, update_time = ? \
+                    "UPDATE gb_jt_terminal SET status = ? \
                              WHERE id = ? AND update_time = ?",
                 ))
                 .bind(false)
-                .bind(&now)
                 .bind(id)
                 .bind(&seen)
                 .execute(p)
             },
             |p| {
                 sqlx::query(&pool.sql(
-                    "UPDATE gb_jt_terminal SET status = ?, update_time = ? \
+                    "UPDATE gb_jt_terminal SET status = ? \
                              WHERE id = ? AND update_time = ?",
                 ))
                 .bind(false)
-                .bind(&now)
                 .bind(id)
                 .bind(&seen)
                 .execute(p)
@@ -1180,6 +1190,25 @@ pub async fn mark_terminal_offline_if_stale(
         affected += r.rows_affected();
     }
     Ok(affected)
+}
+
+/// 一行的 `update_time` 相对 deadline 的新旧。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowStaleness {
+    /// 比 deadline 早：这段时间没有上报。
+    Stale,
+    /// 不早于 deadline：这段时间有上报。
+    Fresh,
+    /// 空值或解析不出来的格式：无从判断。
+    Unknown,
+}
+
+fn row_staleness(raw: Option<&str>, deadline_ts: i64) -> RowStaleness {
+    match raw.and_then(parse_update_time) {
+        Some(ts) if ts >= deadline_ts => RowStaleness::Fresh,
+        Some(_) => RowStaleness::Stale,
+        None => RowStaleness::Unknown,
+    }
 }
 
 /// Phase 6.5: Update last reported position (longitude, latitude, time).
@@ -1988,6 +2017,74 @@ mod offline_tests {
         (chrono::Utc::now() - ago)
             .format("%Y-%m-%d %H:%M:%S")
             .to_string()
+    }
+
+    async fn update_time_of(pool: &crate::db::Pool, id: i64) -> Option<String> {
+        let sql = pool.sql("SELECT update_time FROM gb_jt_terminal WHERE id = ?");
+        crate::dispatch!(pool, |p| {
+            sqlx::query_scalar::<_, Option<String>>(&sql)
+                .bind(id)
+                .fetch_one(p)
+        })
+        .unwrap()
+    }
+
+    /// 置离线只改 `status`：`update_time` 仍是**最后一次上报**的时刻。
+    ///
+    /// 此前置离线时把 `update_time` 写成「清理那一刻」，管理员从离线行看不出
+    /// 这台终端到底多久没上报了（刚掉线与掉了一星期长得一样）。
+    #[tokio::test]
+    async fn marking_offline_keeps_the_last_report_time() {
+        let pool = make_pool().await;
+        let last_report = plain(Duration::seconds(600));
+        let id = insert_row(&pool, "13800000007", 1, &last_report).await;
+        let deadline = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
+
+        let n = mark_terminal_offline_if_stale(&pool, "13800000007", &deadline)
+            .await
+            .unwrap();
+        assert_eq!(n, 1, "超时的终端应被置离线");
+        assert_eq!(status_of(&pool, id).await, 0);
+        assert_eq!(
+            update_time_of(&pool, id).await.as_deref(),
+            Some(last_report.as_str()),
+            "置离线不得覆盖最后一次上报的时刻"
+        );
+    }
+
+    /// `update_time` 解析不出来时保持在线（既有方向），并且这种情况要能与「真的
+    /// 还活跃」区分开、单独留下告警 —— 此前两者混在一起，没有任何提示，
+    /// 这种行就永远在线而没人知道该订正哪一行。
+    #[tokio::test]
+    async fn an_unparseable_update_time_is_recognised_and_keeps_the_terminal_online() {
+        let pool = make_pool().await;
+        let id = insert_row(&pool, "13800000008", 1, "not-a-time").await;
+        let deadline = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
+
+        let n = mark_terminal_offline_if_stale(&pool, "13800000008", &deadline)
+            .await
+            .unwrap();
+        assert_eq!(n, 0, "解析不出时间的行不置离线");
+        assert_eq!(status_of(&pool, id).await, 1);
+
+        let now = chrono::Utc::now().timestamp();
+        assert!(matches!(
+            row_staleness(Some("not-a-time"), now),
+            RowStaleness::Unknown
+        ));
+        assert!(matches!(row_staleness(None, now), RowStaleness::Unknown));
+        assert!(matches!(
+            row_staleness(Some(""), now),
+            RowStaleness::Unknown
+        ));
+        assert!(matches!(
+            row_staleness(Some(&plain(Duration::seconds(600))), now),
+            RowStaleness::Stale
+        ));
+        assert!(matches!(
+            row_staleness(Some(&plain(Duration::seconds(0))), now),
+            RowStaleness::Fresh
+        ));
     }
 
     /// 正常形态：**超时的终端**（最后一次上报早于 deadline）必须被置离线。

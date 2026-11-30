@@ -1963,10 +1963,17 @@ pub async fn platform_channel_remove(
         refresh_platform_catalog(&state, platform_id).await?;
     }
 
+    // 这是批量操作，回计数而不是报错；但文案要如实 —— 一条都没移除时写「移除成功」
+    // 会误导没去看 `removedCount` 的调用方。
+    let message = if removed_count > 0 {
+        "通道移除成功"
+    } else {
+        "没有通道被移除"
+    };
     Ok(Json(ApiResult::success(serde_json::json!({
         "platformId": platform_id,
         "removedCount": removed_count,
-        "message": "通道移除成功",
+        "message": message,
         "code": 0
     }))))
 }
@@ -2938,6 +2945,52 @@ mod platform_contract_tests {
 mod affected_rows_guard_tests {
     use super::*;
     use crate::test_support::app_state;
+
+    /// 批量移除回计数：一条都没移除时文案不得写「移除成功」。
+    ///
+    /// 此前无论移除了几条都回「通道移除成功」，调用方只能靠 `removedCount` 自己
+    /// 发现什么都没发生。
+    #[tokio::test]
+    async fn channel_remove_says_so_when_nothing_was_removed() {
+        let state = app_state().await;
+        let body = |ids: Vec<String>| PlatformChannelAddBody {
+            platform_id: Some(999_999),
+            channel_ids: Some(ids),
+            all: None,
+        };
+
+        let none = platform_channel_remove(
+            State(state.clone()),
+            Json(body(vec!["34020000001320009999".into()])),
+        )
+        .await
+        .unwrap();
+        let none = none.0.data.unwrap();
+        assert_eq!(none["removedCount"], 0, "{none}");
+        assert_eq!(none["message"], "没有通道被移除", "{none}");
+
+        let id: i64 = crate::dispatch!(&state.pool, |p| {
+            sqlx::query_scalar(
+                "INSERT INTO gb_device_channel (device_id, gb_device_id, civil_code, create_time, update_time, data_type, data_device_id) \
+                 VALUES ('34020000001320000001', '34020000001320000077', '', '2026-01-01', '2026-01-01', 0, 0) RETURNING id",
+            )
+            .fetch_one(p)
+        })
+        .unwrap();
+        platform_channel::add(&state.pool, 999_999, id)
+            .await
+            .unwrap();
+
+        let some = platform_channel_remove(
+            State(state),
+            Json(body(vec!["34020000001320000077".into()])),
+        )
+        .await
+        .unwrap();
+        let some = some.0.data.unwrap();
+        assert_eq!(some["removedCount"], 1, "{some}");
+        assert_eq!(some["message"], "通道移除成功", "{some}");
+    }
 
     fn add_body(v: serde_json::Value) -> PlatformAddBody {
         serde_json::from_value(v).expect("PlatformAddBody 反序列化")

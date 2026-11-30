@@ -100,6 +100,19 @@ async fn stale_terminal_is_marked_offline_on_postgres() {
         Some(false),
         "status 应当变成离线"
     );
+    // 置离线只改 status：`update_time` 仍是最后一次上报的时刻（2026-11-30 起；
+    // 此前被写成清理那一刻）。postgres 分支的 UPDATE 语句也变了，在这里真跑一遍。
+    let update_time: Option<String> =
+        sqlx::query_scalar("SELECT update_time FROM gb_jt_terminal WHERE id = $1")
+            .bind(id as i32)
+            .fetch_one(&pool)
+            .await
+            .expect("read update_time");
+    assert_eq!(
+        update_time.as_deref(),
+        Some(old.as_str()),
+        "置离线不得覆盖最后一次上报的时刻"
+    );
 
     cleanup(&pool, phone).await;
 }
