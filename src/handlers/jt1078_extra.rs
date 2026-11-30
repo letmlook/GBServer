@@ -31,6 +31,7 @@ use axum::{
 use serde::Deserialize;
 
 use crate::db::jt1078 as jt_db;
+use crate::error::{AppError, ErrorCode};
 use crate::response::ApiResult;
 use crate::AppState;
 
@@ -1138,6 +1139,7 @@ pub async fn media_upload_delete(
     ),
     responses(
         (status = 200, description = "成功", body = ApiResult<serde_json::Value>),
+        (status = 404, description = "通道不存在", body = ApiResult<serde_json::Value>),
         (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
@@ -1145,16 +1147,18 @@ pub async fn media_upload_delete(
 pub async fn terminal_channel_delete(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Json<ApiResult<serde_json::Value>> {
+) -> Result<Json<ApiResult<serde_json::Value>>, AppError> {
     let Ok(ch_id) = id.parse::<i64>() else {
-        return err("非法的通道 id");
+        return Ok(err("非法的通道 id"));
     };
     match jt_db::delete_channel(&state.pool, ch_id).await {
-        Ok(n) if n > 0 => Json(ApiResult::success(serde_json::json!({
+        Ok(n) if n > 0 => Ok(Json(ApiResult::success(serde_json::json!({
             "id": id, "msg": "通道已删除"
-        }))),
-        Ok(_) => err("通道不存在"),
-        Err(e) => err(&format!("删除通道失败: {}", e)),
+        })))),
+        // 与平台其它单行删除同一口径：HTTP 404 + code 404（此前是 HTTP 200 + code -1）。
+        Ok(_) => Err(AppError::business(ErrorCode::Error404, "通道不存在")),
+        // 数据库错误的原文不回给调用方（AppError::Db 只回通用文案、细节进日志）。
+        Err(e) => Err(AppError::Db(e)),
     }
 }
 
@@ -1313,6 +1317,7 @@ pub async fn terminal_channel_one_query(
     ),
     responses(
         (status = 200, description = "成功", body = ApiResult<serde_json::Value>),
+        (status = 404, description = "通道不存在", body = ApiResult<serde_json::Value>),
         (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
@@ -1320,9 +1325,72 @@ pub async fn terminal_channel_one_query(
 pub async fn terminal_channel_delete_query(
     State(state): State<AppState>,
     axum::extract::Query(q): axum::extract::Query<TerminalChannelIdQuery>,
-) -> Json<ApiResult<serde_json::Value>> {
+) -> Result<Json<ApiResult<serde_json::Value>>, AppError> {
     match q.id {
         Some(id) => terminal_channel_delete(State(state), Path(id.to_string())).await,
-        None => err("缺少 id 参数"),
+        None => Ok(err("缺少 id 参数")),
+    }
+}
+
+#[cfg(test)]
+mod channel_delete_not_found_tests {
+    use super::*;
+    use axum::response::IntoResponse;
+
+    /// 删一个不存在的终端通道必须回 404。此前回的是 HTTP 200 + code 1，
+    /// 与平台其它单行删除（HTTP 404 + code 404）不是一个口径。
+    #[tokio::test]
+    async fn deleting_a_missing_terminal_channel_is_a_404() {
+        let state = crate::test_support::app_state().await;
+        let error = terminal_channel_delete(State(state), Path("999999".to_string()))
+            .await
+            .expect_err("a missing channel must not be reported as deleted");
+        assert_eq!(
+            error.into_response().status(),
+            axum::http::StatusCode::NOT_FOUND
+        );
+    }
+
+    /// 按 id 和按查询串两个入口是同一件事。
+    #[tokio::test]
+    async fn the_query_entry_reports_a_missing_channel_the_same_way() {
+        let state = crate::test_support::app_state().await;
+        let error = terminal_channel_delete_query(
+            State(state),
+            Query(TerminalChannelIdQuery { id: Some(999_999) }),
+        )
+        .await
+        .expect_err("a missing channel must not be reported as deleted");
+        assert_eq!(
+            error.into_response().status(),
+            axum::http::StatusCode::NOT_FOUND
+        );
+    }
+
+    /// 数据库出错时回 500 + 通用文案，原始错误只进日志、不回给调用方
+    /// （此前是把数据库错误原文放进 HTTP 200 的响应里）。
+    #[tokio::test]
+    async fn a_database_failure_on_channel_delete_is_a_sanitised_500() {
+        let state = crate::test_support::app_state().await;
+        crate::dispatch_exec!(&state.pool, |p| {
+            sqlx::query("DROP TABLE gb_jt_channel").execute(p)
+        })
+        .unwrap();
+        let error = terminal_channel_delete(State(state), Path("1".to_string()))
+            .await
+            .expect_err("a failed delete must be reported");
+        let response = error.into_response();
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR
+        );
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(
+            !text.contains("no such table"),
+            "the raw database error leaked to the client: {text}"
+        );
     }
 }

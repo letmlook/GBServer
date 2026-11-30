@@ -416,6 +416,7 @@ fn build_region_tree(list: &[Region], parent_id: Option<i32>) -> Vec<serde_json:
     ),
     responses(
         (status = 200, description = "成功", body = ApiResult<serde_json::Value>),
+        (status = 404, description = "行政区分组不存在", body = ApiResult<serde_json::Value>),
         (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
@@ -425,7 +426,9 @@ pub async fn region_delete(
     Query(q): Query<RegionQuery>,
 ) -> Result<Json<ApiResult<()>>, AppError> {
     if let Some(id) = q.id {
-        region::delete_by_id(&state.pool, id).await?;
+        // 按 id 删一个分组：删不到就是不存在 → 404。
+        let affected = region::delete_by_id(&state.pool, id).await?;
+        crate::handlers::require_affected(affected, "行政区分组", id)?;
     } else if let Some(ref device_id) = q.device_id {
         region::delete_by_device_id(&state.pool, device_id).await?;
     } else {
@@ -3166,6 +3169,7 @@ pub async fn cloud_record_collect_add(
     request_body = CloudRecordCollectQuery,
     responses(
         (status = 200, description = "成功", body = ApiResult<serde_json::Value>),
+        (status = 404, description = "录像不存在", body = ApiResult<serde_json::Value>),
         (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
@@ -3173,24 +3177,28 @@ pub async fn cloud_record_collect_add(
 pub async fn cloud_record_collect_delete(
     State(state): State<AppState>,
     Json(body): Json<CloudRecordCollectQuery>,
-) -> Json<ApiResult<serde_json::Value>> {
+) -> Result<Json<ApiResult<serde_json::Value>>, AppError> {
     let raw_id = body
         .id
         .or(body.record_id)
         .or(body.cloud_record_id)
         .unwrap_or_default();
     if raw_id.is_empty() {
-        return Json(ApiResult::error("record_id is required"));
+        return Ok(Json(ApiResult::error("record_id is required")));
     }
     let record_id = match crate::handlers::cloud_record_extra::clear_collect(&state, &raw_id).await
     {
         Ok(record_id) => record_id,
-        Err(e) => return Json(ApiResult::error(e)),
+        Err(e) => {
+            return Err(crate::handlers::cloud_record_extra::collect_delete_error(
+                &e,
+            ))
+        }
     };
 
-    Json(ApiResult::success(
+    Ok(Json(ApiResult::success(
         serde_json::json!({"recordId": record_id, "status": "deleted"}),
-    ))
+    )))
 }
 
 /// GET /api/cloud/record/collect/list
@@ -4799,7 +4807,8 @@ mod record_collect_tests {
                 id: Some(record_pk),
             }),
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(deleted.0.code, 0);
         let list = cloud_record_collect_list(State(state.clone()), Query(IdQuery::default())).await;
         assert_eq!(list.0.data.unwrap()["total"], 0);
@@ -4826,7 +4835,8 @@ mod record_collect_tests {
                 ..Default::default()
             }),
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(deleted.0.code, 0);
         let list = cloud_record_collect_list(State(state), Query(IdQuery::default())).await;
         assert_eq!(list.0.data.unwrap()["total"], 0);
@@ -5116,6 +5126,61 @@ mod region_group_contract_tests {
 mod affected_rows_guard_tests {
     use super::*;
     use axum::extract::{Json, State};
+    use axum::response::IntoResponse;
+
+    /// 按 id 删一个不存在的行政区分组必须回 404；按设备清空是批量语义，
+    /// 这台设备本来就没有分组时仍是成功。
+    #[tokio::test]
+    async fn deleting_a_missing_region_by_id_is_a_404() {
+        let state = crate::test_support::app_state().await;
+        let error = region_delete(
+            State(state.clone()),
+            Query(RegionQuery {
+                page: None,
+                count: None,
+                id: Some(999_999),
+                device_id: None,
+            }),
+        )
+        .await
+        .expect_err("a missing region must not be reported as deleted");
+        assert_eq!(
+            error.into_response().status(),
+            axum::http::StatusCode::NOT_FOUND
+        );
+
+        let cleared = region_delete(
+            State(state),
+            Query(RegionQuery {
+                page: None,
+                count: None,
+                id: None,
+                device_id: Some("34020000001329999999".into()),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cleared.0.code, 0);
+    }
+
+    /// 取消收藏一条不存在的录像必须回 404（此前是 HTTP 200 + code 1，与其它删除不是一个口径）。
+    #[tokio::test]
+    async fn uncollecting_a_missing_record_is_a_404() {
+        let state = crate::test_support::app_state().await;
+        let error = cloud_record_collect_delete(
+            State(state),
+            Json(CloudRecordCollectQuery {
+                id: Some("999999999".into()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect_err("a missing record must not be reported as uncollected");
+        assert_eq!(
+            error.into_response().status(),
+            axum::http::StatusCode::NOT_FOUND
+        );
+    }
 
     /// 先查后写的 TOCTOU 用「超出 i32 的 id」确定性复现：`get_by_id(id as i32)`
     /// 截断后命中已存在的计划（预检查通过），`update(id)` 却按原始 id 写库

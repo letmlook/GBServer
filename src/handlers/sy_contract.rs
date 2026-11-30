@@ -1108,6 +1108,7 @@ fn collect_delete_id(q: &CloudRecordCollectQuery) -> String {
         (status = 200, description = "取消收藏结果",
          body = ApiResult<serde_json::Value>,
          example = json!({"code":0,"msg":"成功","data":{"recordId":"zlm-1::rtp::ch::a.mp4","status":"deleted"}})),
+        (status = 404, description = "录像不存在", body = ApiResult<serde_json::Value>),
         (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
@@ -1115,17 +1116,19 @@ fn collect_delete_id(q: &CloudRecordCollectQuery) -> String {
 pub async fn record_collect_delete(
     State(state): State<AppState>,
     Query(q): Query<CloudRecordCollectQuery>,
-) -> Json<ApiResult<serde_json::Value>> {
+) -> Result<Json<ApiResult<serde_json::Value>>, AppError> {
     let raw_id = collect_delete_id(&q);
     if raw_id.is_empty() {
-        return Json(ApiResult::error("record_id is required"));
+        return Ok(Json(ApiResult::error("record_id is required")));
     }
     match crate::handlers::cloud_record_extra::clear_collect(&state, &raw_id).await {
-        Ok(record_id) => Json(ApiResult::success(serde_json::json!({
+        Ok(record_id) => Ok(Json(ApiResult::success(serde_json::json!({
             "recordId": record_id,
             "status": "deleted",
-        }))),
-        Err(e) => Json(ApiResult::error(e)),
+        })))),
+        Err(e) => Err(crate::handlers::cloud_record_extra::collect_delete_error(
+            &e,
+        )),
     }
 }
 
@@ -1151,6 +1154,7 @@ pub async fn record_collect_delete(
         (status = 200, description = "取消收藏结果",
          body = ApiResult<serde_json::Value>,
          example = json!({"code":0,"msg":"成功","data":{"recordId":"zlm-1::rtp::ch::a.mp4","status":"deleted"}})),
+        (status = 404, description = "录像不存在", body = ApiResult<serde_json::Value>),
         (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
@@ -1159,7 +1163,7 @@ pub async fn record_collect_delete_method(
     State(state): State<AppState>,
     Query(q): Query<CloudRecordCollectQuery>,
     body: Option<Json<CloudRecordCollectQuery>>,
-) -> Json<ApiResult<serde_json::Value>> {
+) -> Result<Json<ApiResult<serde_json::Value>>, AppError> {
     // 入参与平台 DELETE 版**完全一致**（JSON body，id/recordId/cloudRecordId 都认），
     // 返回同一形状。此前这里转调的是 GET 版实现（只认 query 的数字主键），对接方
     // 照平台 DELETE 的写法发 JSON body 会被 axum 忽略 → "missing id"，收藏根本没删掉。
@@ -1168,14 +1172,16 @@ pub async fn record_collect_delete_method(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| collect_delete_id(&q));
     if raw_id.is_empty() {
-        return Json(ApiResult::error("record_id is required"));
+        return Ok(Json(ApiResult::error("record_id is required")));
     }
     match crate::handlers::cloud_record_extra::clear_collect(&state, &raw_id).await {
-        Ok(record_id) => Json(ApiResult::success(serde_json::json!({
+        Ok(record_id) => Ok(Json(ApiResult::success(serde_json::json!({
             "recordId": record_id,
             "status": "deleted",
-        }))),
-        Err(e) => Json(ApiResult::error(e)),
+        })))),
+        Err(e) => Err(crate::handlers::cloud_record_extra::collect_delete_error(
+            &e,
+        )),
     }
 }
 

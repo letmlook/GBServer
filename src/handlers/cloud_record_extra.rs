@@ -76,12 +76,30 @@ pub struct ZipTaskResp {
 /// （`/api/cloud/record/collect/add`），而这里此前只把
 /// `gb_cloud_record.collect` 标志清掉（另一套收藏语义），
 /// 两个存储互不相干（第四十九轮实测发现）。
+/// `clear_collect` 找不到录像时回的错误串（四个取消收藏入口据此回 404）。
+pub(crate) const RECORD_NOT_FOUND: &str = "record not found";
+
+/// `clear_collect` 的错误 → 契约错误：录像不存在是 404，其余是 500（细节只进日志）。
+///
+/// 平台的 GET / DELETE 两个入口与两个 SY 别名共用这一处，口径才一致：此前四个
+/// 都回 HTTP 200 + `code:-1`，与平台其它单行删除（HTTP 404 + `code:404`）不同，
+/// 而且 DB 错误的原文会直接回给调用方。
+pub(crate) fn collect_delete_error(message: &str) -> crate::error::AppError {
+    use crate::error::ErrorCode;
+    if message == RECORD_NOT_FOUND {
+        crate::error::AppError::business(ErrorCode::Error404, "录像不存在")
+    } else {
+        tracing::error!("取消收藏失败: {message}");
+        crate::error::AppError::business(ErrorCode::Error500, "取消收藏失败")
+    }
+}
+
 pub(crate) async fn clear_collect(state: &AppState, raw_id: &str) -> Result<String, String> {
     crate::handlers::stub::ensure_record_collect_table(&state.pool).await;
     let (media_server, app, stream, file_name, cloud_record_id) =
         crate::handlers::stub::resolve_cloud_record(state, raw_id)
             .await
-            .ok_or_else(|| "record not found".to_string())?;
+            .ok_or_else(|| RECORD_NOT_FOUND.to_string())?;
     let record_id =
         crate::handlers::stub::build_cloud_record_id(&media_server, &app, &stream, &file_name);
     // 事务的**类型**是方言相关的（`Transaction<'_, Sqlite|Pg|MySql>`），
@@ -109,7 +127,7 @@ pub(crate) async fn clear_collect(state: &AppState, raw_id: &str) -> Result<Stri
                     .await
                     .map_err(|e| format!("DB error: {e}"))?;
                 if exists == 0 {
-                    return Err("record not found".to_string());
+                    return Err(RECORD_NOT_FOUND.to_string());
                 }
                 sqlx::query(&sql_update)
                     .bind(false)
@@ -159,23 +177,25 @@ pub(crate) async fn clear_collect(state: &AppState, raw_id: &str) -> Result<Stri
     params(CollectQuery),
     responses(
         (status = 200, description = "已清空收藏标志", body = ApiResult<CollectDeleteResp>),
+        (status = 404, description = "录像不存在", body = ApiResult<serde_json::Value>),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
 pub async fn collect_delete(
     State(state): State<AppState>,
     Query(q): Query<CollectQuery>,
-) -> Json<ApiResult<serde_json::Value>> {
+) -> Result<Json<ApiResult<serde_json::Value>>, AppError> {
     let id = match q.id {
         Some(i) if i > 0 => i,
-        _ => return Json(ApiResult::error("missing id")),
+        _ => return Ok(Json(ApiResult::error("missing id"))),
     };
     if let Err(e) = clear_collect(&state, &id.to_string()).await {
-        return Json(ApiResult::error(e));
+        return Err(collect_delete_error(&e));
     }
-    Json(ApiResult::success(
+    Ok(Json(ApiResult::success(
         serde_json::json!({"id": id, "collect": false}),
-    ))
+    )))
 }
 
 /// `list_url` 响应：分页结果 `{list,total,page,count}`，

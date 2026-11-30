@@ -176,7 +176,9 @@ pub async fn device_delete(
     State(state): State<AppState>,
     Path(device_id): Path<String>,
 ) -> Result<Json<ApiResult<()>>, AppError> {
-    delete_device_cascade(&state.pool, &device_id).await?;
+    // OpenAPI 早就写着「404 设备不存在」，这里却无论删没删到都回成功。
+    let affected = delete_device_cascade(&state.pool, &device_id).await?;
+    crate::handlers::require_affected(affected, "设备", &device_id)?;
     // 连带清掉该设备的延迟样本：设备没了，注册表里的历史值再留着只会在
     // 同 ID 重新注册时冒充成"当前延迟"。
     crate::sip::gb28181::latency_registry().forget(&device_id);
@@ -2062,5 +2064,57 @@ mod position_subscription_tests {
             problem.to_string().contains("no such column"),
             "unexpected error: {problem}"
         );
+    }
+}
+
+#[cfg(test)]
+mod delete_not_found_tests {
+    use super::*;
+    use axum::extract::{Path, State};
+    use axum::response::IntoResponse;
+
+    const MISSING: &str = "34020000001329999999";
+
+    /// 删一台不存在的设备必须回 404。此前无论删没删到都回「成功」，调用方分不出
+    /// 「已删掉」和「本来就没有 / 已被别人删了」。
+    #[tokio::test]
+    async fn deleting_a_missing_device_is_a_404() {
+        let state = crate::test_support::app_state().await;
+        let error = device_delete(State(state), Path(MISSING.to_string()))
+            .await
+            .expect_err("a missing device must not be reported as deleted");
+        assert_eq!(
+            error.into_response().status(),
+            axum::http::StatusCode::NOT_FOUND
+        );
+    }
+
+    /// 删一台真实存在的设备仍是成功，并且行真的没了。
+    #[tokio::test]
+    async fn deleting_an_existing_device_succeeds() {
+        let state = crate::test_support::app_state().await;
+        crate::dispatch_exec!(&state.pool, |p| {
+            sqlx::query(
+                "INSERT INTO gb_device (device_id, name, create_time, update_time) \
+                 VALUES ('34020000001320000123', '待删', '2026-01-01', '2026-01-01')",
+            )
+            .execute(p)
+        })
+        .unwrap();
+        let removed = device_delete(
+            State(state.clone()),
+            Path("34020000001320000123".to_string()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(removed.0.code, 0);
+        let left: i64 = crate::dispatch!(&state.pool, |p| {
+            sqlx::query_scalar(
+                "SELECT COUNT(*) FROM gb_device WHERE device_id = '34020000001320000123'",
+            )
+            .fetch_one(p)
+        })
+        .unwrap();
+        assert_eq!(left, 0);
     }
 }

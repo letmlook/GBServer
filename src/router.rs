@@ -442,6 +442,41 @@ mod tests {
         }
     }
 
+    /// 单行删除的统一口径：取消收藏一条不存在的录像，平台的 GET / DELETE 与
+    /// 两个 SY 别名都回 HTTP 404 + 契约信封（此前四个入口都是 HTTP 200 + `code:-1`）。
+    #[tokio::test]
+    async fn uncollecting_a_missing_record_is_a_404_on_every_entry() {
+        let state = app_state().await;
+        let jwt = crate::auth::JwtKeys::new(state.config.jwt.secret.as_bytes());
+        let token = jwt.create_token("admin", 60).unwrap();
+        let base = spawn(state).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for prefix in [
+            "/api/cloud/record/collect/delete",
+            "/api/sy/record/collect/delete",
+        ] {
+            let get = client
+                .get(format!("{base}{prefix}?id=999999999"))
+                .header("access-token", &token)
+                .send()
+                .await
+                .unwrap();
+            let delete = client
+                .delete(format!("{base}{prefix}"))
+                .header("access-token", &token)
+                .json(&serde_json::json!({"id": "999999999"}))
+                .send()
+                .await
+                .unwrap();
+            for (method, resp) in [("GET", get), ("DELETE", delete)] {
+                let status = resp.status().as_u16();
+                let body: serde_json::Value = resp.json().await.unwrap();
+                assert_eq!(status, 404, "{method} {prefix}: {body:?}");
+                assert_eq!(body["code"], 404, "{method} {prefix}: {body:?}");
+            }
+        }
+    }
+
     /// 回归：SY 契约面遇到**非法的查询串**也必须回契约信封。
     ///
     /// axum 的 `Query` 提取器拒绝会**绕过 handler** 直接回 `text/plain` 的 400

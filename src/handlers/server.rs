@@ -1975,6 +1975,7 @@ pub struct MediaServerDeleteQuery {
     params(MediaServerDeleteQuery),
     responses(
         (status = 200, description = "成功", body = ApiResult<serde_json::Value>),
+        (status = 404, description = "媒体节点不存在", body = ApiResult<serde_json::Value>),
         (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
@@ -1987,7 +1988,8 @@ pub async fn media_server_delete(
     if id.is_empty() {
         return Err(AppError::business(ErrorCode::Error400, "缺少 id 参数"));
     }
-    media_server::delete_by_id(&state.pool, &id).await?;
+    let affected = media_server::delete_by_id(&state.pool, &id).await?;
+    crate::handlers::require_affected(affected, "媒体节点", &id)?;
     Ok(Json(ApiResult::success(serde_json::json!({
         "id": id,
         "message": "删除成功"
@@ -2826,6 +2828,25 @@ pub async fn server_shutdown() -> Json<ApiResult<serde_json::Value>> {
 mod affected_rows_guard_tests {
     use super::*;
     use axum::extract::{Json, State};
+    use axum::response::IntoResponse;
+
+    /// 删一个不存在的媒体节点必须回 404，不能回「删除成功」。
+    #[tokio::test]
+    async fn deleting_a_missing_media_server_is_a_404() {
+        let state = crate::test_support::app_state().await;
+        let error = media_server_delete(
+            State(state),
+            Query(MediaServerDeleteQuery {
+                id: Some("no-such-media-server".into()),
+            }),
+        )
+        .await
+        .expect_err("a missing media server must not be reported as deleted");
+        assert_eq!(
+            error.into_response().status(),
+            axum::http::StatusCode::NOT_FOUND
+        );
+    }
 
     /// media_server/save 的更新分支：预检查命中、写侧影响 0 行（并发删除窗口）
     /// → 必须报错而不是回「成功」。RAISE(IGNORE) 确定性复现。
