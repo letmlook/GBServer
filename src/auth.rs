@@ -268,12 +268,7 @@ pub async fn auth_middleware(
         }
         let pool = state.pool.clone();
         // 库里存的是 SHA-256 十六进制（B 阶段加固）：按呈现密钥的哈希查找。
-        let key_hash = {
-            use sha2::{Digest, Sha256};
-            let mut hasher = Sha256::new();
-            hasher.update(key.as_bytes());
-            format!("{:x}", hasher.finalize())
-        };
+        let key_hash = crate::db::user_api_key::key_hash(key);
         match crate::db::user_api_key::get_by_api_key_hash(&pool, &key_hash).await {
             Ok(Some(api_key_record)) => {
                 // Check if enabled

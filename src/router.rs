@@ -554,6 +554,92 @@ mod tests {
         }
     }
 
+    /// 回归：界面弹窗里展示的那串 Key 必须能直接拿去调接口（走完整路由）。
+    ///
+    /// 3B 把落库改成哈希后，创建接口回的是**落库的哈希**、重置接口存的是**明文**
+    /// —— 两条路径上管理员抄走的 Key 都认证不过。此前 Rust 侧只测了迁移与
+    /// 按哈希查找，没测「响应里的 Key → 认证」这一段，是 Playwright 的
+    /// `apiKey.spec.ts` 抓出来的。
+    #[tokio::test]
+    async fn the_key_shown_after_create_and_reset_authenticates_through_the_router() {
+        let state = app_state().await;
+        let jwt = crate::auth::JwtKeys::new(state.config.jwt.secret.as_bytes());
+        let token = jwt.create_token("admin", 60).unwrap();
+        let base = spawn(state).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let probe = format!("{base}/api/common/channel/list?count=1");
+
+        async fn status_with_key(client: &reqwest::Client, url: &str, key: &str) -> u16 {
+            client
+                .get(url)
+                .header("X-API-Key", key)
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16()
+        }
+
+        let created: serde_json::Value = client
+            .post(format!("{base}/api/userApiKey/add?remark=router-roundtrip"))
+            .header("access-token", &token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(created["code"], 0, "{created:?}");
+        let first = created["data"]["apiKey"].as_str().unwrap().to_string();
+        assert_eq!(
+            first.len(),
+            32,
+            "创建接口必须回 32 位明文 Key，实际 {first}"
+        );
+        assert_eq!(status_with_key(&client, &probe, &first).await, 200);
+
+        // 没带凭证、带错的 Key 都是 401 —— 上面的 200 不是接口本身不鉴权。
+        assert_eq!(
+            client.get(&probe).send().await.unwrap().status().as_u16(),
+            401
+        );
+        assert_eq!(
+            status_with_key(&client, &probe, "00000000000000000000000000000000").await,
+            401
+        );
+
+        let listed: serde_json::Value = client
+            .get(format!("{base}/api/userApiKey/userApiKeys?page=1&count=10"))
+            .header("access-token", &token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let id = listed["data"]["list"][0]["id"].as_i64().unwrap();
+
+        let reset: serde_json::Value = client
+            .post(format!("{base}/api/userApiKey/reset?id={id}"))
+            .header("access-token", &token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(reset["code"], 0, "{reset:?}");
+        let second = reset["data"]["apiKey"].as_str().unwrap().to_string();
+        assert_eq!(
+            second.len(),
+            32,
+            "重置接口必须回 32 位明文 Key，实际 {second}"
+        );
+        assert_ne!(second, first);
+        assert_eq!(status_with_key(&client, &probe, &second).await, 200);
+        assert_eq!(status_with_key(&client, &probe, &first).await, 401);
+    }
+
     /// 回归：按主键定位的**单行 UPDATE** 写端点，目标不存在时必须回 **404**。
     ///
     /// 第九轮审计把全仓 **242 个写端点**逐个核过，在 API Key 那 4 个之外又挖出

@@ -1696,7 +1696,10 @@ pub async fn user_api_key_reset(
         q.id.ok_or_else(|| AppError::business(ErrorCode::Error400, "缺少 id"))?;
     let new_key = format!("{:032x}", rand::random::<u128>());
     let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
-    let affected = user_api_key::reset_api_key(&state.pool, id, &new_key, &now).await?;
+    // 落库的是新 Key 的哈希（认证按哈希查找）；明文只在本次响应里返回一次。
+    let affected =
+        user_api_key::reset_api_key(&state.pool, id, &user_api_key::key_hash(&new_key), &now)
+            .await?;
     // 目标不存在时**不能**回密钥：那是**从未被存储**的字符串，前端会弹
     // "请立即复制密钥"、管理员会把它抄走 —— 然后用它调接口必然 401。
     require_api_key_affected(affected, id)?;
@@ -1762,13 +1765,9 @@ pub async fn user_api_key_add(
     let expired_at = parse_expired_at(q.expires_at.as_deref())
         .map_err(|e| AppError::business(ErrorCode::Error400, e))?;
     let api_key = format!("{:032x}", rand::random::<u128>());
-    // 落库改为 SHA-256 哈希（B 阶段加固）；明文只在本次响应里返回一次。
-    let stored_key = {
-        use sha2::{Digest, Sha256};
-        let mut hasher = Sha256::new();
-        hasher.update(api_key.as_bytes());
-        format!("{:x}", hasher.finalize())
-    };
+    // 落库的是 SHA-256 哈希（B 阶段加固）；明文 `api_key` 只在本次响应里返回一次 ——
+    // 响应里回的必须是明文，不是下面这个哈希。
+    let stored_key = user_api_key::key_hash(&api_key);
     let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
     user_api_key::add(
         &state.pool,
@@ -1782,7 +1781,7 @@ pub async fn user_api_key_add(
     )
     .await?;
     Ok(Json(ApiResult::success(serde_json::json!({
-        "apiKey": stored_key,
+        "apiKey": api_key,
         "enable": enable,
         "expiredAt": expired_at
     }))))
@@ -5142,6 +5141,146 @@ mod affected_rows_guard_tests {
         assert!(
             matches!(err, AppError::Business(_, _)),
             "影响 0 行被当成了成功"
+        );
+    }
+}
+
+#[cfg(test)]
+mod api_key_roundtrip_tests {
+    use super::*;
+    use crate::test_support::app_state;
+
+    fn sha256_hex(input: &str) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(input.as_bytes());
+        format!("{:x}", hasher.finalize())
+    }
+
+    fn admin_headers(state: &AppState) -> HeaderMap {
+        let token = crate::auth::JwtKeys::new(state.config.jwt.secret.as_bytes())
+            .create_token("admin", 60)
+            .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("access-token", token.parse().unwrap());
+        headers
+    }
+
+    fn add_query() -> UserApiKeyMutateQuery {
+        UserApiKeyMutateQuery {
+            id: None,
+            user_id: Some(1),
+            app: Some("roundtrip".into()),
+            enable: Some(true),
+            expires_at: None,
+            remark: Some("roundtrip".into()),
+        }
+    }
+
+    fn id_query(id: i32) -> UserApiKeyMutateQuery {
+        UserApiKeyMutateQuery {
+            id: Some(id),
+            user_id: None,
+            app: None,
+            enable: None,
+            expires_at: None,
+            remark: None,
+        }
+    }
+
+    fn is_plaintext_key(value: &str) -> bool {
+        value.len() == 32
+            && value
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    }
+
+    fn returned_key(response: &Json<ApiResult<serde_json::Value>>) -> String {
+        response.0.data.as_ref().unwrap()["apiKey"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    /// 新建的 Key：响应里是**明文**（32 位十六进制），库里存它的哈希，
+    /// 拿响应里的 Key 去认证查得到。
+    #[tokio::test]
+    async fn a_created_key_is_returned_in_plaintext_and_authenticates() {
+        let state = app_state().await;
+        let created = user_api_key_add(
+            State(state.clone()),
+            Query(add_query()),
+            admin_headers(&state),
+        )
+        .await
+        .unwrap();
+        let key = returned_key(&created);
+        assert!(
+            is_plaintext_key(&key),
+            "the response must carry the plaintext key, got {key}"
+        );
+
+        user_api_key::get_by_api_key_hash(&state.pool, &sha256_hex(&key))
+            .await
+            .unwrap()
+            .expect("the returned key must authenticate");
+        assert!(
+            user_api_key::get_by_api_key(&state.pool, &key)
+                .await
+                .unwrap()
+                .is_none(),
+            "the plaintext key must not be stored"
+        );
+    }
+
+    /// 重置同理：新 Key 以明文返回、以哈希落库，旧 Key 立即失效。
+    #[tokio::test]
+    async fn a_reset_key_is_returned_in_plaintext_and_the_old_one_stops_working() {
+        let state = app_state().await;
+        let old_key = "0123456789abcdef0123456789abcdef";
+        user_api_key::add(
+            &state.pool,
+            1,
+            "roundtrip",
+            &sha256_hex(old_key),
+            None,
+            true,
+            Some("reset"),
+            "2026-01-01 00:00:00",
+        )
+        .await
+        .unwrap();
+        let id = user_api_key::get_by_api_key_hash(&state.pool, &sha256_hex(old_key))
+            .await
+            .unwrap()
+            .expect("the seeded key authenticates")
+            .id;
+
+        let reset = user_api_key_reset(
+            State(state.clone()),
+            Query(id_query(id)),
+            admin_headers(&state),
+        )
+        .await
+        .unwrap();
+        let new_key = returned_key(&reset);
+        assert!(
+            is_plaintext_key(&new_key),
+            "the response must carry the plaintext key, got {new_key}"
+        );
+        assert_ne!(new_key, old_key);
+
+        let row = user_api_key::get_by_api_key_hash(&state.pool, &sha256_hex(&new_key))
+            .await
+            .unwrap()
+            .expect("the reset key must authenticate without a restart");
+        assert_eq!(row.id, id);
+        assert!(
+            user_api_key::get_by_api_key_hash(&state.pool, &sha256_hex(old_key))
+                .await
+                .unwrap()
+                .is_none(),
+            "the old key must stop working"
         );
     }
 }

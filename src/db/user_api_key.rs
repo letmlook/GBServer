@@ -403,12 +403,21 @@ mod ordering_tests {
     }
 }
 
+/// 落库用的密钥摘要：呈现密钥的 SHA-256（十六进制，64 位）。
+///
+/// 创建、重置、启动迁移与认证四处**必须**用这一个函数 —— 哈希口径一旦分叉，
+/// 存进去的 Key 就再也认证不过（平台生成的明文 Key 是 32 位，长度区分见迁移）。
+pub fn key_hash(key: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(key.as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
 /// 启动迁移（B 阶段加固）：把存量**明文** API Key 行替换成 SHA-256 十六进制。
 /// 平台生成的新 Key 是 32 位十六进制，平台存的哈希是 64 位 —— 用长度区分，
 /// 已迁移的行幂等跳过。迁移后原明文不出现在库里；认证改走 [`get_by_api_key_hash`]。
 pub async fn migrate_hash_stored_keys(pool: &Pool) -> sqlx::Result<u64> {
-    use sha2::{Digest, Sha256};
-
     // 明文行的判据：长度 != 64（平台哈希恒为 SHA-256 十六进制 64 位，
     // 平台生成的新 Key 是 32 位）。LENGTH 在三种方言里都有。
     let rows: Vec<(i32, String)> = crate::dispatch!(pool, |p| {
@@ -422,9 +431,7 @@ pub async fn migrate_hash_stored_keys(pool: &Pool) -> sqlx::Result<u64> {
     }
     let mut migrated = 0u64;
     for (id, plaintext) in rows {
-        let mut hasher = Sha256::new();
-        hasher.update(plaintext.trim().as_bytes());
-        let hash = format!("{:x}", hasher.finalize());
+        let hash = key_hash(&plaintext);
         let sql = pool
             .sql("UPDATE gb_user_api_key SET api_key = ? WHERE id = ?")
             .into_owned();
