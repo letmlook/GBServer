@@ -192,8 +192,8 @@ impl NotifyDispatcher {
         let mut count = 0;
         for ch in &channels {
             crate::sip::gb28181::catalog_sync::persist_catalog_item(&self.pool, &device_id, ch)
-            .await
-            .map_err(|e| e.to_string())?;
+                .await
+                .map_err(|e| e.to_string())?;
             count += 1;
         }
 

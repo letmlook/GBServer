@@ -7,7 +7,9 @@ pub async fn get_by_id(pool: &Pool, id: i64) -> sqlx::Result<Option<DeviceChanne
     // `dialect::current()` —— 后者在直接构造 `Pool::Postgres(..)` 的测试里仍是
     // 默认值（sqlite），走错分支就会把 `?` 发给 postgres → `syntax error`。
     let sql = pool
-        .sql(&format!("SELECT {{}} FROM gb_device_channel WHERE id = ? AND {NOT_CATALOG_REGION}"))
+        .sql(&format!(
+            "SELECT {{}} FROM gb_device_channel WHERE id = ? AND {NOT_CATALOG_REGION}"
+        ))
         .replace("{}", DEVICE_CHANNEL_SELECT_COLUMNS);
     return crate::dispatch!(pool, |p| {
         sqlx::query_as::<_, DeviceChannel>(&sql)
@@ -71,7 +73,10 @@ pub async fn update(
                channel_type = COALESCE(?, channel_type), \
                update_time = ? \
                WHERE id = ?";
-    let stmt = format!("UPDATE gb_device_channel SET {} AND {}", set, NOT_CATALOG_REGION);
+    let stmt = format!(
+        "UPDATE gb_device_channel SET {} AND {}",
+        set, NOT_CATALOG_REGION
+    );
     let sql = pool.sql(&stmt).into_owned();
     let r = crate::dispatch_exec!(pool, |p| {
         sqlx::query(&sql)
@@ -292,7 +297,9 @@ pub async fn count_unusual_parent(pool: &Pool) -> sqlx::Result<i64> {
 
 pub async fn clear_unusual_civilcode(pool: &Pool, id: i64) -> sqlx::Result<u64> {
     let sql = pool
-        .sql(&format!("UPDATE gb_device_channel SET civil_code = NULL WHERE id = ? AND {NOT_CATALOG_REGION}"))
+        .sql(&format!(
+            "UPDATE gb_device_channel SET civil_code = NULL WHERE id = ? AND {NOT_CATALOG_REGION}"
+        ))
         .into_owned();
     let r = crate::dispatch_exec!(pool, |p| { sqlx::query(&sql).bind(id).execute(p) })?;
     Ok(r.rows_affected())
@@ -300,7 +307,9 @@ pub async fn clear_unusual_civilcode(pool: &Pool, id: i64) -> sqlx::Result<u64> 
 
 pub async fn clear_unusual_parent(pool: &Pool, id: i64) -> sqlx::Result<u64> {
     let sql = pool
-        .sql(&format!("UPDATE gb_device_channel SET parent_id = '0' WHERE id = ? AND {NOT_CATALOG_REGION}"))
+        .sql(&format!(
+            "UPDATE gb_device_channel SET parent_id = '0' WHERE id = ? AND {NOT_CATALOG_REGION}"
+        ))
         .into_owned();
     let r = crate::dispatch_exec!(pool, |p| { sqlx::query(&sql).bind(id).execute(p) })?;
     Ok(r.rows_affected())
@@ -478,7 +487,9 @@ pub async fn get_channels_for_map(
     _channel_type: Option<i32>,
 ) -> sqlx::Result<Vec<DeviceChannel>> {
     let sql = format!("SELECT {} FROM gb_device_channel WHERE longitude IS NOT NULL AND latitude IS NOT NULL AND {NOT_CATALOG_REGION} ORDER BY id LIMIT 1000", DEVICE_CHANNEL_SELECT_COLUMNS);
-    crate::dispatch!(pool, |p| { sqlx::query_as::<_, DeviceChannel>(&sql).fetch_all(p) })
+    crate::dispatch!(pool, |p| {
+        sqlx::query_as::<_, DeviceChannel>(&sql).fetch_all(p)
+    })
 }
 
 pub async fn update_map_level(pool: &Pool, channel_ids: &[i64], level: i32) -> sqlx::Result<u64> {

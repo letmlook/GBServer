@@ -2457,7 +2457,13 @@ impl SipServer {
                     resp.header("cseq"),
                     resp.header("via").and_then(|via| Self::get_branch(via)),
                 ) {
-                    catalog_sync_manager.reject_query_response(call_id, cseq, &branch, addr, resp.status_code.code());
+                    catalog_sync_manager.reject_query_response(
+                        call_id,
+                        cseq,
+                        &branch,
+                        addr,
+                        resp.status_code.code(),
+                    );
                 }
                 // 收到响应即终止对应的客户端事务，停止 RFC 3261 §17 的重传。
                 // 必须在处理响应之前做，避免响应已到却仍继续重传旧请求。
@@ -2887,7 +2893,8 @@ impl SipServer {
         // attacker-controlled separators cannot make distinct requests equal.
         let mut ordered_headers: Vec<_> = req.headers.iter().collect();
         ordered_headers.sort_by(|a, b| a.0.cmp(b.0));
-        let total_len = req.uri.len() + via.len()
+        let total_len = req.uri.len()
+            + via.len()
             + req.body.as_ref().map_or(0, String::len)
             + ordered_headers
                 .iter()
@@ -3018,15 +3025,23 @@ impl SipServer {
             {
                 tracing::warn!("补齐设备 {} 的信令/流模式失败: {}", device_id, e);
             }
-            let versions: Vec<_> = req.ordered_headers.iter()
+            let versions: Vec<_> = req
+                .ordered_headers
+                .iter()
                 .filter(|(name, _)| name.eq_ignore_ascii_case("x-gb-ver"))
-                .map(|(_, value)| value.as_str()).collect();
+                .map(|(_, value)| value.as_str())
+                .collect();
             let gb_version = match versions.as_slice() {
                 [version] if version.len() <= 16 => {
                     let mut parts = version.split('.');
                     match (parts.next(), parts.next(), parts.next()) {
-                        (Some(a), Some(b), None) if !a.is_empty() && !b.is_empty()
-                            && a.bytes().chain(b.bytes()).all(|c| c.is_ascii_digit()) => Some((*version).to_owned()),
+                        (Some(a), Some(b), None)
+                            if !a.is_empty()
+                                && !b.is_empty()
+                                && a.bytes().chain(b.bytes()).all(|c| c.is_ascii_digit()) =>
+                        {
+                            Some((*version).to_owned())
+                        }
                         _ => None,
                     }
                 }
@@ -3383,8 +3398,13 @@ impl SipServer {
                             );
                         } else {
                             for ch in &channels {
-                                if let Err(e) = crate::sip::gb28181::catalog_sync::persist_catalog_item(pool, &device_id_for_catalog, ch)
-                                .await
+                                if let Err(e) =
+                                    crate::sip::gb28181::catalog_sync::persist_catalog_item(
+                                        pool,
+                                        &device_id_for_catalog,
+                                        ch,
+                                    )
+                                    .await
                                 {
                                     tracing::warn!("upsert channel {} failed: {}", ch.device_id, e);
                                 }
@@ -5056,7 +5076,11 @@ impl SipServer {
                     }
 
                     for ch in &channels {
-                        match crate::sip::gb28181::catalog_sync::persist_catalog_item(pool, &device_id_for_catalog, ch)
+                        match crate::sip::gb28181::catalog_sync::persist_catalog_item(
+                            pool,
+                            &device_id_for_catalog,
+                            ch,
+                        )
                         .await
                         {
                             Ok(_) => {}
@@ -5548,11 +5572,20 @@ impl SipServer {
                                 config.ip, config.tcp_port, ack_branch
                             );
                             let tcp_ack = Parser::generate_ack(
-                                &ack_uri, &tcp_ack_via, from_header, &to_tagged, &call_id, &ack_cseq,
+                                &ack_uri,
+                                &tcp_ack_via,
+                                from_header,
+                                &to_tagged,
+                                &call_id,
+                                &ack_cseq,
                             );
                             if let Err(e) = crate::sip::transport::tcp::send_sip_out_with_variants(
-                                socket, device_addr, &ack, &tcp_ack,
-                            ).await
+                                socket,
+                                device_addr,
+                                &ack,
+                                &tcp_ack,
+                            )
+                            .await
                             {
                                 tracing::warn!("Failed to send ACK for call_id={}: {}", call_id, e);
                             } else {
@@ -6254,7 +6287,10 @@ impl SipServer {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("Socket not initialized"))?;
         Ok(crate::sip::transport::tcp::send_sip_out_with_variants(
-            socket, addr, udp_message, tcp_message,
+            socket,
+            addr,
+            udp_message,
+            tcp_message,
         )
         .await?
         .over_tcp)
@@ -6527,7 +6563,8 @@ f=v/1/96/1/2/1/1/0
         body: Option<&str>,
         content_type: Option<&str>,
     ) -> Result<()> {
-        self.send_message_to_device_inner(device_id, method, body, content_type, None).await
+        self.send_message_to_device_inner(device_id, method, body, content_type, None)
+            .await
     }
 
     async fn send_message_to_device_inner(
@@ -6551,7 +6588,13 @@ f=v/1/96/1/2/1/1/0
         );
         let branch = generate_branch();
         if let Some(sn) = catalog_sn {
-            if !self.catalog_sync_manager.bind_query_transaction(device_id, sn, &call_id, &branch, device_addr) {
+            if !self.catalog_sync_manager.bind_query_transaction(
+                device_id,
+                sn,
+                &call_id,
+                &branch,
+                device_addr,
+            ) {
                 anyhow::bail!("设备目录查询会话已结束");
             }
         }
@@ -6689,24 +6732,53 @@ f=v/1/96/1/2/1/1/0
     }
 
     pub async fn send_catalog_query(&self, device_id: &str) -> Result<()> {
-        self.send_catalog_query_with_range(device_id, None, None).await.map(|_| ())
+        self.send_catalog_query_with_range(device_id, None, None)
+            .await
+            .map(|_| ())
     }
 
     /// Only one catalog query per device may be in flight. Return its SN so
     /// callers cannot mistake a later query's state for their own result.
-    pub async fn send_catalog_query_with_range(&self, device_id: &str, start: Option<&str>, end: Option<&str>) -> Result<u32> {
-        self.send_catalog_query_to_target(device_id, None, start, end).await
+    pub async fn send_catalog_query_with_range(
+        &self,
+        device_id: &str,
+        start: Option<&str>,
+        end: Option<&str>,
+    ) -> Result<u32> {
+        self.send_catalog_query_to_target(device_id, None, start, end)
+            .await
     }
 
-    pub async fn send_catalog_query_to_target(&self, device_id: &str, target: Option<&str>, start: Option<&str>, end: Option<&str>) -> Result<u32> {
+    pub async fn send_catalog_query_to_target(
+        &self,
+        device_id: &str,
+        target: Option<&str>,
+        start: Option<&str>,
+        end: Option<&str>,
+    ) -> Result<u32> {
         let sn = next_sip_command_sn();
-        let started = if let Some(target) = target { self.catalog_sync_manager.try_start_query(device_id, sn, target) } else { self.catalog_sync_manager.try_start_automatic(device_id, sn) };
+        let started = if let Some(target) = target {
+            self.catalog_sync_manager
+                .try_start_query(device_id, sn, target)
+        } else {
+            self.catalog_sync_manager.try_start_automatic(device_id, sn)
+        };
         if !started {
             anyhow::bail!("设备目录查询正在进行中");
         }
         let body = build_catalog_query_body(target.unwrap_or(device_id), sn, start, end);
-        if let Err(err) = self.send_message_to_device_inner(device_id, SipMethod::Message, Some(&body), Some("Application/MANSCDP+xml"), Some(sn)).await {
-            self.catalog_sync_manager.fail_for_sn(device_id, sn, "发送目录查询失败".to_string());
+        if let Err(err) = self
+            .send_message_to_device_inner(
+                device_id,
+                SipMethod::Message,
+                Some(&body),
+                Some("Application/MANSCDP+xml"),
+                Some(sn),
+            )
+            .await
+        {
+            self.catalog_sync_manager
+                .fail_for_sn(device_id, sn, "发送目录查询失败".to_string());
             return Err(err);
         }
         let manager = self.catalog_sync_manager.clone();
@@ -7945,7 +8017,16 @@ f=v/1/96/1/2/1/1/0
         );
         let tcp_headers: Vec<(&str, &str)> = headers
             .iter()
-            .map(|(name, value)| (*name, if *name == "Via" { tcp_via.as_str() } else { *value }))
+            .map(|(name, value)| {
+                (
+                    *name,
+                    if *name == "Via" {
+                        tcp_via.as_str()
+                    } else {
+                        *value
+                    },
+                )
+            })
             .collect();
         let tcp_message = Parser::generate_request("BYE", &uri, &tcp_headers, None);
         self.send_request_to_variants(device_addr, &message, &tcp_message)
@@ -8420,10 +8501,21 @@ f=v/1/96/1/2/1/1/0
         media_mode: &str,
         stream_id: &str,
     ) -> Result<(String, SipResponse)> {
-        let call_id = format!("play_{}_{}", device_id, chrono::Utc::now().timestamp_millis());
+        let call_id = format!(
+            "play_{}_{}",
+            device_id,
+            chrono::Utc::now().timestamp_millis()
+        );
         self.send_play_invite_and_wait_with_call_id(
-            device_id, channel_id, media_port, ssrc, call_id, media_mode, Some(stream_id),
-        ).await
+            device_id,
+            channel_id,
+            media_port,
+            ssrc,
+            call_id,
+            media_mode,
+            Some(stream_id),
+        )
+        .await
     }
 
     async fn send_play_invite_and_wait_with_call_id(
@@ -8550,11 +8642,16 @@ f=v/1/96/1/2/1/1/0
         );
         let tcp_headers: Vec<(&str, &str)> = headers
             .iter()
-            .map(|(name, value)| (*name, match *name {
-                "Via" => tcp_via.as_str(),
-                "Contact" => tcp_contact.as_str(),
-                _ => *value,
-            }))
+            .map(|(name, value)| {
+                (
+                    *name,
+                    match *name {
+                        "Via" => tcp_via.as_str(),
+                        "Contact" => tcp_contact.as_str(),
+                        _ => *value,
+                    },
+                )
+            })
             .collect();
         let tcp_message = Parser::generate_request("INVITE", &uri, &tcp_headers, Some(&sdp));
         if let Err(error) = self
@@ -8852,7 +8949,12 @@ f=v/1/96/1/2/1/1/0
                 return Err(anyhow::anyhow!("无法确认 RTP 服务的应用或虚拟主机归属"));
             }
             let info = &existing[0];
-            if self.invite_session_manager().get_by_zlm_stream_id(&stream_id).await.is_some() {
+            if self
+                .invite_session_manager()
+                .get_by_zlm_stream_id(&stream_id)
+                .await
+                .is_some()
+            {
                 return Err(anyhow::anyhow!("直播会话存在，媒体状态尚未就绪"));
             }
             if !self.single_node_mode {
@@ -8932,7 +9034,8 @@ f=v/1/96/1/2/1/1/0
                         .as_deref()
                         .filter(|ip| !ip.is_empty() && *ip != host)
                     {
-                        zlm.connect_rtp_server(&stream_id, fallback, port, None).await
+                        zlm.connect_rtp_server(&stream_id, fallback, port, None)
+                            .await
                     } else {
                         first
                     }
@@ -8950,7 +9053,8 @@ f=v/1/96/1/2/1/1/0
                 }
                 match tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), rx).await {
                     Ok(Ok(crate::sip::gb28181::media_waiter::MediaWaitResult::MediaReady {
-                        zlm_stream_id, app,
+                        zlm_stream_id,
+                        app,
                     })) if zlm_stream_id == stream_id && app == "rtp" => Ok(()),
                     _ => {
                         waiters.cancel_by_call_id(&call_id);
@@ -10362,10 +10466,25 @@ fn device_info_targets_source(source: &str, body: &str) -> bool {
         .map_or(true, |target| target == source)
 }
 
-fn build_catalog_query_body(device_id: &str, sn: u32, start: Option<&str>, end: Option<&str>) -> String {
+fn build_catalog_query_body(
+    device_id: &str,
+    sn: u32,
+    start: Option<&str>,
+    end: Option<&str>,
+) -> String {
     let mut body = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><Query><CmdType>Catalog</CmdType><SN>{sn}</SN><DeviceID>{}</DeviceID>", quick_xml::escape::escape(device_id));
-    if let Some(value) = start { body.push_str(&format!("<StartTime>{}</StartTime>", quick_xml::escape::escape(value))); }
-    if let Some(value) = end { body.push_str(&format!("<EndTime>{}</EndTime>", quick_xml::escape::escape(value))); }
+    if let Some(value) = start {
+        body.push_str(&format!(
+            "<StartTime>{}</StartTime>",
+            quick_xml::escape::escape(value)
+        ));
+    }
+    if let Some(value) = end {
+        body.push_str(&format!(
+            "<EndTime>{}</EndTime>",
+            quick_xml::escape::escape(value)
+        ));
+    }
     body.push_str("</Query>");
     body
 }
@@ -10558,7 +10677,11 @@ fn spawn_catalog_query_after_register(
                     "注册后自动 Catalog 查询：设备地址已不可用 device={}",
                     device_id
                 );
-                catalog_sync_manager.fail_for_sn(&device_id, sn, "注册后目录查询的设备地址不可用".to_string());
+                catalog_sync_manager.fail_for_sn(
+                    &device_id,
+                    sn,
+                    "注册后目录查询的设备地址不可用".to_string(),
+                );
                 return;
             }
         };
@@ -10579,7 +10702,13 @@ fn spawn_catalog_query_after_register(
             chrono::Utc::now().timestamp_millis()
         );
         let branch = generate_branch();
-        if !catalog_sync_manager.bind_query_transaction(&device_id, sn, &call_id, &branch, device_addr) {
+        if !catalog_sync_manager.bind_query_transaction(
+            &device_id,
+            sn,
+            &call_id,
+            &branch,
+            device_addr,
+        ) {
             return;
         }
         let cseq = cseq_header(1, "MESSAGE");
@@ -10664,8 +10793,16 @@ fn spawn_catalog_query_after_register(
                 sn
             ),
             Err(e) => {
-                catalog_sync_manager.fail_for_sn(&device_id, sn, "注册后目录查询发送失败".to_string());
-                tracing::warn!("注册后自动 Catalog 查询下发失败 device={}: {}", device_id, e);
+                catalog_sync_manager.fail_for_sn(
+                    &device_id,
+                    sn,
+                    "注册后目录查询发送失败".to_string(),
+                );
+                tracing::warn!(
+                    "注册后自动 Catalog 查询下发失败 device={}: {}",
+                    device_id,
+                    e
+                );
             }
         }
     });
@@ -11304,7 +11441,9 @@ mod dialog_tag_tests {
         let mut buf = [0; 4096];
         for status in [100, 200] {
             let (n, _) = tokio::time::timeout(Duration::from_secs(2), peer.recv_from(&mut buf))
-                .await.unwrap().unwrap();
+                .await
+                .unwrap()
+                .unwrap();
             let SipMessage::Response(response) = Parser::parse(&buf[..n]).unwrap() else {
                 panic!("expected response");
             };
@@ -11325,7 +11464,8 @@ mod dialog_tag_tests {
         let via = "SIP/2.0/UDP proxy:5060;branch=z9hG4bKlate;rport";
         sessions.create(call_id, "device", "channel", "Play").await;
         let invite_via = format!("{via}, SIP/2.0/UDP device:5060;branch=z9hG4bKdevice");
-        let key = crate::sip::gb28181::invite_txn::InviteTxnKey::new(call_id, &invite_via, "8 INVITE");
+        let key =
+            crate::sip::gb28181::invite_txn::InviteTxnKey::new(call_id, &invite_via, "8 INVITE");
         crate::sip::gb28181::invite_txn::remember_response(
             crate::sip::gb28181::invite_txn::invite_txn_cache(),
             key.clone(),
@@ -11556,8 +11696,14 @@ mod dialog_tag_tests {
 
     #[test]
     fn via_branch_accepts_parameter_spacing_and_case() {
-        assert_eq!(SipServer::get_branch("SIP/2.0/UDP host; Branch = z9hG4bKAbC ;rport"), Some("z9hG4bKAbC".into()));
-        assert_eq!(SipServer::get_branch("SIP/2.0/UDP host;branch=z9hG4bKCase"), Some("z9hG4bKCase".into()));
+        assert_eq!(
+            SipServer::get_branch("SIP/2.0/UDP host; Branch = z9hG4bKAbC ;rport"),
+            Some("z9hG4bKAbC".into())
+        );
+        assert_eq!(
+            SipServer::get_branch("SIP/2.0/UDP host;branch=z9hG4bKCase"),
+            Some("z9hG4bKCase".into())
+        );
         assert_eq!(SipServer::get_branch("SIP/2.0/UDP host;other=1"), None);
         assert_eq!(SipServer::get_branch("SIP/2.0/UDP host;branch= "), None);
     }
@@ -11629,11 +11775,22 @@ mod dialog_tag_tests {
         assert!(message.contains("<CmdType>Catalog</CmdType>"));
         assert!(message.contains("<SN>12345</SN>"));
         assert_eq!(manager.get_session("catalog-test").unwrap().sn, 12345);
-        let SipMessage::Request(request) = Parser::parse(&buf[..size]).unwrap() else { panic!("expected request"); };
+        let SipMessage::Request(request) = Parser::parse(&buf[..size]).unwrap() else {
+            panic!("expected request");
+        };
         let call_id = request.header("call-id").unwrap();
         let branch = SipServer::get_branch(request.header("via").unwrap()).unwrap();
-        assert!(manager.reject_query_response(call_id, "1 MESSAGE", &branch, peer.local_addr().unwrap(), 501));
-        assert_eq!(manager.get_session("catalog-test").unwrap().state, crate::sip::gb28181::catalog_sync::SyncState::Failed);
+        assert!(manager.reject_query_response(
+            call_id,
+            "1 MESSAGE",
+            &branch,
+            peer.local_addr().unwrap(),
+            501
+        ));
+        assert_eq!(
+            manager.get_session("catalog-test").unwrap().state,
+            crate::sip::gb28181::catalog_sync::SyncState::Failed
+        );
     }
 
     #[tokio::test]
@@ -11729,13 +11886,26 @@ mod dialog_tag_tests {
         let devices = Arc::new(DeviceManager::new());
         let sender = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         assert!(manager.try_start_automatic("missing", 77));
-        spawn_catalog_query_after_register(Arc::new(SipConfig::default()), devices, sender, "missing".into(), 77, manager.clone());
+        spawn_catalog_query_after_register(
+            Arc::new(SipConfig::default()),
+            devices,
+            sender,
+            "missing".into(),
+            77,
+            manager.clone(),
+        );
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
-                if manager.get_session("missing").unwrap().state == crate::sip::gb28181::catalog_sync::SyncState::Failed { break; }
+                if manager.get_session("missing").unwrap().state
+                    == crate::sip::gb28181::catalog_sync::SyncState::Failed
+                {
+                    break;
+                }
                 tokio::task::yield_now().await;
             }
-        }).await.expect("missing address must fail promptly");
+        })
+        .await
+        .expect("missing address must fail promptly");
     }
 
     #[tokio::test]
@@ -11893,7 +12063,11 @@ mod dialog_tag_tests {
         let ha2 = format!("{:x}", Md5::digest(format!("REGISTER:{}", uri)));
         let digest = format!("{:x}", Md5::digest(format!("{}:{}:{}", ha1, nonce, ha2)));
         let raw = format!("REGISTER {uri} SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bKtest;rport\r\nFrom: <sip:{device_id}@example.test>;tag=x\r\nTo: <sip:{device_id}@example.test>\r\nCall-ID: fake-nonce-test\r\nCSeq: 1 REGISTER\r\nAuthorization: Digest username=\"{device_id}\", realm=\"{}\", nonce=\"{nonce}\", uri=\"{uri}\", response=\"{digest}\"\r\nExpires: 3600\r\nContent-Length: 0\r\n\r\n", config.realm);
-        let raw = raw.replacen("From:", "Via: SIP/2.0/UDP device:5060;branch=z9hG4bKdevice\r\nFrom:", 1);
+        let raw = raw.replacen(
+            "From:",
+            "Via: SIP/2.0/UDP device:5060;branch=z9hG4bKdevice\r\nFrom:",
+            1,
+        );
         let request = Parser::parse_request(&raw).unwrap();
         SipServer::handle_register(
             request,
@@ -11917,7 +12091,9 @@ mod dialog_tag_tests {
         assert!(std::str::from_utf8(&buf[..n])
             .unwrap()
             .starts_with("SIP/2.0 401"));
-        let SipMessage::Response(challenge) = Parser::parse(&buf[..n]).unwrap() else { panic!("expected response"); };
+        let SipMessage::Response(challenge) = Parser::parse(&buf[..n]).unwrap() else {
+            panic!("expected response");
+        };
         assert_eq!(challenge.header("via").map(String::as_str), Some(format!("SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bKtest;rport={};received=127.0.0.1, SIP/2.0/UDP device:5060;branch=z9hG4bKdevice", addr.port()).as_str()));
         assert!(manager.get(device_id).await.is_none());
     }
@@ -11953,7 +12129,10 @@ mod dialog_tag_tests {
         let (n, _) = device.recv_from(&mut buf).await.unwrap();
         let challenge = Parser::parse_response(std::str::from_utf8(&buf[..n]).unwrap()).unwrap();
         assert_eq!(challenge.status_code(), 401);
-        assert_eq!(challenge.header("x-gb-ver").map(String::as_str), Some("3.0"));
+        assert_eq!(
+            challenge.header("x-gb-ver").map(String::as_str),
+            Some("3.0")
+        );
         let nonce =
             SipServer::parse_digest_params(challenge.headers.get("www-authenticate").unwrap())
                 .remove("nonce")
@@ -11999,10 +12178,14 @@ mod dialog_tag_tests {
                         panic!("expected REGISTER response");
                     };
                     assert_eq!(response.header("x-gb-ver").map(String::as_str), Some("3.0"));
-                    assert_eq!(manager.get(device_id).await.unwrap().gb_version.as_deref(), Some("3.0"));
+                    assert_eq!(
+                        manager.get(device_id).await.unwrap().gb_version.as_deref(),
+                        Some("3.0")
+                    );
                     let date = response.header("date").expect("missing REGISTER Date");
-                    let parsed = chrono::NaiveDateTime::parse_from_str(date, "%Y-%m-%dT%H:%M:%S%.3f")
-                        .expect("invalid GB28181 REGISTER Date");
+                    let parsed =
+                        chrono::NaiveDateTime::parse_from_str(date, "%Y-%m-%dT%H:%M:%S%.3f")
+                            .expect("invalid GB28181 REGISTER Date");
                     let beijing_now = chrono::Utc::now().naive_utc() + chrono::Duration::hours(8);
                     assert!((beijing_now - parsed).num_seconds().abs() < 5);
                     break;
@@ -14090,7 +14273,12 @@ mod playback_control_mansrtsp_tests {
     }
     #[test]
     fn filtered_catalog_query_keeps_optional_bounds_and_unique_sn() {
-        let xml = build_catalog_query_body("34020000001320000001", 42, Some("2026-01-01T00:00:00Z"), Some("2026-01-02T00:00:00+08:00"));
+        let xml = build_catalog_query_body(
+            "34020000001320000001",
+            42,
+            Some("2026-01-01T00:00:00Z"),
+            Some("2026-01-02T00:00:00+08:00"),
+        );
         assert!(xml.contains("<SN>42</SN>"));
         assert!(xml.contains("<DeviceID>34020000001320000001</DeviceID>"));
         assert!(xml.contains("<StartTime>2026-01-01T00:00:00Z</StartTime>"));

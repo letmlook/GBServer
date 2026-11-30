@@ -31,25 +31,43 @@ fn response_correlation(xml: &str) -> Option<(u32, String)> {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
                 if depth == 0 {
-                    if root_seen || e.name().as_ref() != b"Response" { return None; }
+                    if root_seen || e.name().as_ref() != b"Response" {
+                        return None;
+                    }
                     root_seen = true;
                 } else if depth == 1 {
                     match e.name().as_ref() {
-                        b"SN" if sn.is_none() => { sn = Some(String::new()); current = Some("sn"); }
-                        b"DeviceID" if target.is_none() => { target = Some(String::new()); current = Some("target"); }
+                        b"SN" if sn.is_none() => {
+                            sn = Some(String::new());
+                            current = Some("sn");
+                        }
+                        b"DeviceID" if target.is_none() => {
+                            target = Some(String::new());
+                            current = Some("target");
+                        }
                         b"SN" | b"DeviceID" => return None,
                         _ => current = None,
                     }
-                } else if current.is_some() { return None; }
+                } else if current.is_some() {
+                    return None;
+                }
                 depth += 1;
             }
             Ok(Event::Text(e)) if depth == 2 && current.is_some() => {
                 let value = e.unescape().ok()?;
-                match current { Some("sn") => sn.as_mut()?.push_str(&value), Some("target") => target.as_mut()?.push_str(&value), _ => {} }
+                match current {
+                    Some("sn") => sn.as_mut()?.push_str(&value),
+                    Some("target") => target.as_mut()?.push_str(&value),
+                    _ => {}
+                }
             }
             Ok(Event::End(_)) => {
-                if depth == 0 { return None; }
-                if depth == 2 { current = None; }
+                if depth == 0 {
+                    return None;
+                }
+                if depth == 2 {
+                    current = None;
+                }
                 depth -= 1;
             }
             Ok(Event::Eof) => break,
@@ -57,20 +75,52 @@ fn response_correlation(xml: &str) -> Option<(u32, String)> {
             _ => {}
         }
     }
-    if !root_seen || depth != 0 { return None; }
+    if !root_seen || depth != 0 {
+        return None;
+    }
     let sn = sn?.trim().parse().ok()?;
     let target = target?.trim().to_string();
-    if target.is_empty() { return None; }
+    if target.is_empty() {
+        return None;
+    }
     Some((sn, target))
 }
 
-pub async fn persist_catalog_item(pool: &Pool, device_id: &str, ch: &crate::sip::gb28181::xml_parser::ChannelInfo) -> sqlx::Result<()> {
+pub async fn persist_catalog_item(
+    pool: &Pool,
+    device_id: &str,
+    ch: &crate::sip::gb28181::xml_parser::ChannelInfo,
+) -> sqlx::Result<()> {
     if crate::db::catalog_region::is_region_id(&ch.device_id) {
         return crate::db::catalog_region::upsert(pool, device_id, &ch.device_id, &ch.name).await;
     }
     let status = ch.status == "ON" || ch.status.eq_ignore_ascii_case("online");
     let parent_id = ch.parent_id.as_deref().unwrap_or(device_id);
-    db_device::upsert_channel_from_catalog_with_point_type(pool, device_id, &ch.device_id, &ch.name, ch.manufacturer.as_deref(), ch.model.as_deref(), ch.owner.as_deref().or(ch.management_unit.as_deref()), ch.civil_code.as_deref(), ch.address.as_deref(), Some(parent_id), status, ch.longitude, ch.latitude, ch.ptz_type, ch.has_audio, ch.sub_count, ch.secrecy, ch.parental, ch.point_type, ch.install_time.as_deref(), ch.contact_info.as_deref(), ch.record_save_days).await?;
+    db_device::upsert_channel_from_catalog_with_point_type(
+        pool,
+        device_id,
+        &ch.device_id,
+        &ch.name,
+        ch.manufacturer.as_deref(),
+        ch.model.as_deref(),
+        ch.owner.as_deref().or(ch.management_unit.as_deref()),
+        ch.civil_code.as_deref(),
+        ch.address.as_deref(),
+        Some(parent_id),
+        status,
+        ch.longitude,
+        ch.latitude,
+        ch.ptz_type,
+        ch.has_audio,
+        ch.sub_count,
+        ch.secrecy,
+        ch.parental,
+        ch.point_type,
+        ch.install_time.as_deref(),
+        ch.contact_info.as_deref(),
+        ch.record_save_days,
+    )
+    .await?;
     Ok(())
 }
 
@@ -275,24 +325,55 @@ impl CatalogSyncManager {
     /// Mark a failed send only if this is still the same query.
     pub fn fail_for_sn(&self, device_id: &str, sn: u32, error: String) {
         if let Some(mut session) = self.sessions.get_mut(device_id) {
-            if session.sn == sn && matches!(session.state, SyncState::Waiting | SyncState::Receiving) {
+            if session.sn == sn
+                && matches!(session.state, SyncState::Waiting | SyncState::Receiving)
+            {
                 session.set_failed(error);
             }
         }
     }
 
-    pub fn bind_query_transaction(&self, device_id: &str, sn: u32, call_id: &str, branch: &str, peer: std::net::SocketAddr) -> bool {
-        let Some(mut session) = self.sessions.get_mut(device_id) else { return false; };
-        if session.sn != sn || !matches!(session.state, SyncState::Waiting | SyncState::Receiving) { return false; }
-        session.query_transaction = Some(QueryTransaction { call_id: call_id.to_string(), branch: branch.to_string(), peer });
+    pub fn bind_query_transaction(
+        &self,
+        device_id: &str,
+        sn: u32,
+        call_id: &str,
+        branch: &str,
+        peer: std::net::SocketAddr,
+    ) -> bool {
+        let Some(mut session) = self.sessions.get_mut(device_id) else {
+            return false;
+        };
+        if session.sn != sn || !matches!(session.state, SyncState::Waiting | SyncState::Receiving) {
+            return false;
+        }
+        session.query_transaction = Some(QueryTransaction {
+            call_id: call_id.to_string(),
+            branch: branch.to_string(),
+            peer,
+        });
         true
     }
 
-    pub fn reject_query_response(&self, call_id: &str, cseq: &str, branch: &str, peer: std::net::SocketAddr, status: u16) -> bool {
-        if !(300..=699).contains(&status) || cseq.split_whitespace().collect::<Vec<_>>() != ["1", "MESSAGE"] { return false; }
+    pub fn reject_query_response(
+        &self,
+        call_id: &str,
+        cseq: &str,
+        branch: &str,
+        peer: std::net::SocketAddr,
+        status: u16,
+    ) -> bool {
+        if !(300..=699).contains(&status)
+            || cseq.split_whitespace().collect::<Vec<_>>() != ["1", "MESSAGE"]
+        {
+            return false;
+        }
         for mut entry in self.sessions.iter_mut() {
             let session = entry.value_mut();
-            let matches = session.query_transaction.as_ref().is_some_and(|tx| tx.call_id == call_id && tx.branch == branch && tx.peer == peer);
+            let matches = session
+                .query_transaction
+                .as_ref()
+                .is_some_and(|tx| tx.call_id == call_id && tx.branch == branch && tx.peer == peer);
             if matches && matches!(session.state, SyncState::Waiting | SyncState::Receiving) {
                 session.set_failed(format!("设备拒绝目录查询（SIP {status}）"));
                 return true;
@@ -310,7 +391,9 @@ impl CatalogSyncManager {
             return false;
         }
         if let Some(expected) = &session.expected_target {
-            return response_correlation(xml).as_ref().is_none_or(|(sn, target)| *sn != session.sn || target != expected);
+            return response_correlation(xml)
+                .as_ref()
+                .is_none_or(|(sn, target)| *sn != session.sn || target != expected);
         }
         crate::sip::gb28181::XmlParser::get_sn(xml).is_some_and(|sn| sn != session.sn)
     }
@@ -318,7 +401,9 @@ impl CatalogSyncManager {
     /// 处理收到的 Catalog 分页包（来自 handle_message 或 handle_notify）
     /// 返回 true 表示收齐声明的条目并完成入库
     pub async fn handle_packet(&self, device_id: &str, xml: &str) -> Result<bool, String> {
-        if self.is_stale_packet(device_id, xml) { return Ok(false); }
+        if self.is_stale_packet(device_id, xml) {
+            return Ok(false);
+        }
         let key = device_id.to_string();
         let packet_sn =
             CatalogSyncSession::extract_tag(xml, "SN").and_then(|s| s.parse::<u32>().ok());
@@ -393,8 +478,8 @@ impl CatalogSyncManager {
 
         for ch in channels {
             persist_catalog_item(&self.pool, device_id, &ch)
-            .await
-            .map_err(|e| e.to_string())?;
+                .await
+                .map_err(|e| e.to_string())?;
 
             count += 1;
         }
@@ -539,7 +624,10 @@ mod tests {
         assert!(manager.is_stale_packet("source", nested_only));
         let repeated = "<Response><SN>77</SN><DeviceID>3402</DeviceID><DeviceID>3402</DeviceID><SumNum>0</SumNum><DeviceList Num=\"0\"></DeviceList></Response>";
         assert!(manager.is_stale_packet("source", repeated));
-        assert_eq!(manager.get_session("source").unwrap().state, SyncState::Waiting);
+        assert_eq!(
+            manager.get_session("source").unwrap().state,
+            SyncState::Waiting
+        );
         let correct = "<Response><CmdType>Catalog</CmdType><SN>77</SN><DeviceID>3402</DeviceID><SumNum>0</SumNum><DeviceList Num=\"0\"></DeviceList></Response>";
         assert!(!manager.is_stale_packet("source", correct));
         assert!(manager.handle_packet("source", correct).await.unwrap());
@@ -556,7 +644,13 @@ mod tests {
             ("other", "1 MESSAGE", "branch-a", peer, 501),
             ("call-a", "2 MESSAGE", "branch-a", peer, 501),
             ("call-a", "1 MESSAGE", "other", peer, 501),
-            ("call-a", "1 MESSAGE", "branch-a", "127.0.0.1:5061".parse().unwrap(), 501),
+            (
+                "call-a",
+                "1 MESSAGE",
+                "branch-a",
+                "127.0.0.1:5061".parse().unwrap(),
+                501,
+            ),
             ("call-a", "1 MESSAGE", "branch-a", peer, 200),
         ] {
             assert!(!mgr.reject_query_response(call, cseq, branch, from, status));

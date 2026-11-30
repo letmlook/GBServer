@@ -356,7 +356,9 @@ pub fn parse_passive_video_target(
                     && label.len() <= 63
                     && !label.starts_with('-')
                     && !label.ends_with('-')
-                    && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
             })
         {
             return Err("invalid SDP connection address");
@@ -419,13 +421,34 @@ mod tests {
     #[test]
     fn passive_video_target_uses_video_scope_and_validates_endpoint() {
         let sdp = "v=0\r\nc=IN IP4 192.0.2.10\r\nm=audio 4000 RTP/AVP 8\r\nc=IN IP4 192.0.2.20\r\nm=video 5000 TCP/RTP/AVP 96\r\nc=IN IP4 192.0.2.30\r\n";
-        assert_eq!(parse_passive_video_target(sdp, Some("192.0.2.40")), Ok(("192.0.2.30".into(), 5000)));
-        assert_eq!(parse_passive_video_target("c=IN IP4 192.0.2.10\r\nm=video 5000 TCP/RTP/AVP 96\r\n", None), Ok(("192.0.2.10".into(), 5000)));
-        assert_eq!(parse_passive_video_target("m=video 5000 TCP/RTP/AVP 96\r\n", Some("192.0.2.40")), Ok(("192.0.2.40".into(), 5000)));
+        assert_eq!(
+            parse_passive_video_target(sdp, Some("192.0.2.40")),
+            Ok(("192.0.2.30".into(), 5000))
+        );
+        assert_eq!(
+            parse_passive_video_target(
+                "c=IN IP4 192.0.2.10\r\nm=video 5000 TCP/RTP/AVP 96\r\n",
+                None
+            ),
+            Ok(("192.0.2.10".into(), 5000))
+        );
+        assert_eq!(
+            parse_passive_video_target("m=video 5000 TCP/RTP/AVP 96\r\n", Some("192.0.2.40")),
+            Ok(("192.0.2.40".into(), 5000))
+        );
         assert_eq!(parse_passive_video_target("c=IN IP4 camera.example\r\nm=video 5000 TCP/RTP/AVP 96\r\nm=audio 4000 RTP/AVP 8\r\nc=IN IP4 192.0.2.20\r\n", None), Ok(("camera.example".into(), 5000)));
         assert!(parse_passive_video_target("m=video 5000 TCP/RTP/AVP 96\r\n", None).is_err());
-        for sdp in ["m=video 0 TCP/RTP/AVP 96\r\n", "m=video 5000 RTP/AVP 96\r\n", "m=audio 4000 RTP/AVP 8\r\n", "c=IN IP4 0.0.0.0\r\nm=video 5000 TCP/RTP/AVP 96\r\n", "c=IN IP4 192.0.2.10\r\nm=video 5000 TCP/RTP/AVP 96\r\nc=IN IP6 ::1\r\n"] {
-            assert!(parse_passive_video_target(sdp, Some("192.0.2.40")).is_err(), "{sdp}");
+        for sdp in [
+            "m=video 0 TCP/RTP/AVP 96\r\n",
+            "m=video 5000 RTP/AVP 96\r\n",
+            "m=audio 4000 RTP/AVP 8\r\n",
+            "c=IN IP4 0.0.0.0\r\nm=video 5000 TCP/RTP/AVP 96\r\n",
+            "c=IN IP4 192.0.2.10\r\nm=video 5000 TCP/RTP/AVP 96\r\nc=IN IP6 ::1\r\n",
+        ] {
+            assert!(
+                parse_passive_video_target(sdp, Some("192.0.2.40")).is_err(),
+                "{sdp}"
+            );
         }
     }
 

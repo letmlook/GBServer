@@ -61,7 +61,9 @@ pub(crate) async fn sqlite_pool_with_schema() -> db::Pool {
         });
     }
     let result = db::Pool::Sqlite(pool);
-    db::catalog_region::ensure_table(&result).await.expect("catalog region table");
+    db::catalog_region::ensure_table(&result)
+        .await
+        .expect("catalog region table");
     result
 }
 

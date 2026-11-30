@@ -30,17 +30,30 @@ pub async fn upsert(pool: &Pool, device_id: &str, region_id: &str, name: &str) -
     };
     let sql = sql.into_owned();
     let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
-    crate::dispatch_exec!(pool, |p| { sqlx::query(&sql).bind(device_id).bind(region_id).bind(name).bind(&now).execute(p) })?;
+    crate::dispatch_exec!(pool, |p| {
+        sqlx::query(&sql)
+            .bind(device_id)
+            .bind(region_id)
+            .bind(name)
+            .bind(&now)
+            .execute(p)
+    })?;
     Ok(())
 }
 
 pub async fn list_by_device(pool: &Pool, device_id: &str) -> sqlx::Result<Vec<CatalogRegion>> {
     let sql = pool.sql("SELECT device_id, region_id, name, update_time FROM gb_catalog_region WHERE device_id = ? ORDER BY region_id").into_owned();
-    crate::dispatch!(pool, |p| { sqlx::query_as::<_, CatalogRegion>(&sql).bind(device_id).fetch_all(p) })
+    crate::dispatch!(pool, |p| {
+        sqlx::query_as::<_, CatalogRegion>(&sql)
+            .bind(device_id)
+            .fetch_all(p)
+    })
 }
 
 pub async fn delete_for_device(pool: &Pool, device_id: &str) -> sqlx::Result<()> {
-    let sql = pool.sql("DELETE FROM gb_catalog_region WHERE device_id = ?").into_owned();
+    let sql = pool
+        .sql("DELETE FROM gb_catalog_region WHERE device_id = ?")
+        .into_owned();
     crate::dispatch_exec!(pool, |p| { sqlx::query(&sql).bind(device_id).execute(p) })?;
     Ok(())
 }
@@ -49,7 +62,11 @@ pub async fn delete_for_device(pool: &Pool, device_id: &str) -> sqlx::Result<()>
 /// overwriting a newer region update. Safe to repeat on every startup.
 pub async fn migrate_legacy(pool: &Pool) -> sqlx::Result<()> {
     #[derive(FromRow)]
-    struct Legacy { device_id: Option<String>, gb_device_id: Option<String>, name: Option<String> }
+    struct Legacy {
+        device_id: Option<String>,
+        gb_device_id: Option<String>,
+        name: Option<String>,
+    }
     let rows = crate::dispatch!(pool, |p| {
         sqlx::query_as::<_, Legacy>("SELECT device_id, gb_device_id, name FROM gb_device_channel WHERE LENGTH(gb_device_id) IN (2, 4, 6, 8)").fetch_all(p)
     })?;
@@ -60,10 +77,21 @@ pub async fn migrate_legacy(pool: &Pool) -> sqlx::Result<()> {
     let sql = sql.into_owned();
     let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
     for row in rows {
-        let (Some(device), Some(region)) = (row.device_id, row.gb_device_id) else { continue; };
-        if device.is_empty() || !is_region_id(&region) { continue; }
+        let (Some(device), Some(region)) = (row.device_id, row.gb_device_id) else {
+            continue;
+        };
+        if device.is_empty() || !is_region_id(&region) {
+            continue;
+        }
         let name = row.name.unwrap_or_default();
-        crate::dispatch_exec!(pool, |p| { sqlx::query(&sql).bind(&device).bind(&region).bind(&name).bind(&now).execute(p) })?;
+        crate::dispatch_exec!(pool, |p| {
+            sqlx::query(&sql)
+                .bind(&device)
+                .bind(&region)
+                .bind(&name)
+                .bind(&now)
+                .execute(p)
+        })?;
     }
     Ok(())
 }

@@ -104,14 +104,28 @@ pub async fn sync_status(
         let session = if requested_device_id.is_empty() {
             None
         } else {
-            server.catalog_sync_manager().get_session(&requested_device_id)
+            server
+                .catalog_sync_manager()
+                .get_session(&requested_device_id)
         };
-        let syncing = session.as_ref().map(|session| matches!(session.state,
-            crate::sip::gb28181::catalog_sync::SyncState::Waiting |
-            crate::sip::gb28181::catalog_sync::SyncState::Receiving
-        )).unwrap_or_else(|| requested_device_id.is_empty() && active_count > 0);
-        let total = session.as_ref().map(|s| i64::from(s.total_num)).unwrap_or(total);
-        let current = session.as_ref().map(|s| i64::from(s.received_items)).unwrap_or(if syncing { 0 } else { total });
+        let syncing = session
+            .as_ref()
+            .map(|session| {
+                matches!(
+                    session.state,
+                    crate::sip::gb28181::catalog_sync::SyncState::Waiting
+                        | crate::sip::gb28181::catalog_sync::SyncState::Receiving
+                )
+            })
+            .unwrap_or_else(|| requested_device_id.is_empty() && active_count > 0);
+        let total = session
+            .as_ref()
+            .map(|s| i64::from(s.total_num))
+            .unwrap_or(total);
+        let current = session
+            .as_ref()
+            .map(|s| i64::from(s.received_items))
+            .unwrap_or(if syncing { 0 } else { total });
         let error = session.as_ref().and_then(|s| s.error.clone());
         Json(ApiResult::success(serde_json::json!({
             "deviceId": if requested_device_id.is_empty() { serde_json::Value::Null } else { serde_json::json!(requested_device_id) },
@@ -214,12 +228,21 @@ fn valid_catalog_target(target: &str) -> bool {
 }
 
 fn validate_catalog_time_range(start: Option<&str>, end: Option<&str>) -> Result<(), String> {
-    let parse = |value: Option<&str>| -> Result<Option<chrono::DateTime<chrono::FixedOffset>>, String> {
-        value.filter(|v| !v.is_empty()).map(|v| chrono::DateTime::parse_from_rfc3339(v).map_err(|_| "时间必须使用带时区的 ISO 8601 格式".to_string())).transpose()
-    };
+    let parse =
+        |value: Option<&str>| -> Result<Option<chrono::DateTime<chrono::FixedOffset>>, String> {
+            value
+                .filter(|v| !v.is_empty())
+                .map(|v| {
+                    chrono::DateTime::parse_from_rfc3339(v)
+                        .map_err(|_| "时间必须使用带时区的 ISO 8601 格式".to_string())
+                })
+                .transpose()
+        };
     let (start, end) = (parse(start)?, parse(end)?);
     if let (Some(start), Some(end)) = (start, end) {
-        if start > end { return Err("开始时间不能晚于结束时间".to_string()); }
+        if start > end {
+            return Err("开始时间不能晚于结束时间".to_string());
+        }
     }
     Ok(())
 }
@@ -240,18 +263,45 @@ pub async fn device_sync_range(
     Query(range): Query<CatalogTimeRange>,
 ) -> Result<Json<ApiResult<serde_json::Value>>, AppError> {
     crate::handlers::authz::require_admin(&state, &headers).await?;
-    let start = range.start_time.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    let end = range.end_time.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    let target = range.target_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let start = range
+        .start_time
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let end = range
+        .end_time
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let target = range
+        .target_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     if start.is_none() && end.is_none() && target.is_none() {
-        return Err(AppError::business(ErrorCode::Error400, "至少提供查询目标或一个时间边界"));
+        return Err(AppError::business(
+            ErrorCode::Error400,
+            "至少提供查询目标或一个时间边界",
+        ));
     }
-    if target.is_some_and(|value| !valid_catalog_target(value)) { return Err(AppError::business(ErrorCode::Error400, "查询目标编号格式无效")); }
-    validate_catalog_time_range(start, end).map_err(|msg| AppError::business(ErrorCode::Error400, msg))?;
+    if target.is_some_and(|value| !valid_catalog_target(value)) {
+        return Err(AppError::business(
+            ErrorCode::Error400,
+            "查询目标编号格式无效",
+        ));
+    }
+    validate_catalog_time_range(start, end)
+        .map_err(|msg| AppError::business(ErrorCode::Error400, msg))?;
     Ok(run_device_sync(state, device_id, target, start, end).await)
 }
 
-async fn run_device_sync(state: AppState, device_id: String, target: Option<&str>, start: Option<&str>, end: Option<&str>) -> Json<ApiResult<serde_json::Value>> {
+async fn run_device_sync(
+    state: AppState,
+    device_id: String,
+    target: Option<&str>,
+    start: Option<&str>,
+    end: Option<&str>,
+) -> Json<ApiResult<serde_json::Value>> {
     let filtered = target.is_some() || start.is_some() || end.is_some();
     tracing::info!("Device sync requested for: {}", device_id);
 
@@ -259,7 +309,10 @@ async fn run_device_sync(state: AppState, device_id: String, target: Option<&str
         let server = &*sip_server;
         if let Some(device) = server.device_manager().get(&device_id).await {
             if device.online {
-                match server.send_catalog_query_to_target(&device_id, target, start, end).await {
+                match server
+                    .send_catalog_query_to_target(&device_id, target, start, end)
+                    .await
+                {
                     Ok(query_sn) => {
                         // 目录可能分多页返回（SumNum > 1），这里等设备把本次
                         // 同步（同一 device_id + sn）发完再回结果，最多等 8 秒。
@@ -276,7 +329,10 @@ async fn run_device_sync(state: AppState, device_id: String, target: Option<&str
                             mut error,
                         ) = ("waiting".to_string(), 0_i32, 0_i32, 0_i32, None::<String>);
                         loop {
-                            if let Some(sess) = manager.get_session(&device_id).filter(|sess| sess.sn == query_sn) {
+                            if let Some(sess) = manager
+                                .get_session(&device_id)
+                                .filter(|sess| sess.sn == query_sn)
+                            {
                                 total = sess.total_num;
                                 received = sess.received_num;
                                 received_items = sess.received_items;
@@ -308,7 +364,10 @@ async fn run_device_sync(state: AppState, device_id: String, target: Option<&str
                         // 并把差异写进 error，前端才判断得出结果。
                         if matches!(sync_state.as_str(), "waiting" | "receiving") {
                             manager.finalize_partial_for_sn(&device_id, query_sn, 8);
-                            if let Some(sess) = manager.get_session(&device_id).filter(|sess| sess.sn == query_sn) {
+                            if let Some(sess) = manager
+                                .get_session(&device_id)
+                                .filter(|sess| sess.sn == query_sn)
+                            {
                                 total = sess.total_num;
                                 received = sess.received_num;
                                 received_items = sess.received_items;
@@ -555,17 +614,13 @@ pub async fn subscribe_mobile_position(
     );
 
     // B29 P2：数据库写失败要如实上报，不能吞成"订阅已发送"。
-    let persisted = update_device_mobile_position_subscription(
-        &state.pool,
-        &device_id,
-        cycle as i32,
-        interval,
-    )
-    .await
-    .map_err(|e| {
-        tracing::error!("位置订阅写库失败 device={device_id}: {e}");
-        AppError::Db(e)
-    })?;
+    let persisted =
+        update_device_mobile_position_subscription(&state.pool, &device_id, cycle as i32, interval)
+            .await
+            .map_err(|e| {
+                tracing::error!("位置订阅写库失败 device={device_id}: {e}");
+                AppError::Db(e)
+            })?;
 
     if let Some(ref sip_server) = state.sip_server {
         let server = &*sip_server;
@@ -1244,7 +1299,9 @@ pub async fn device_catalog_regions(
     State(state): State<AppState>,
     Path(device_id): Path<String>,
 ) -> Result<Json<ApiResult<Vec<crate::db::catalog_region::CatalogRegion>>>, AppError> {
-    Ok(Json(ApiResult::success(crate::db::catalog_region::list_by_device(&state.pool, &device_id).await?)))
+    Ok(Json(ApiResult::success(
+        crate::db::catalog_region::list_by_device(&state.pool, &device_id).await?,
+    )))
 }
 
 /// POST /api/device/query/channel/audio
@@ -1929,21 +1986,31 @@ mod device_write_tests {
     }
     #[test]
     fn catalog_time_range_requires_valid_ordered_offsets() {
-        assert!(validate_catalog_time_range(Some("2026-01-01T00:00:00+08:00"), Some("2026-01-01T00:00:00Z")).is_ok());
+        assert!(validate_catalog_time_range(
+            Some("2026-01-01T00:00:00+08:00"),
+            Some("2026-01-01T00:00:00Z")
+        )
+        .is_ok());
         assert!(validate_catalog_time_range(None, Some("2026-01-01T00:00:00Z")).is_ok());
-        assert!(validate_catalog_time_range(Some("2026-01-02T00:00:00Z"), Some("2026-01-01T00:00:00Z")).is_err());
+        assert!(validate_catalog_time_range(
+            Some("2026-01-02T00:00:00Z"),
+            Some("2026-01-01T00:00:00Z")
+        )
+        .is_err());
         assert!(validate_catalog_time_range(Some("2026-01-01T00:00:00"), None).is_err());
         assert!(validate_catalog_time_range(Some("bad"), None).is_err());
     }
 
     #[test]
     fn catalog_target_requires_region_or_device_number() {
-        for id in ["34", "3402", "340201", "34020101", "34020000001310000001"] { assert!(valid_catalog_target(id)); }
-        for id in ["", "3", "340", "34020x", "3402000000131000000x"] { assert!(!valid_catalog_target(id)); }
+        for id in ["34", "3402", "340201", "34020101", "34020000001310000001"] {
+            assert!(valid_catalog_target(id));
+        }
+        for id in ["", "3", "340", "34020x", "3402000000131000000x"] {
+            assert!(!valid_catalog_target(id));
+        }
     }
-
 }
-
 
 #[cfg(test)]
 mod position_subscription_tests {

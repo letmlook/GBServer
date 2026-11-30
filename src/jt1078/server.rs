@@ -163,7 +163,10 @@ async fn feed_and_process(
             }
             ParsedMessage::Heartbeat => {
                 manager.register_terminal(&msg.phone, addr).await;
-                replies.push((msg.phone.clone(), build_common_ack(&msg.phone, msg.serial, msg.msg_id)));
+                replies.push((
+                    msg.phone.clone(),
+                    build_common_ack(&msg.phone, msg.serial, msg.msg_id),
+                ));
             }
             ParsedMessage::CommonResponse { .. } => {
                 // 终端通用应答（0x0001）**不需要**平台再回 0x8001 ——

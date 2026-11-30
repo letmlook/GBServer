@@ -1031,7 +1031,13 @@ mod tests {
     #[tokio::test]
     async fn media_loss_claim_is_exact_and_single_use() {
         let manager = InviteSessionManager::new();
-        let mut session = InviteSession::new("old", "dev", "channel", StreamType::Play, "127.0.0.1:5060".parse().unwrap());
+        let mut session = InviteSession::new(
+            "old",
+            "dev",
+            "channel",
+            StreamType::Play,
+            "127.0.0.1:5060".parse().unwrap(),
+        );
         session.set_zlm_stream("dev_channel", "rtp");
         session.status = InviteSessionStatus::Active;
         manager.create(session).await;

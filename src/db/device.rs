@@ -138,7 +138,9 @@ pub async fn update_channel_has_audio(
     has_audio: bool,
 ) -> sqlx::Result<u64> {
     let sql = pool
-        .sql(&format!("UPDATE gb_device_channel SET has_audio = ? WHERE id = ? AND {NOT_CATALOG_REGION}"))
+        .sql(&format!(
+            "UPDATE gb_device_channel SET has_audio = ? WHERE id = ? AND {NOT_CATALOG_REGION}"
+        ))
         .into_owned();
 
     let result = crate::dispatch_exec!(pool, |p| {
@@ -299,7 +301,9 @@ pub async fn update_device_mobile_position_subscription(
 /// Count total device channels across all devices
 pub async fn count_all_channels(pool: &Pool) -> sqlx::Result<i64> {
     let sql = pool
-        .sql(&format!("SELECT COUNT(*) FROM gb_device_channel WHERE {NOT_CATALOG_REGION}"))
+        .sql(&format!(
+            "SELECT COUNT(*) FROM gb_device_channel WHERE {NOT_CATALOG_REGION}"
+        ))
         .into_owned();
     return crate::dispatch!(pool, |p| {
         sqlx::query_scalar::<_, i64>(&sql).fetch_one(p)
@@ -621,7 +625,9 @@ pub async fn list_channels_filtered(
 
 pub async fn count_channels(pool: &Pool, device_id: &str) -> sqlx::Result<i64> {
     let sql = pool
-        .sql(&format!("SELECT COUNT(*) FROM gb_device_channel WHERE device_id = ? AND {NOT_CATALOG_REGION}"))
+        .sql(&format!(
+            "SELECT COUNT(*) FROM gb_device_channel WHERE device_id = ? AND {NOT_CATALOG_REGION}"
+        ))
         .into_owned();
     return crate::dispatch!(pool, |p| {
         sqlx::query_scalar::<_, i64>(&sql)
@@ -654,7 +660,9 @@ pub async fn get_channel_by_device_and_channel_id(
 /// 查询，该端点在路由里根本不存在。
 pub async fn get_channel_by_id(pool: &Pool, id: i64) -> sqlx::Result<Option<DeviceChannel>> {
     let sql = pool
-        .sql(&format!("SELECT {{}} FROM gb_device_channel WHERE id = ? AND {NOT_CATALOG_REGION}"))
+        .sql(&format!(
+            "SELECT {{}} FROM gb_device_channel WHERE id = ? AND {NOT_CATALOG_REGION}"
+        ))
         .replace("{}", DEVICE_CHANNEL_SELECT_COLUMNS);
     return crate::dispatch!(pool, |p| {
         sqlx::query_as::<_, DeviceChannel>(&sql)
@@ -719,25 +727,45 @@ pub async fn list_channels_for_device(
 }
 
 /// 通用通道列表：全量分页，支持 query(名称/通道号)、online(设备在线)、channel_type
-fn common_channel_where(query: Option<&str>, online: Option<bool>, channel_type: Option<i32>) -> crate::dyn_where::DynWhere {
+fn common_channel_where(
+    query: Option<&str>,
+    online: Option<bool>,
+    channel_type: Option<i32>,
+) -> crate::dyn_where::DynWhere {
     use crate::dyn_where::{BindValue, DynWhere};
     let mut w = DynWhere::new();
     w.add("NOT EXISTS (SELECT 1 FROM gb_catalog_region AS r WHERE r.device_id = c.device_id AND r.region_id = c.gb_device_id)", vec![]);
     if let Some(q) = query.map(str::trim).filter(|q| !q.is_empty()) {
         let like = format!("%{q}%");
-        w.add("(c.name LIKE ? OR c.gb_device_id LIKE ?)", vec![BindValue::Text(like.clone()), BindValue::Text(like)]);
+        w.add(
+            "(c.name LIKE ? OR c.gb_device_id LIKE ?)",
+            vec![BindValue::Text(like.clone()), BindValue::Text(like)],
+        );
     }
-    if let Some(online) = online { w.add("d.on_line = ?", vec![BindValue::Bool(online)]); }
-    if let Some(kind) = channel_type { w.add("c.channel_type = ?", vec![BindValue::Int(kind)]); }
+    if let Some(online) = online {
+        w.add("d.on_line = ?", vec![BindValue::Bool(online)]);
+    }
+    if let Some(kind) = channel_type {
+        w.add("c.channel_type = ?", vec![BindValue::Int(kind)]);
+    }
     w
 }
 
 fn common_channel_from(online: Option<bool>) -> &'static str {
-    if online.is_some() { "gb_device_channel c INNER JOIN gb_device d ON c.device_id = d.device_id" } else { "gb_device_channel c" }
+    if online.is_some() {
+        "gb_device_channel c INNER JOIN gb_device d ON c.device_id = d.device_id"
+    } else {
+        "gb_device_channel c"
+    }
 }
 
 pub async fn list_common_channels_paged(
-    pool: &Pool, page: u32, count: u32, query: Option<&str>, online: Option<bool>, channel_type: Option<i32>,
+    pool: &Pool,
+    page: u32,
+    count: u32,
+    query: Option<&str>,
+    online: Option<bool>,
+    channel_type: Option<i32>,
 ) -> sqlx::Result<Vec<DeviceChannel>> {
     use crate::dyn_where::BindValue;
     let count = count.min(100);
@@ -745,18 +773,36 @@ pub async fn list_common_channels_paged(
     let base = format!("SELECT c.* FROM {}", common_channel_from(online));
     let mut sql = where_.sql(&base, pool.dialect());
     if pool.dialect().is_postgres() {
-        sql.push_str(&format!(" ORDER BY c.id LIMIT ${} OFFSET ${}", where_.binds.len()+1, where_.binds.len()+2));
-    } else { sql.push_str(" ORDER BY c.id LIMIT ? OFFSET ?"); }
+        sql.push_str(&format!(
+            " ORDER BY c.id LIMIT ${} OFFSET ${}",
+            where_.binds.len() + 1,
+            where_.binds.len() + 2
+        ));
+    } else {
+        sql.push_str(" ORDER BY c.id LIMIT ? OFFSET ?");
+    }
     crate::dispatch!(pool, |p| {
         let mut q = sqlx::query_as::<_, DeviceChannel>(&sql);
         for bind in &where_.binds {
-            q = match bind { BindValue::Text(v) => q.bind(v.as_str()), BindValue::Int(v) => q.bind(*v), BindValue::Big(v) => q.bind(*v), BindValue::Bool(v) => q.bind(*v) };
+            q = match bind {
+                BindValue::Text(v) => q.bind(v.as_str()),
+                BindValue::Int(v) => q.bind(*v),
+                BindValue::Big(v) => q.bind(*v),
+                BindValue::Bool(v) => q.bind(*v),
+            };
         }
-        q.bind(i64::from(count)).bind(crate::pagination::offset(page,count)).fetch_all(p)
+        q.bind(i64::from(count))
+            .bind(crate::pagination::offset(page, count))
+            .fetch_all(p)
     })
 }
 
-pub async fn count_common_channels(pool: &Pool, query: Option<&str>, online: Option<bool>, channel_type: Option<i32>) -> sqlx::Result<i64> {
+pub async fn count_common_channels(
+    pool: &Pool,
+    query: Option<&str>,
+    online: Option<bool>,
+    channel_type: Option<i32>,
+) -> sqlx::Result<i64> {
     use crate::dyn_where::BindValue;
     let where_ = common_channel_where(query, online, channel_type);
     let base = format!("SELECT COUNT(*) FROM {}", common_channel_from(online));
@@ -764,7 +810,12 @@ pub async fn count_common_channels(pool: &Pool, query: Option<&str>, online: Opt
     crate::dispatch!(pool, |p| {
         let mut q = sqlx::query_scalar::<_, i64>(&sql);
         for bind in &where_.binds {
-            q = match bind { BindValue::Text(v) => q.bind(v.as_str()), BindValue::Int(v) => q.bind(*v), BindValue::Big(v) => q.bind(*v), BindValue::Bool(v) => q.bind(*v) };
+            q = match bind {
+                BindValue::Text(v) => q.bind(v.as_str()),
+                BindValue::Int(v) => q.bind(*v),
+                BindValue::Big(v) => q.bind(*v),
+                BindValue::Bool(v) => q.bind(*v),
+            };
         }
         q.fetch_one(p)
     })
@@ -1186,7 +1237,11 @@ pub async fn upsert_device(
 }
 
 pub async fn list_all_channels(pool: &Pool) -> sqlx::Result<Vec<DeviceChannel>> {
-    let sql = pool.sql(&format!("SELECT * FROM gb_device_channel WHERE {NOT_CATALOG_REGION}")).into_owned();
+    let sql = pool
+        .sql(&format!(
+            "SELECT * FROM gb_device_channel WHERE {NOT_CATALOG_REGION}"
+        ))
+        .into_owned();
     return crate::dispatch!(pool, |p| {
         sqlx::query_as::<_, DeviceChannel>(&sql).fetch_all(p)
     });
@@ -1254,7 +1309,9 @@ pub async fn batch_update_channel_status(
 /// 删除设备的所有通道
 pub async fn delete_channels_by_device(pool: &Pool, device_id: &str) -> sqlx::Result<u64> {
     let sql = pool
-        .sql(&format!("DELETE FROM gb_device_channel WHERE device_id = ? AND {NOT_CATALOG_REGION}"))
+        .sql(&format!(
+            "DELETE FROM gb_device_channel WHERE device_id = ? AND {NOT_CATALOG_REGION}"
+        ))
         .into_owned();
     let r = crate::dispatch_exec!(pool, |p| { sqlx::query(&sql).bind(device_id).execute(p) })?;
     Ok(r.rows_affected())
@@ -1263,7 +1320,9 @@ pub async fn delete_channels_by_device(pool: &Pool, device_id: &str) -> sqlx::Re
 /// 删除单个通道
 pub async fn delete_channel_by_id(pool: &Pool, id: i64) -> sqlx::Result<u64> {
     let sql = pool
-        .sql(&format!("DELETE FROM gb_device_channel WHERE id = ? AND {NOT_CATALOG_REGION}"))
+        .sql(&format!(
+            "DELETE FROM gb_device_channel WHERE id = ? AND {NOT_CATALOG_REGION}"
+        ))
         .into_owned();
     let r = crate::dispatch_exec!(pool, |p| { sqlx::query(&sql).bind(id).execute(p) })?;
     Ok(r.rows_affected())
@@ -1392,9 +1451,24 @@ pub async fn upsert_channel_from_catalog(
     secrecy: Option<i32>,
 ) -> sqlx::Result<bool> {
     upsert_channel_from_catalog_with_parental(
-        pool, device_id, channel_device_id, name, manufacturer, model, owner, civil_code,
-        address, parent_id, online, longitude, latitude, ptz_type, has_audio, sub_count,
-        secrecy, None,
+        pool,
+        device_id,
+        channel_device_id,
+        name,
+        manufacturer,
+        model,
+        owner,
+        civil_code,
+        address,
+        parent_id,
+        online,
+        longitude,
+        latitude,
+        ptz_type,
+        has_audio,
+        sub_count,
+        secrecy,
+        None,
     )
     .await
 }
@@ -1420,9 +1494,28 @@ pub async fn upsert_channel_from_catalog_with_parental(
     parental: Option<i32>,
 ) -> sqlx::Result<bool> {
     upsert_channel_from_catalog_with_point_type(
-        pool, device_id, channel_device_id, name, manufacturer, model, owner, civil_code,
-        address, parent_id, online, longitude, latitude, ptz_type, has_audio, sub_count,
-        secrecy, parental, None, None, None, None,
+        pool,
+        device_id,
+        channel_device_id,
+        name,
+        manufacturer,
+        model,
+        owner,
+        civil_code,
+        address,
+        parent_id,
+        online,
+        longitude,
+        latitude,
+        ptz_type,
+        has_audio,
+        sub_count,
+        secrecy,
+        parental,
+        None,
+        None,
+        None,
+        None,
     )
     .await
 }

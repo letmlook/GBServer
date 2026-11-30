@@ -187,7 +187,9 @@ impl XmlParser {
                         in_info = false;
                         current_channel = ChannelInfo::default();
                     }
-                    if name == "Info" && in_item { in_info = true; }
+                    if name == "Info" && in_item {
+                        in_info = true;
+                    }
                     current_tag = name;
                 }
                 Ok(Event::Empty(ref e)) => {
@@ -221,10 +223,18 @@ impl XmlParser {
                         "Model" => current_channel.model = Some(text),
                         "Owner" => current_channel.owner = Some(text),
                         "ManagementUnit" if in_info => current_channel.management_unit = Some(text),
-                        "PointType" if in_info => current_channel.point_type = text.parse::<i32>().ok().filter(|v| matches!(v, 1 | 2 | 3 | 9)),
+                        "PointType" if in_info => {
+                            current_channel.point_type = text
+                                .parse::<i32>()
+                                .ok()
+                                .filter(|v| matches!(v, 1 | 2 | 3 | 9))
+                        }
                         "InstallTime" if in_info => current_channel.install_time = Some(text),
                         "ContactInfo" if in_info => current_channel.contact_info = Some(text),
-                        "RecordSaveDays" if in_info => current_channel.record_save_days = text.parse::<i32>().ok().filter(|v| *v >= 0),
+                        "RecordSaveDays" if in_info => {
+                            current_channel.record_save_days =
+                                text.parse::<i32>().ok().filter(|v| *v >= 0)
+                        }
                         "CivilCode" => current_channel.civil_code = Some(text),
                         "Address" => current_channel.address = Some(text),
                         "Status" => current_channel.status = text,
@@ -255,7 +265,9 @@ impl XmlParser {
                 }
                 Ok(Event::End(ref e)) => {
                     let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
-                    if name == "Info" { in_info = false; }
+                    if name == "Info" {
+                        in_info = false;
+                    }
                     if name == "Item" && in_item {
                         channels.push(current_channel.clone());
                         in_item = false;
@@ -385,7 +397,10 @@ mod tests {
     fn catalog_2022_installation_details_are_scoped_and_validated() {
         let xml = r#"<Response><DeviceList><Item><DeviceID>a</DeviceID><ContactInfo>outside</ContactInfo><Info><InstallTime>2026-01-02T03:04:05Z</InstallTime><ContactInfo>A &amp; B</ContactInfo><RecordSaveDays>0</RecordSaveDays></Info></Item><Item><DeviceID>b</DeviceID><RecordSaveDays>4</RecordSaveDays><Info><RecordSaveDays>-1</RecordSaveDays></Info></Item></DeviceList></Response>"#;
         let (_, channels) = XmlParser::parse_catalog_channels(xml);
-        assert_eq!(channels[0].install_time.as_deref(), Some("2026-01-02T03:04:05Z"));
+        assert_eq!(
+            channels[0].install_time.as_deref(),
+            Some("2026-01-02T03:04:05Z")
+        );
         assert_eq!(channels[0].contact_info.as_deref(), Some("A & B"));
         assert_eq!(channels[0].record_save_days, Some(0));
         assert_eq!(channels[1].record_save_days, None);
@@ -433,6 +448,9 @@ mod tests {
     fn catalog_parses_parental_flag_and_rejects_invalid_values() {
         let xml = "<Response><DeviceList><Item><DeviceID>parent</DeviceID><Parental>1</Parental></Item><Item><DeviceID>camera</DeviceID><Parental>0</Parental></Item><Item><DeviceID>bad</DeviceID><Parental>2</Parental></Item><Item><DeviceID>unknown</DeviceID></Item></DeviceList></Response>";
         let (_, items) = XmlParser::parse_catalog_channels(xml);
-        assert_eq!(items.iter().map(|item| item.parental).collect::<Vec<_>>(), vec![Some(1), Some(0), None, None]);
+        assert_eq!(
+            items.iter().map(|item| item.parental).collect::<Vec<_>>(),
+            vec![Some(1), Some(0), None, None]
+        );
     }
 }

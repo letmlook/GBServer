@@ -290,7 +290,8 @@ impl SipResponse {
 
     pub fn set_header(&mut self, name: &str, value: &str) {
         let name = name.to_ascii_lowercase();
-        self.headers.insert(canonical_header_name(&name).to_string(), value.to_string());
+        self.headers
+            .insert(canonical_header_name(&name).to_string(), value.to_string());
     }
 
     pub fn is_success(&self) -> bool {

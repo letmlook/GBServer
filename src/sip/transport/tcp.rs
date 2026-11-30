@@ -484,7 +484,10 @@ pub(crate) async fn send_sip_out_with_route_hook(
         routes.get(&addr).map(|r| r.value().clone())
     };
     if let Some(mgr) = exact {
-        before_send(SentSipRoute { over_tcp: true, peer: addr })?;
+        before_send(SentSipRoute {
+            over_tcp: true,
+            peer: addr,
+        })?;
         match mgr.send_to(&addr, tcp_message).await {
             Ok(true) => {
                 tracing::debug!("SIP request sent over TCP to {}", addr);
@@ -515,7 +518,10 @@ pub(crate) async fn send_sip_out_with_route_hook(
             .map(|entry| (*entry.key(), entry.value().clone())),
     );
     if let Some((mgr, tcp_addr)) = by_ip {
-        before_send(SentSipRoute { over_tcp: true, peer: tcp_addr })?;
+        before_send(SentSipRoute {
+            over_tcp: true,
+            peer: tcp_addr,
+        })?;
         match mgr.send_to(&tcp_addr, tcp_message).await {
             Ok(true) => {
                 tracing::debug!("SIP request sent over TCP to {} (按 IP 匹配)", tcp_addr);
@@ -531,7 +537,10 @@ pub(crate) async fn send_sip_out_with_route_hook(
         }
     }
 
-    before_send(SentSipRoute { over_tcp: false, peer: addr })?;
+    before_send(SentSipRoute {
+        over_tcp: false,
+        peer: addr,
+    })?;
     udp.send_to(udp_message.as_bytes(), addr).await?;
     Ok(SentSipRoute {
         over_tcp: false,
@@ -652,16 +661,21 @@ mod outbound_transport_tests {
         let udp_peer_addr = udp_peer.local_addr().unwrap();
 
         let msg = "BYE sip:dev@127.0.0.1 SIP/2.0\r\nCall-ID: tcp-test\r\n\r\n";
-        let route = send_sip_out_with_variants(&udp, listen_addr, "udp variant", msg).await.unwrap();
+        let route = send_sip_out_with_variants(&udp, listen_addr, "udp variant", msg)
+            .await
+            .unwrap();
         assert!(route.over_tcp, "存在 TCP 连接时必须走 TCP");
 
         // 设备侧应收到完整消息
         let (mut accepted, _) = listener.accept().await.unwrap();
         let mut buf = vec![0u8; msg.len()];
-        tokio::time::timeout(std::time::Duration::from_secs(2), accepted.read_exact(&mut buf))
-            .await
-            .unwrap()
-            .unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            accepted.read_exact(&mut buf),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(String::from_utf8_lossy(&buf), msg);
 
         // UDP 侧不应有任何数据
@@ -680,7 +694,8 @@ mod outbound_transport_tests {
         // 同一管理器还有另一 IP 的设备时，不能重复计数目标连接。
         let other_addr: SocketAddr = "192.0.2.123:5060".parse().unwrap();
         let other_client = TokioTcpStream::connect(listen_addr).await.unwrap();
-        mgr.add_connection(other_addr, other_client.into_split().1).await;
+        mgr.add_connection(other_addr, other_client.into_split().1)
+            .await;
         tcp_response_routes().insert(other_addr, mgr.clone());
 
         // 精确地址未命中时按 IP 兜底：换一个端口仍应命中同 IP 的连接
@@ -688,10 +703,13 @@ mod outbound_transport_tests {
         let route = send_sip_out_with_route(&udp, alt_addr, msg).await.unwrap();
         assert!(route.over_tcp);
         assert_eq!(route.peer, listen_addr);
-        tokio::time::timeout(std::time::Duration::from_secs(2), accepted.read_exact(&mut buf))
-            .await
-            .unwrap()
-            .unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            accepted.read_exact(&mut buf),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(String::from_utf8_lossy(&buf), msg);
 
         tcp_response_routes().remove(&listen_addr);
@@ -708,7 +726,9 @@ mod outbound_transport_tests {
         let peer_addr = peer.local_addr().unwrap();
 
         let msg = "MESSAGE sip:dev@127.0.0.1 SIP/2.0\r\nCall-ID: udp-test\r\n\r\n";
-        let route = send_sip_out_with_variants(&udp, peer_addr, msg, "tcp variant").await.unwrap();
+        let route = send_sip_out_with_variants(&udp, peer_addr, msg, "tcp variant")
+            .await
+            .unwrap();
         assert!(!route.over_tcp, "无 TCP 连接时必须如实报告走了 UDP");
         assert_eq!(route.peer, peer_addr);
 
