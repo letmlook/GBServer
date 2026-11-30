@@ -14,6 +14,8 @@ CANCEL、To 里没有平台的 tag。这里让模拟器从它自己的端口发�
   4. 抄走平台自己发出的那路点播的 Call-ID 与 Via branch 发 CANCEL：只回 481，
      直播流不受影响。
   5. 不认识的对话：只回 481。
+  6. 没在平台登记过的来电方 INVITE（B50）：只回 403，ZLM 上不开收流端口；
+     已登记设备的 INVITE 照常（第 1 段）。
 
 模拟器用 `--rx-journal` 记下收到的每条报文，用 `--sip-command-dir` 发出脚本写好的报文。
 隔离环境（后端、临时 ZLM 容器、端口）与 `verify_playback_restart_runtime.py` 相同。
@@ -137,19 +139,23 @@ class Device:
 
     def invite(self, call_id, branch, channel):
         """设备主动 INVITE 平台：把通道的流推给平台开的收流端口。"""
+        return self.invite_as(DEVICE_ID, call_id, branch, channel)
+
+    def invite_as(self, caller, call_id, branch, channel):
+        """同上，但来电方编号可指定：用来冒充一个没在平台登记过的设备。"""
         device = f"{self.address[0]}:{self.address[1]}"
         body = (
-            f"v=0\r\no={DEVICE_ID} 0 0 IN IP4 {self.address[0]}\r\ns=Play\r\n"
+            f"v=0\r\no={caller} 0 0 IN IP4 {self.address[0]}\r\ns=Play\r\n"
             f"c=IN IP4 {self.address[0]}\r\nt=0 0\r\nm=video 10000 RTP/AVP 96\r\n"
             f"a=sendonly\r\na=rtpmap:96 PS/90000\r\ny=0100000001\r\n"
         )
         return (
             f"INVITE sip:{channel}@{self.platform[0]}:{self.platform[1]} SIP/2.0\r\n"
             f"Via: {self.via(branch)}\r\n"
-            f"From: <sip:{DEVICE_ID}@{device}>;tag=device-{call_id}\r\n"
+            f"From: <sip:{caller}@{device}>;tag=device-{call_id}\r\n"
             f"To: <sip:{channel}@{self.platform[0]}>\r\n"
             f"Call-ID: {call_id}\r\nCSeq: 1 INVITE\r\n"
-            f"Contact: <sip:{DEVICE_ID}@{device}>\r\n"
+            f"Contact: <sip:{caller}@{device}>\r\n"
             f"Content-Type: application/SDP\r\nMax-Forwards: 70\r\n"
             f"Content-Length: {len(body.encode())}\r\n\r\n{body}"
         )
@@ -298,6 +304,21 @@ def a_cancel_for_an_unknown_dialog(device, channel):
     print("CANCEL for an unknown dialog: 481 only, nothing else sent", flush=True)
 
 
+def an_invite_from_an_unregistered_caller(device, zlm, secret, channel):
+    """第 6 段：没在平台登记过的来电方 INVITE —— 只回 403，ZLM 上不开端口。"""
+    stranger = "34020000009999000001"
+    call_id, branch = "invite-stranger", "z9hG4bKinvite-stranger"
+    before = listeners(zlm, secret)
+    device.send("invite-stranger", device.invite_as(stranger, call_id, branch, channel))
+    settled()
+    time.sleep(1.0)
+    answers = [(code, cseq) for code, cseq, _ in device.responses(call_id)]
+    assert answers == [(403, "1 INVITE")], answers
+    assert listeners(zlm, secret) == before, "a listener was opened for an unregistered caller"
+    print(f"INVITE from an unregistered caller ({stranger}): 403 only; "
+          f"listeners unchanged ({len(before)} open)", flush=True)
+
+
 def start_mock(args, root, bye_report, device):
     log_path = root / "mock.log"
     output = log_path.open("wb+")
@@ -376,6 +397,7 @@ def run(args, root):
         a_late_cancel_changes_nothing(device, zlm, secret, channel)
         a_cancel_naming_the_platforms_own_dialog(device, base, token, zlm, secret, channel, bye_path)
         a_cancel_for_an_unknown_dialog(device, channel)
+        an_invite_from_an_unregistered_caller(device, zlm, secret, channel)
     finally:
         stop(mock)
         if mock_output is not None:

@@ -2587,6 +2587,7 @@ impl SipServer {
                     req,
                     addr,
                     config,
+                    device_manager,
                     session_manager,
                     invite_session_manager,
                     talk_manager,
@@ -3113,6 +3114,37 @@ impl SipServer {
         Ok(())
     }
 
+    /// 入站 INVITE 闸门用的「当前登记地址」（IP）。
+    ///
+    /// 地址与 `registered_signal_ip` 是同一份（只由带摘要鉴权的 REGISTER 写入），但多一条：
+    /// 设备必须**此刻**是在线登记状态。注册过期后 `unregister` 只把内存里的条目标成离线、
+    /// 地址还留着 —— Keepalive 闸门据此仍认它的心跳（心跳本来就用于续活），而 INVITE 会
+    /// 让平台开收流端口，不该再认一个已经离线的登记。重启后在线设备由
+    /// `restore_online_devices_from_db` 恢复成在线条目，所以重启本身不会把它们挡在外面。
+    ///
+    /// 内存里**没有**这个设备时才查库（且要求库里是在线行）。查不到就返回 `None`，
+    /// 调用方据此拒绝这次 INVITE。
+    async fn registered_invite_source_ip(
+        device_manager: &Arc<DeviceManager>,
+        pool: &Pool,
+        device_id: &str,
+    ) -> Option<String> {
+        if let Some(device) = device_manager.get(device_id).await {
+            if !device.online {
+                return None;
+            }
+            return device.addr.map(|addr| addr.ip().to_string());
+        }
+        match db_device::get_device_by_device_id(pool, device_id).await {
+            Ok(Some(d)) if d.on_line == Some(true) => d.ip,
+            Ok(_) => None,
+            Err(e) => {
+                tracing::debug!("查询设备 {} 的已登记地址失败: {}", device_id, e);
+                None
+            }
+        }
+    }
+
     /// 取某设备**已登记**的信令地址（IP），用于 Keepalive 的来源校验。
     ///
     /// 「已登记」= 带摘要鉴权的 REGISTER 写下的那个地址：
@@ -3568,6 +3600,7 @@ impl SipServer {
         req: SipRequest,
         addr: SocketAddr,
         config: &Arc<SipConfig>,
+        device_manager: &Arc<DeviceManager>,
         session_manager: &Arc<SessionManager>,
         invite_session_manager: &Arc<InviteSessionManager>,
         talk_manager: &Arc<TalkManager>,
@@ -3619,6 +3652,62 @@ impl SipServer {
             call_id
         );
 
+        // ── B50：来电方身份闸门 ──────────────────────────────────────────────
+        //
+        // 入站 INVITE 会让平台开收流端口（设备呼入、对讲回呼），或把本级的流推向
+        // 对方 SDP 给的地址（上级平台点播本级通道）。此前这里不看来电方是谁：任何能访问
+        // SIP 端口的主机报一个设备号、带一段 SDP 发一条 INVITE，平台就给它开端口，
+        // 只剩端口池上限和超时清理兜底。
+        //
+        // 判据与 Keepalive 的安全闸门（B32）同一口径：
+        //   * 设备呼入：`registered_invite_source_ip` 给出带摘要鉴权的 REGISTER 写下的地址，
+        //     且设备此刻是在线登记状态（注册过期的登记不再算数），来源 IP 与之相同才放行。
+        //     只比 IP 不比端口 —— NAT 换源端口很常见，对讲回呼也常用新的源端口。
+        //   * 上级平台点播本级通道：来电方是**已配置的上级平台**（按国标 ID），它不是
+        //     注册到本级的设备，不适用上面的判据。
+        // 不满足时回 403，不开端口、不建会话。`[sip] require_registered_invite = false`
+        // 回到旧行为。
+        //
+        // 局限如实写在这里：UDP 上来源 IP 可以被同网段的主机伪造，这道闸门把「任意主机」
+        // 收紧到「知道某台在线设备的编号、并能冒用它的地址」，不是对 INVITE 的鉴权。
+        let is_upstream = !from_device.is_empty()
+            && crate::db::platform::get_by_server_gb_id(pool, &from_device)
+                .await
+                .ok()
+                .flatten()
+                .is_some();
+        if config.require_registered_invite && !is_upstream {
+            let registered_ip =
+                Self::registered_invite_source_ip(device_manager, pool, &from_device).await;
+            if !crate::sip::gb28181::device::keepalive_source_allowed(
+                &addr,
+                registered_ip.as_deref(),
+            ) {
+                tracing::warn!(
+                    "入站 INVITE 被拒绝：来电方 {} 没有与来源 {} 一致的已登记地址（已登记 {:?}）—— \
+                     未开收流端口、未建会话（Call-ID={}）",
+                    from_device,
+                    addr,
+                    registered_ip,
+                    call_id
+                );
+                let response = Parser::generate_response(
+                    403,
+                    "Forbidden",
+                    &[
+                        ("Via", &response_via),
+                        ("From", &from),
+                        ("To", &to),
+                        ("Call-ID", &call_id),
+                        ("CSeq", &cseq),
+                    ],
+                    None,
+                );
+                Self::send_response(socket, addr, &response).await?;
+                return Ok(());
+            }
+        }
+
         let sdp_request_body = req.body.clone();
         let (stream_type, ssrc, _sdp_info) = if let Some(body) = &req.body {
             let sdp_info = Self::parse_sdp(body);
@@ -3646,36 +3735,29 @@ impl SipServer {
             .await;
         }
 
-        // ── 级联：来电方是**已注册的上级平台** → 上级点播本级通道 ──
+        // ── 级联：来电方是**已配置的上级平台** → 上级点播本级通道 ──
         //
         // 这与"设备呼入平台"语义完全不同：请求 URI 指向的是**本级通道**，
         // 对方 SDP 给的是**它自己的收流地址**，我们要把本级的流推过去。
         // 必须先判定身份，否则会走进下面的"设备呼入"逻辑（去解析设备 SDP、
         // 开 RTP server），既做不成级联，还会污染设备会话表。
-        if !from_device.is_empty() {
-            let is_upstream = crate::db::platform::get_by_server_gb_id(pool, &from_device)
-                .await
-                .ok()
-                .flatten()
-                .is_some();
-            if is_upstream {
-                return Self::handle_cascade_pull_invite(
-                    &req,
-                    addr,
-                    config,
-                    pool,
-                    zlm_client,
-                    socket,
-                    send_rtp_manager,
-                    &from_device,
-                    &from,
-                    &to,
-                    &response_via,
-                    &call_id,
-                    &cseq,
-                )
-                .await;
-            }
+        if is_upstream {
+            return Self::handle_cascade_pull_invite(
+                &req,
+                addr,
+                config,
+                pool,
+                zlm_client,
+                socket,
+                send_rtp_manager,
+                &from_device,
+                &from,
+                &to,
+                &response_via,
+                &call_id,
+                &cseq,
+            )
+            .await;
         }
 
         let channel_id = Self::extract_channel_id(&req.uri);
@@ -14340,6 +14422,7 @@ mod cancel_tests {
     struct Rig {
         state: crate::AppState,
         config: Arc<SipConfig>,
+        devices: Arc<DeviceManager>,
         sessions: Arc<SessionManager>,
         invites: Arc<InviteSessionManager>,
         talks: Arc<TalkManager>,
@@ -14356,6 +14439,15 @@ mod cancel_tests {
         }
 
         async fn start_with(block_open: bool, fail_open: bool) -> Self {
+            Self::build(block_open, fail_open, true).await
+        }
+
+        /// 设备管理器里不登记任何设备：闸门用例里「内存里没有这个设备」的形态。
+        async fn start_with_no_registered_device(block_open: bool) -> Self {
+            Self::build(block_open, false, false).await
+        }
+
+        async fn build(block_open: bool, fail_open: bool, register_device: bool) -> Self {
             let zlm = Arc::new(FakeZlm {
                 opened: tokio::sync::Notify::new(),
                 release: tokio::sync::Notify::new(),
@@ -14416,15 +14508,24 @@ mod cancel_tests {
                 "secret",
             ));
             let web = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            let peer = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let devices = Arc::new(DeviceManager::new());
+            // 既有的用例都是「已登记设备」的 INVITE：登记在别的端口上，闸门只比 IP。
+            if register_device {
+                devices
+                    .register(DEVICE, "127.0.0.1:5060".parse().unwrap())
+                    .await;
+            }
             Self {
                 state: crate::test_support::app_state().await,
                 config: Arc::new(SipConfig::default()),
+                devices,
                 sessions: Arc::new(SessionManager::new()),
                 invites: Arc::new(InviteSessionManager::new()),
                 talks: Arc::new(TalkManager::new()),
                 client,
                 platform: Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()),
-                peer: Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()),
+                peer,
                 zlm,
                 _web: web,
             }
@@ -14438,16 +14539,21 @@ mod cancel_tests {
         }
 
         fn invite(call_id: &str, stream_type: &str) -> String {
+            Self::invite_from(DEVICE, call_id, stream_type)
+        }
+
+        /// 来电方编号可指定：闸门用例要让没在平台登记过的编号打进来。
+        fn invite_from(caller: &str, call_id: &str, stream_type: &str) -> String {
             let body = format!(
-                "v=0\r\no={DEVICE} 0 0 IN IP4 127.0.0.1\r\ns={stream_type}\r\n\
+                "v=0\r\no={caller} 0 0 IN IP4 127.0.0.1\r\ns={stream_type}\r\n\
                  c=IN IP4 127.0.0.1\r\nt=0 0\r\nm=video 10000 RTP/AVP 96\r\n\
                  a=sendonly\r\na=rtpmap:96 PS/90000\r\ny=0100000001\r\n"
             );
             format!(
                 "INVITE sip:{CHANNEL}@127.0.0.1 SIP/2.0\r\nVia: {}\r\n\
-                 From: <sip:{DEVICE}@device>;tag=device\r\nTo: <sip:{CHANNEL}@platform>\r\n\
+                 From: <sip:{caller}@device>;tag=device\r\nTo: <sip:{CHANNEL}@platform>\r\n\
                  Call-ID: {call_id}\r\nCSeq: 1 INVITE\r\n\
-                 Contact: <sip:{DEVICE}@device:5060>\r\nContent-Type: application/SDP\r\n\
+                 Contact: <sip:{caller}@device:5060>\r\nContent-Type: application/SDP\r\n\
                  Max-Forwards: 70\r\nContent-Length: {}\r\n\r\n{body}",
                 via(BRANCH),
                 body.len()
@@ -14504,6 +14610,7 @@ mod cancel_tests {
                 Self::request(text),
                 self.peer.local_addr().unwrap(),
                 &self.config,
+                &self.devices,
                 &self.sessions,
                 &self.invites,
                 &self.talks,
@@ -14650,9 +14757,10 @@ mod cancel_tests {
     #[tokio::test]
     async fn a_pending_inbound_invite_cancelled_while_its_port_was_opening_is_not_answered() {
         let rig = Rig::start(true).await;
-        let (state, config, sessions, invites, talks, client, platform, peer) = (
+        let (state, config, devices, sessions, invites, talks, client, platform, peer) = (
             rig.state.clone(),
             rig.config.clone(),
+            rig.devices.clone(),
             rig.sessions.clone(),
             rig.invites.clone(),
             rig.talks.clone(),
@@ -14665,6 +14773,7 @@ mod cancel_tests {
                 Rig::request(&Rig::invite("inbound", "Play")),
                 peer.local_addr().unwrap(),
                 &config,
+                &devices,
                 &sessions,
                 &invites,
                 &talks,
@@ -14696,9 +14805,10 @@ mod cancel_tests {
     #[tokio::test]
     async fn a_pending_talk_invite_cancelled_while_its_port_was_opening_is_not_answered() {
         let rig = Rig::start(true).await;
-        let (state, config, sessions, invites, talks, client, platform, peer) = (
+        let (state, config, devices, sessions, invites, talks, client, platform, peer) = (
             rig.state.clone(),
             rig.config.clone(),
+            rig.devices.clone(),
             rig.sessions.clone(),
             rig.invites.clone(),
             rig.talks.clone(),
@@ -14711,6 +14821,7 @@ mod cancel_tests {
                 Rig::request(&Rig::invite("talk-inbound", "Talk")),
                 peer.local_addr().unwrap(),
                 &config,
+                &devices,
                 &sessions,
                 &invites,
                 &talks,
@@ -14737,9 +14848,10 @@ mod cancel_tests {
     #[tokio::test]
     async fn an_inbound_invite_cancelled_before_ringing_opens_no_port() {
         let rig = Rig::start(false).await;
-        let (state, config, sessions, invites, talks, client, platform, peer) = (
+        let (state, config, devices, sessions, invites, talks, client, platform, peer) = (
             rig.state.clone(),
             rig.config.clone(),
+            rig.devices.clone(),
             rig.sessions.clone(),
             rig.invites.clone(),
             rig.talks.clone(),
@@ -14752,6 +14864,7 @@ mod cancel_tests {
                 Rig::request(&Rig::invite("early", "Play")),
                 peer.local_addr().unwrap(),
                 &config,
+                &devices,
                 &sessions,
                 &invites,
                 &talks,
@@ -14961,9 +15074,10 @@ mod cancel_tests {
     #[tokio::test]
     async fn a_talk_invite_cancelled_before_ringing_opens_no_port() {
         let rig = Rig::start(false).await;
-        let (state, config, sessions, invites, talks, client, platform, peer) = (
+        let (state, config, devices, sessions, invites, talks, client, platform, peer) = (
             rig.state.clone(),
             rig.config.clone(),
+            rig.devices.clone(),
             rig.sessions.clone(),
             rig.invites.clone(),
             rig.talks.clone(),
@@ -14976,6 +15090,7 @@ mod cancel_tests {
                 Rig::request(&Rig::invite("talk-early", "Talk")),
                 peer.local_addr().unwrap(),
                 &config,
+                &devices,
                 &sessions,
                 &invites,
                 &talks,
@@ -15016,9 +15131,10 @@ mod cancel_tests {
     #[tokio::test]
     async fn a_cancelled_invite_is_not_answered_with_503_when_its_port_failed_to_open() {
         let rig = Rig::start_with(true, true).await;
-        let (state, config, sessions, invites, talks, client, platform, peer) = (
+        let (state, config, devices, sessions, invites, talks, client, platform, peer) = (
             rig.state.clone(),
             rig.config.clone(),
+            rig.devices.clone(),
             rig.sessions.clone(),
             rig.invites.clone(),
             rig.talks.clone(),
@@ -15031,6 +15147,7 @@ mod cancel_tests {
                 Rig::request(&Rig::invite("port-failed", "Play")),
                 peer.local_addr().unwrap(),
                 &config,
+                &devices,
                 &sessions,
                 &invites,
                 &talks,
@@ -15061,9 +15178,10 @@ mod cancel_tests {
     #[tokio::test]
     async fn a_cancelled_talk_invite_is_not_answered_with_503_when_its_port_failed_to_open() {
         let rig = Rig::start_with(true, true).await;
-        let (state, config, sessions, invites, talks, client, platform, peer) = (
+        let (state, config, devices, sessions, invites, talks, client, platform, peer) = (
             rig.state.clone(),
             rig.config.clone(),
+            rig.devices.clone(),
             rig.sessions.clone(),
             rig.invites.clone(),
             rig.talks.clone(),
@@ -15076,6 +15194,7 @@ mod cancel_tests {
                 Rig::request(&Rig::invite("talk-port-failed", "Talk")),
                 peer.local_addr().unwrap(),
                 &config,
+                &devices,
                 &sessions,
                 &invites,
                 &talks,
@@ -15120,6 +15239,251 @@ mod cancel_tests {
 
         rig.deliver_cancel("still-waiting", BRANCH).await;
         assert_eq!(codes(&rig.responses().await), [200]);
+        rig._web.abort();
+    }
+
+    // ── B50：入站 INVITE 的来电方闸门 ─────────────────────────────────────
+    //
+    // 此前 handle_invite 不看来电方是谁：任何能访问 SIP 端口的主机报一个设备号、
+    // 带一段 SDP 发一条 INVITE，平台就给它开收流端口。
+
+    async fn device_row(pool: &crate::db::Pool, ip: &str) {
+        crate::dispatch_exec!(pool, |p| {
+            sqlx::query(
+                "INSERT INTO gb_device (device_id, ip, port, on_line, create_time, update_time) \
+                 VALUES (?, ?, 5060, 1, '2026-01-01 00:00:00', '2026-01-01 00:00:00') \
+                 ON CONFLICT(device_id) DO UPDATE SET ip = excluded.ip, on_line = 1",
+            )
+            .bind(DEVICE)
+            .bind(ip)
+            .execute(p)
+        })
+        .unwrap();
+    }
+
+    /// 从没在平台登记过的来电方：403，不开端口、不建会话；应答带上原事务的各个头。
+    #[tokio::test]
+    async fn an_invite_from_a_caller_that_never_registered_is_refused_without_opening_a_port() {
+        const STRANGER: &str = "34020000009999000001";
+        let rig = Rig::start(false).await;
+        rig.deliver_invite(
+            &Rig::invite_from(STRANGER, "gate-stranger", "Play"),
+            &Arc::new(SendRtpManager::new()),
+        )
+        .await;
+
+        let responses = rig.responses().await;
+        assert_eq!(codes(&responses), [403]);
+        let refusal = &responses[0];
+        assert_eq!(header(refusal, "Call-ID"), "gate-stranger");
+        assert_eq!(header(refusal, "CSeq"), "1 INVITE");
+        assert_eq!(
+            header(refusal, "From"),
+            format!("<sip:{STRANGER}@device>;tag=device")
+        );
+        assert_eq!(
+            rig.opens(),
+            0,
+            "no RTP port may be opened for an unknown caller"
+        );
+        assert!(
+            rig.sessions.get("gate-unregistered").await.is_none(),
+            "no session may be created"
+        );
+        rig._web.abort();
+    }
+
+    /// 登记过但注册已过期（`unregister` 只标离线、地址还留着）：不再算已登记，403。
+    #[tokio::test]
+    async fn an_invite_from_a_device_whose_registration_expired_is_refused() {
+        let rig = Rig::start(false).await;
+        // 先确认它此刻是被认的，再看登记过期后的差别。
+        rig.deliver_invite(
+            &Rig::invite("gate-before-expiry", "Play"),
+            &Arc::new(SendRtpManager::new()),
+        )
+        .await;
+        assert_eq!(codes(&rig.responses().await), [100, 180, 200]);
+        assert_eq!(rig.opens(), 1);
+
+        rig.devices.unregister(DEVICE).await;
+        rig.deliver_invite(
+            &Rig::invite("gate-expired", "Play"),
+            &Arc::new(SendRtpManager::new()),
+        )
+        .await;
+        assert_eq!(codes(&rig.responses().await), [403]);
+        assert_eq!(rig.opens(), 1, "no additional port may be opened");
+        assert!(
+            rig.sessions.get("gate-expired").await.is_none(),
+            "no session may be created"
+        );
+        rig._web.abort();
+    }
+
+    /// 登记地址与来源 IP 不一致（冒用在线设备编号的另一台主机）：403。
+    #[tokio::test]
+    async fn an_invite_from_another_address_than_the_registered_one_is_refused() {
+        let rig = Rig::start(false).await;
+        rig.devices
+            .register(DEVICE, "192.0.2.10:5060".parse().unwrap())
+            .await;
+        rig.deliver_invite(
+            &Rig::invite("gate-spoofed", "Play"),
+            &Arc::new(SendRtpManager::new()),
+        )
+        .await;
+
+        assert_eq!(codes(&rig.responses().await), [403]);
+        assert_eq!(rig.opens(), 0);
+        rig._web.abort();
+    }
+
+    /// 来源 IP 与登记一致（端口不同也算）：照常 100 / 180 / 200，开一个端口。
+    /// Rig 把 DEVICE 登记在 127.0.0.1:5060，对端用的是另一个端口。
+    #[tokio::test]
+    async fn an_invite_from_the_registered_address_is_answered() {
+        let rig = Rig::start(false).await;
+        rig.deliver_invite(
+            &Rig::invite("gate-known", "Play"),
+            &Arc::new(SendRtpManager::new()),
+        )
+        .await;
+
+        assert_eq!(codes(&rig.responses().await), [100, 180, 200]);
+        assert_eq!(rig.opens(), 1);
+        rig._web.abort();
+    }
+
+    /// 内存里没有时查库里登记的地址 —— 与 Keepalive 闸门同一口径。
+    #[tokio::test]
+    async fn an_invite_is_checked_against_the_address_stored_in_the_database_when_memory_has_none()
+    {
+        let rig = Rig::start_with_no_registered_device(false).await;
+        device_row(&rig.state.pool, "192.0.2.10").await;
+        rig.deliver_invite(
+            &Rig::invite("gate-db-other", "Play"),
+            &Arc::new(SendRtpManager::new()),
+        )
+        .await;
+        assert_eq!(codes(&rig.responses().await), [403]);
+
+        // 地址对上了但库里是离线行：不认。
+        device_row(&rig.state.pool, "127.0.0.1").await;
+        crate::dispatch_exec!(&rig.state.pool, |p| {
+            sqlx::query("UPDATE gb_device SET on_line = 0 WHERE device_id = ?")
+                .bind(DEVICE)
+                .execute(p)
+        })
+        .unwrap();
+        rig.deliver_invite(
+            &Rig::invite("gate-db-offline", "Play"),
+            &Arc::new(SendRtpManager::new()),
+        )
+        .await;
+        assert_eq!(codes(&rig.responses().await), [403]);
+
+        crate::dispatch_exec!(&rig.state.pool, |p| {
+            sqlx::query("UPDATE gb_device SET on_line = 1 WHERE device_id = ?")
+                .bind(DEVICE)
+                .execute(p)
+        })
+        .unwrap();
+        rig.deliver_invite(
+            &Rig::invite("gate-db-same", "Play"),
+            &Arc::new(SendRtpManager::new()),
+        )
+        .await;
+        assert_eq!(codes(&rig.responses().await), [100, 180, 200]);
+        assert_eq!(rig.opens(), 1);
+        rig._web.abort();
+    }
+
+    /// 对讲回呼同样过闸门：没登记的来电方拿不到音频端口。
+    #[tokio::test]
+    async fn a_talk_invite_from_an_unregistered_caller_is_refused() {
+        let rig = Rig::start(false).await;
+        rig.deliver_invite(
+            &Rig::invite_from("34020000009999000002", "gate-talk", "Talk"),
+            &Arc::new(SendRtpManager::new()),
+        )
+        .await;
+
+        assert_eq!(codes(&rig.responses().await), [403]);
+        assert_eq!(rig.opens(), 0);
+        assert!(
+            rig.sessions.get("gate-talk").await.is_none(),
+            "no session may be created"
+        );
+        rig._web.abort();
+    }
+
+    /// 上级平台点播本级通道：它不是注册到本级的设备，不按设备判据；
+    /// 来电方是已配置的上级平台就放行到级联路径（这里通道不存在，级联路径自己回 404）。
+    #[tokio::test]
+    async fn an_invite_from_a_configured_upstream_platform_is_not_held_to_the_device_gate() {
+        let rig = Rig::start(false).await;
+        rig.devices.unregister(DEVICE).await;
+        crate::db::platform::add(
+            &rig.state.pool,
+            "上级",
+            DEVICE,
+            "192.0.2.20",
+            5060,
+            "34020000002000000001",
+            "UDP",
+            "user",
+            "password",
+            "2026-01-01 00:00:00",
+        )
+        .await
+        .unwrap();
+        rig.deliver_invite(
+            &Rig::invite("gate-upstream", "Play"),
+            &Arc::new(SendRtpManager::new()),
+        )
+        .await;
+
+        let answered = codes(&rig.responses().await);
+        assert!(
+            !answered.contains(&403),
+            "a configured upstream platform must not be refused by the device gate: {answered:?}"
+        );
+        rig._web.abort();
+    }
+
+    /// 来电方没在平台里配置成上级平台时，即使它自称是平台，也按设备判据处理。
+    #[tokio::test]
+    async fn a_caller_that_only_claims_to_be_an_upstream_platform_is_refused() {
+        let rig = Rig::start(false).await;
+        rig.devices.unregister(DEVICE).await;
+        rig.deliver_invite(
+            &Rig::invite("gate-fake-upstream", "Play"),
+            &Arc::new(SendRtpManager::new()),
+        )
+        .await;
+
+        assert_eq!(codes(&rig.responses().await), [403]);
+        assert_eq!(rig.opens(), 0);
+        rig._web.abort();
+    }
+
+    /// `[sip] require_registered_invite = false`：回到旧行为，没登记的来电方也被应答。
+    #[tokio::test]
+    async fn the_invite_gate_can_be_switched_off() {
+        let mut rig = Rig::start(false).await;
+        Arc::get_mut(&mut rig.config)
+            .expect("config is not shared yet")
+            .require_registered_invite = false;
+        rig.devices.unregister(DEVICE).await;
+        rig.deliver_invite(
+            &Rig::invite("gate-off", "Play"),
+            &Arc::new(SendRtpManager::new()),
+        )
+        .await;
+
+        assert_eq!(codes(&rig.responses().await), [100, 180, 200]);
+        assert_eq!(rig.opens(), 1);
         rig._web.abort();
     }
 }

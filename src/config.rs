@@ -163,6 +163,16 @@ pub struct SipConfig {
     /// 也就无法注册，而 TCP 的解析/分帧/响应回程代码全都白写了。
     #[serde(default = "default_true")]
     pub tcp_enabled: bool,
+    /// 入站 INVITE 是否要求来电方身份可信（默认 true，B50）。
+    ///
+    /// * 设备呼入（含对讲回呼）：设备须有已登记的信令地址，且 INVITE 的来源 IP
+    ///   与之一致 —— 与 Keepalive 的闸门同一口径（地址只由带摘要鉴权的 REGISTER 写入）；
+    /// * 上级平台点播本级通道：来电方须是已配置的上级平台（按其国标 ID）。
+    ///
+    /// 关闭后回到旧行为：任何能访问 SIP 端口的主机发一条 INVITE 就能让平台开收流端口，
+    /// 只剩端口池上限和超时清理兜底。只有设备的 INVITE 确实来自与注册不同的地址时才关闭。
+    #[serde(default = "default_true")]
+    pub require_registered_invite: bool,
     /// **实际绑定**的地址，可通过 `sip.bind_ip` / `GBSERVER__SIP__BIND_IP` 配置。
     ///
     /// `ip` 同时承担两个角色会出问题：它既要写进 Via/Contact/SDP 对外通告，
@@ -259,6 +269,7 @@ impl Default for SipConfig {
             port: 5060,
             tcp_port: 5060,
             tcp_enabled: true,
+            require_registered_invite: true,
             bind_ip: None,
             device_id: "34020000002000000001".to_string(),
             username: None,
@@ -299,6 +310,38 @@ mod sip_config_tests {
         .expect("SIP configuration should accept a separate bind address");
         assert_eq!(sip.ip, "192.0.2.10");
         assert_eq!(sip.bind_ip.as_deref(), Some("0.0.0.0"));
+        // 旧配置文件里没有这一项：入站 INVITE 闸门默认开启。
+        assert!(sip.require_registered_invite);
+    }
+
+    /// `[sip] require_registered_invite` 默认开，显式写 false 才关；
+    /// 仓库自带的配置文件不能悄悄把它关掉。
+    #[test]
+    fn require_registered_invite_defaults_to_true_and_can_be_switched_off() {
+        assert!(super::SipConfig::default().require_registered_invite);
+        let mut off = serde_json::json!({
+            "enabled": true,
+            "ip": "192.0.2.10",
+            "port": 5060,
+            "tcp_port": 5060,
+            "device_id": "34020000002000000001",
+            "password": "test-password",
+            "realm": "3402000000",
+            "keepalive_timeout": 30,
+            "register_timeout": 3600,
+            "charset": "UTF-8"
+        });
+        off["require_registered_invite"] = serde_json::json!(false);
+        let sip: super::SipConfig = serde_json::from_value(off).unwrap();
+        assert!(!sip.require_registered_invite);
+
+        let shipped = include_str!("../config/application.toml");
+        assert!(
+            shipped
+                .lines()
+                .any(|line| line.trim() == "require_registered_invite = true"),
+            "the shipped configuration must keep the INVITE gate on"
+        );
     }
 }
 

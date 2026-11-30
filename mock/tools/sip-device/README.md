@@ -112,7 +112,8 @@ UDP 15060，依次验证确认、拒绝、无回执、重复、迟到及 SN 隔�
 | `--sip-command-dir <目录>` | 目录里出现的 `*.sip` 文件按文件名顺序原样发给平台，发完改名 `.sent`：脚本借此替设备发信令 |
 
 `verify_inbound_cancel_runtime.py` 用后两个参数让设备主动 INVITE 平台再 CANCEL 它，
-核对平台对 CANCEL 的应答（200 加 487、迟到的 481、抄走平台对话标识的 CANCEL、重传）。
+核对平台对 CANCEL 的应答（200 加 487、迟到的 481、抄走平台对话标识的 CANCEL、重传），
+以及没在平台登记过的来电方 INVITE 只回 403、ZLM 上不开收流端口。
 `verify_cleanup_retry_runtime.py` 用 `--keep-rtp-after-bye` 核对没关掉的收流端口会被重试。
 
 ## 故障排查
