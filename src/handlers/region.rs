@@ -118,6 +118,7 @@ pub(crate) async fn sync_regions_from_civil_codes(pool: &db::Pool) -> sqlx::Resu
         (status = 200, description = "区域详情（区域字段 + 子节点）", body = ApiResult<serde_json::Value>,
          example = json!({"code":0,"msg":"成功","data":{"id":1,"name":"默认区域"}})),
         (status = 404, description = "区域不存在"),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -142,6 +143,7 @@ pub async fn region_one(
         (status = 200, description = "分页结果 `{list,total,page,count}`",
          body = ApiResult<serde_json::Value>,
          example = json!({"code":0,"msg":"成功","data":{"list":[],"total":0,"page":1,"count":15}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -170,6 +172,7 @@ pub async fn region_page_list(
         (status = 200, description = "同步结果 `{count,synced,msg}`",
          body = ApiResult<serde_json::Value>,
          example = json!({"code":0,"msg":"成功","data":{"count":0,"synced":0,"msg":"区域同步完成"}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]

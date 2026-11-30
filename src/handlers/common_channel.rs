@@ -298,6 +298,7 @@ fn ptz_type_text(ptz: Option<i32>) -> Option<String> {
         (status = 200, description = "单个通道详情（字段兼容 camelCase + gb_*）；id 缺失或为 0 时 data=null",
          body = ApiResult<serde_json::Value>,
          example = json!({"code":0,"msg":"成功","data":{"id":1,"deviceId":"34020000001320000001","channelId":"34020000001310000001","name":"前门"}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -327,6 +328,7 @@ pub async fn channel_one(
         (status = 200, description = "行业列表 `[{name,code,notes}]`",
          body = ApiResult<serde_json::Value>,
          example = json!({"code":0,"msg":"成功","data":[{"name":"危险化学品","code":"01","notes":""}]})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -355,6 +357,7 @@ pub async fn industry_list() -> Json<ApiResult<Vec<serde_json::Value>>> {
         (status = 200, description = "通道类型列表 `[{name,code}]`",
          body = ApiResult<serde_json::Value>,
          example = json!({"code":0,"msg":"成功","data":[{"name":"摄像机","code":"1"}]})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -387,6 +390,7 @@ pub async fn type_list() -> Json<ApiResult<Vec<serde_json::Value>>> {
         (status = 200, description = "网络标识列表 `[{name,code}]`",
          body = ApiResult<serde_json::Value>,
          example = json!({"code":0,"msg":"成功","data":[{"name":"IP","code":"IP"}]})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -443,6 +447,7 @@ pub struct ChannelUpdateBody {
          body = ApiResult<utoipa::TupleUnit>),
         (status = 400, description = "缺少 id"),
         (status = 404, description = "通道不存在"),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -498,6 +503,7 @@ pub struct ChannelResetBody {
          body = ApiResult<utoipa::TupleUnit>),
         (status = 400, description = "缺少 id"),
         (status = 404, description = "通道不存在"),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -565,6 +571,7 @@ pub struct ChannelAddBody {
          body = ApiResult<serde_json::Value>,
          example = json!({"code":0,"msg":"成功","data":{"id":1,"message":"通道添加成功"}})),
         (status = 400, description = "deviceId / channelId 必填"),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -634,6 +641,7 @@ pub async fn channel_add(
         (status = 200, description = "按行政区划编码过滤的通道分页列表 `{list,total}`",
          body = ApiResult<serde_json::Value>,
          example = json!({"code":0,"msg":"成功","data":{"list":[],"total":0}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -684,6 +692,7 @@ pub async fn civilcode_list(
         (status = 200, description = "civiCode 异常（空或非 6/8 位）的通道列表 `{list,total}`",
          body = ApiResult<serde_json::Value>,
          example = json!({"code":0,"msg":"成功","data":{"list":[],"total":0}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -718,6 +727,7 @@ pub async fn unusual_civilcode_list(
         (status = 200, description = "parentId 异常的通道列表 `{list,total}`",
          body = ApiResult<serde_json::Value>,
          example = json!({"code":0,"msg":"成功","data":{"list":[],"total":0}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -750,6 +760,7 @@ pub async fn unusual_parent_list(
     responses(
         (status = 200, description = "清空成功",
          body = ApiResult<utoipa::TupleUnit>),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -774,6 +785,7 @@ pub async fn clear_unusual_civilcode(
     responses(
         (status = 200, description = "清空成功",
          body = ApiResult<utoipa::TupleUnit>),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -799,6 +811,7 @@ pub async fn clear_unusual_parent(
         (status = 200, description = "父通道（parentId 非空）分页列表 `{list,total}`",
          body = ApiResult<serde_json::Value>,
          example = json!({"code":0,"msg":"成功","data":{"list":[],"total":0}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -863,6 +876,7 @@ pub struct ChannelRegionBody {
         (status = 200, description = "把指定通道划入 `civilCode` 区域",
          body = ApiResult<utoipa::TupleUnit>),
         (status = 400, description = "缺少 civilCode"),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -903,6 +917,7 @@ pub struct ChannelRegionDeleteBody {
     responses(
         (status = 200, description = "把指定通道从所属区域清空",
          body = ApiResult<utoipa::TupleUnit>),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -941,6 +956,7 @@ pub struct DeviceRegionBody {
         (status = 200, description = "把指定设备（带通道）划入 `civilCode` 区域",
          body = ApiResult<utoipa::TupleUnit>),
         (status = 400, description = "缺少 civilCode"),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -983,6 +999,7 @@ pub struct DeviceRegionDeleteBody {
     responses(
         (status = 200, description = "把指定设备从所属区域清空",
          body = ApiResult<utoipa::TupleUnit>),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -1021,6 +1038,7 @@ pub struct ChannelGroupBody {
     responses(
         (status = 200, description = "把指定通道划入 `businessGroup` 业务分组",
          body = ApiResult<utoipa::TupleUnit>),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -1060,6 +1078,7 @@ pub struct ChannelGroupDeleteBody {
     responses(
         (status = 200, description = "把指定通道从业务分组中清空",
          body = ApiResult<utoipa::TupleUnit>),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -1098,6 +1117,7 @@ pub struct DeviceGroupBody {
     responses(
         (status = 200, description = "把指定设备（带通道）划入 `businessGroup` 业务分组",
          body = ApiResult<utoipa::TupleUnit>),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -1143,6 +1163,7 @@ pub struct DeviceGroupDeleteBody {
     responses(
         (status = 200, description = "把指定设备从业务分组中清空",
          body = ApiResult<utoipa::TupleUnit>),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -1181,6 +1202,7 @@ pub async fn device_group_delete(
         (status = 200, description = "点播成功，返回 RTSP/FLV/WS-FLV/WebRTC/HLS 等播放地址",
          body = ApiResult<serde_json::Value>,
          example = json!({"code":0,"msg":"成功","data":{"app":"rtp","stream":"..._...","playUrl":"rtsp://...","flvUrl":"http://.../live.flv","webrtc":"webrtc://...","hlsAvailable":false,"deviceId":"...","channelId":"...","hasAudio":true}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -1264,6 +1286,7 @@ pub async fn channel_play(
         (status = 200, description = "停止点播结果 `{code,msg,data}`",
          body = serde_json::Value,
          example = json!({"code":0,"msg":"success","data":{"callId":"...","stream":"..."}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -1337,6 +1360,7 @@ pub struct MapChannelQuery {
         (status = 200, description = "地图打点用通道列表 `{list,total}`",
          body = ApiResult<serde_json::Value>,
          example = json!({"code":0,"msg":"成功","data":{"list":[],"total":0}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -1397,6 +1421,7 @@ pub struct MapLevelBody {
         (status = 200, description = "更新地图层级",
          body = ApiResult<utoipa::TupleUnit>),
         (status = 500, description = "更新失败"),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -1429,6 +1454,7 @@ pub async fn map_save_level(
         (status = 200, description = "重置所有通道的地图层级",
          body = ApiResult<utoipa::TupleUnit>),
         (status = 500, description = "重置失败"),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -1454,6 +1480,7 @@ pub async fn map_reset_level(
         (status = 200, description = "清除指定通道的稀化轨迹",
          body = ApiResult<utoipa::TupleUnit>),
         (status = 500, description = "清除失败"),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -1489,6 +1516,7 @@ pub async fn map_thin_clear(
         (status = 200, description = "稀化进度 0~100",
          body = ApiResult<serde_json::Value>,
          example = json!({"code":0,"msg":"成功","data":{"progress":100}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -1562,6 +1590,7 @@ pub async fn map_thin_progress(
          body = ApiResult<utoipa::TupleUnit>),
         (status = 404, description = "通道不存在"),
         (status = 500, description = "稀化失败"),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -1715,6 +1744,7 @@ pub struct MapThinDrawBody {
          example = json!({"code":0,"msg":"成功","data":{"type":"Feature","geometry":{"type":"LineString","coordinates":[]},"properties":{}}})),
         (status = 404, description = "通道不存在"),
         (status = 500, description = "保存失败"),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -1964,6 +1994,7 @@ pub struct CommonChannelPtzQuery {
         (status = 200, description = "云台命令发送状态 `{code,msg,data}`（非 ApiResult 信封）",
          body = serde_json::Value,
          example = json!({"code":0,"msg":"PTZ控制命令已发送","data":{"sipSent":true,"deviceResult":{"status":"sent"}}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -2114,6 +2145,7 @@ pub struct AuxiliaryQuery {
         (status = 200, description = "辅助开关命令下发",
          body = serde_json::Value,
          example = json!({"code":0,"msg":"辅助开关控制命令已发送","data":{"sipSent":true,"deviceResult":{"status":"sent"}}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -2165,6 +2197,7 @@ pub struct CommonWiperQuery {
         (status = 200, description = "雨刷控制下发",
          body = serde_json::Value,
          example = json!({"code":0,"msg":"雨刷控制命令已发送","data":{"sipSent":true,"deviceResult":{"status":"sent"}}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -2215,6 +2248,7 @@ pub struct IrisQuery {
         (status = 200, description = "光圈控制下发",
          body = serde_json::Value,
          example = json!({"code":0,"msg":"光圈控制命令已发送","data":{"sipSent":true,"deviceResult":{"status":"sent"}}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -2268,6 +2302,7 @@ pub struct FocusQuery {
         (status = 200, description = "聚焦控制下发",
          body = serde_json::Value,
          example = json!({"code":0,"msg":"聚焦控制命令已发送","data":{"sipSent":true,"deviceResult":{"status":"sent"}}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -2320,6 +2355,7 @@ pub struct PresetQueryQ {
         (status = 200, description = "预置位查询命令下发",
          body = serde_json::Value,
          example = json!({"code":0,"msg":"预置位查询命令已发送","data":{"sipSent":true,"deviceResult":{"status":"sent"}}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -2358,6 +2394,7 @@ pub struct PresetAddQ {
         (status = 200, description = "预置位添加",
          body = serde_json::Value,
          example = json!({"code":0,"msg":"预置位设置命令已发送","data":{"sipSent":true,"deviceResult":{"status":"sent"}}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -2403,6 +2440,7 @@ pub struct PresetCallQ {
         (status = 200, description = "预置位调用",
          body = serde_json::Value,
          example = json!({"code":0,"msg":"预置位调用命令已发送","data":{"sipSent":true,"deviceResult":{"status":"sent"}}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -2448,6 +2486,7 @@ pub struct PresetDeleteQ {
         (status = 200, description = "预置位删除",
          body = serde_json::Value,
          example = json!({"code":0,"msg":"预置位删除命令已发送","data":{"sipSent":true,"deviceResult":{"status":"sent"}}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -2495,6 +2534,7 @@ pub struct TourPointAddQ {
         (status = 200, description = "巡航点添加",
          body = serde_json::Value,
          example = json!({"code":0,"msg":"巡航点添加命令已发送","data":{"sipSent":true,"deviceResult":{"status":"sent"}}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -2542,6 +2582,7 @@ pub struct TourPointDeleteQ {
         (status = 200, description = "巡航点删除",
          body = serde_json::Value,
          example = json!({"code":0,"msg":"巡航点删除命令已发送","data":{"sipSent":true,"deviceResult":{"status":"sent"}}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -2590,6 +2631,7 @@ pub struct TourSpeedQ {
         (status = 200, description = "巡航速度设置",
          body = serde_json::Value,
          example = json!({"code":0,"msg":"巡航速度设置命令已发送","data":{"sipSent":true,"deviceResult":{"status":"sent"}}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -2635,6 +2677,7 @@ pub struct TourTimeQ {
         (status = 200, description = "巡航停留时间设置",
          body = serde_json::Value,
          example = json!({"code":0,"msg":"巡航停留时间设置命令已发送","data":{"sipSent":true,"deviceResult":{"status":"sent"}}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -2678,6 +2721,7 @@ pub struct TourStartQ {
         (status = 200, description = "巡航启动",
          body = serde_json::Value,
          example = json!({"code":0,"msg":"巡航启动命令已发送","data":{"sipSent":true,"deviceResult":{"status":"sent"}}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -2720,6 +2764,7 @@ pub struct TourStopQ {
         (status = 200, description = "巡航停止",
          body = serde_json::Value,
          example = json!({"code":0,"msg":"巡航停止命令已发送","data":{"sipSent":true,"deviceResult":{"status":"sent"}}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -2764,6 +2809,7 @@ pub struct ScanSpeedQ {
         (status = 200, description = "扫描速度设置",
          body = serde_json::Value,
          example = json!({"code":0,"msg":"扫描速度设置命令已发送","data":{"sipSent":true,"deviceResult":{"status":"sent"}}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -2807,6 +2853,7 @@ pub struct ScanLeftQ {
         (status = 200, description = "扫描左边界设置",
          body = serde_json::Value,
          example = json!({"code":0,"msg":"扫描左边界设置命令已发送","data":{"sipSent":true,"deviceResult":{"status":"sent"}}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -2849,6 +2896,7 @@ pub struct ScanRightQ {
         (status = 200, description = "扫描右边界设置",
          body = serde_json::Value,
          example = json!({"code":0,"msg":"扫描右边界设置命令已发送","data":{"sipSent":true,"deviceResult":{"status":"sent"}}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -2891,6 +2939,7 @@ pub struct ScanStartQ {
         (status = 200, description = "扫描启动",
          body = serde_json::Value,
          example = json!({"code":0,"msg":"扫描启动命令已发送","data":{"sipSent":true,"deviceResult":{"status":"sent"}}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -2933,6 +2982,7 @@ pub struct ScanStopQ {
         (status = 200, description = "扫描停止",
          body = serde_json::Value,
          example = json!({"code":0,"msg":"扫描停止命令已发送","data":{"sipSent":true,"deviceResult":{"status":"sent"}}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -2977,6 +3027,7 @@ pub struct ChannelPlaybackQueryQ {
         (status = 200, description = "录像列表 `{code,msg,data}`",
          body = serde_json::Value,
          example = json!({"code":0,"msg":"查询成功","data":[{"fileName":"...","filePath":"...","fileSize":1234,"startTime":"...","duration":60}]})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -3055,6 +3106,7 @@ pub struct ChannelPlaybackStartQ {
         (status = 200, description = "回放启动结果 `{code,msg,data:{streamId,...}}`",
          body = serde_json::Value,
          example = json!({"code":0,"msg":"回放启动成功","data":{"streamId":"playback_..._...","deviceId":"34020000001320000001","channelId":"34020000001310000001","startTime":"2026-01-01 00:00:00","endTime":"2026-01-01 23:59:59"}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -3259,6 +3311,7 @@ pub struct ChannelPlaybackStopQ {
         (status = 200, description = "回放停止结果 `{code,msg,stream,deviceId,channelId}`",
          body = serde_json::Value,
          example = json!({"code":0,"msg":"回放停止请求已发送","stream":"playback_...","deviceId":"34020000001320000001","channelId":"34020000001310000001","sipSent":true,"deviceResult":{"status":"sent"}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -3372,6 +3425,7 @@ pub struct ChannelPlaybackPauseQ {
         (status = 200, description = "回放暂停结果",
          body = serde_json::Value,
          example = json!({"code":0,"msg":"回放暂停命令已发送","stream":"playback_...","deviceId":"...","channelId":"...","sipSent":true,"deviceResult":{"status":"sent"}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -3417,6 +3471,7 @@ pub struct ChannelPlaybackResumeQ {
         (status = 200, description = "回放恢复结果",
          body = serde_json::Value,
          example = json!({"code":0,"msg":"回放恢复命令已发送","stream":"playback_...","deviceId":"...","channelId":"...","sipSent":true,"deviceResult":{"status":"sent"}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -3463,6 +3518,7 @@ pub struct ChannelPlaybackSeekQ {
         (status = 200, description = "回放跳转结果（带 currentTime）",
          body = serde_json::Value,
          example = json!({"code":0,"msg":"回放跳转命令已发送","stream":"playback_...","deviceId":"...","channelId":"...","currentTime":"2026-01-01 12:00:00","sipSent":true,"deviceResult":{"status":"sent"}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -3533,6 +3589,7 @@ pub struct ChannelPlaybackSpeedQ {
         (status = 200, description = "回放倍速设置结果",
          body = serde_json::Value,
          example = json!({"code":0,"msg":"回放倍速设置命令已发送","stream":"playback_...","deviceId":"...","channelId":"...","speed":2.0,"sipSent":true,"deviceResult":{"status":"sent"}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -3590,6 +3647,7 @@ pub async fn channel_playback_speed(
         (status = 200, description = "删除成功",
          body = ApiResult<utoipa::TupleUnit>),
         (status = 400, description = "缺少 id 或通道不存在"),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -3982,6 +4040,7 @@ fn sip_for_common_channel(
         (status = 200, description = "对讲启动结果 `{code,msg,data}`",
          body = serde_json::Value,
          example = json!({"code":0,"msg":"对讲已建立，可以发送音频","data":{"callId":"...","deviceId":"...","channelId":"...","status":"active","localPort":0,"deviceIp":"","devicePort":0}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -4036,6 +4095,7 @@ pub async fn channel_talk_start(
         (status = 200, description = "对讲停止结果 `{code,msg}`",
          body = serde_json::Value,
          example = json!({"code":0,"msg":"对讲已停止"})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -4079,6 +4139,7 @@ pub async fn channel_talk_stop(
         (status = 200, description = "喊话启动结果 `{code,msg,data}`",
          body = serde_json::Value,
          example = json!({"code":0,"msg":"喊话已开始","data":{"callId":"...","deviceId":"...","channelId":"...","channelDbId":1}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -4121,6 +4182,7 @@ pub async fn channel_broadcast_start(
         (status = 200, description = "喊话停止结果 `{code,msg}`",
          body = serde_json::Value,
          example = json!({"code":0,"msg":"喊话已停止"})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -4178,6 +4240,7 @@ pub struct CommonChannelHomePositionQuery {
         (status = 200, description = "看守位设置结果",
          body = serde_json::Value,
          example = json!({"code":0,"msg":"看守位设置命令已发送","data":{"sipSent":true,"deviceResult":{"status":"sent"}}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -4292,6 +4355,7 @@ async fn common_channel_drag_zoom(
         (status = 200, description = "拉框放大结果 `{code,msg}`",
          body = serde_json::Value,
          example = json!({"code":0,"msg":"拉框放大命令已发送","data":{"sipSent":true,"deviceResult":{"status":"sent"}}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -4312,6 +4376,7 @@ pub async fn front_end_drag_zoom_in(
         (status = 200, description = "拉框缩小结果 `{code,msg}`",
          body = serde_json::Value,
          example = json!({"code":0,"msg":"拉框缩小命令已发送","data":{"sipSent":true,"deviceResult":{"status":"sent"}}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]

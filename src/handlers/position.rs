@@ -142,6 +142,7 @@ async fn resolve_channel(
          body = ApiResult<serde_json::Value>,
          example = json!({"code":0,"msg":"成功","data":{"deviceId":"34020000001320000001","channelId":"34020000001310000001","longitude":120.5,"latitude":30.5}})),
         (status = 400, description = "缺少 channelId 或 deviceId"),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -190,6 +191,7 @@ pub async fn position_latest(
         (status = 200, description = "位置历史分页结果 `{list,total,page,count}` 或宽表 `{list,total,source}`",
          body = ApiResult<serde_json::Value>,
          example = json!({"code":0,"msg":"成功","data":{"deviceId":"34020000001320000001","channelId":"34020000001310000001","total":2,"page":1,"count":100,"list":[]}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -281,6 +283,7 @@ fn parse_position_xml(xml: &str) -> Option<pos_db::MobilePositionInsert> {
          body = ApiResult<serde_json::Value>,
          example = json!({"code":0,"msg":"成功","data":{"deviceId":"34020000001320000001","source":"live","position":{}}})),
         (status = 400, description = "缺少 deviceId"),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -370,6 +373,7 @@ pub async fn position_realtime(
          example = json!({"code":0,"msg":"成功","data":{"deviceId":"34020000001320000001","expires":3600,"interval":5,"subscribeSent":true,"message":null}})),
         (status = 400, description = "参数异常（缺 deviceId / 非正整数）"),
         (status = 404, description = "设备不存在"),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]

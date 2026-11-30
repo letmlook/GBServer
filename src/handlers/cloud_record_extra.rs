@@ -219,6 +219,7 @@ pub struct ListUrlResp {
         (status = 200, description = "分页录像 URL 列表",
          body = ApiResult<ListUrlResp>,
          example = json!({"code":0,"msg":"成功","data":{"list":[],"total":0,"page":1,"count":15}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -516,6 +517,7 @@ pub(crate) async fn build_cloud_record_zip(
         (status = 200, description = "打包结果 `{count, path}`",
          body = ApiResult<ZipTaskResp>,
          example = json!({"code":0,"msg":"成功","data":{"count":0,"path":""}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -578,6 +580,7 @@ pub async fn download_zip(
     params(ZipQuery),
     responses(
         (status = 200, description = "打包结果（与 download/zip 同形）", body = ApiResult<ZipTaskResp>),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -709,6 +712,7 @@ pub(crate) async fn proxy_zlm_file(
         (status = 200, description = "录像文件二进制流（支持 HTTP Range）",
          content_type = "application/octet-stream"),
         (status = 404, description = "录像文件不存在"),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]

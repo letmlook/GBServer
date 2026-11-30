@@ -255,6 +255,7 @@ mod sent_response_tests {
         (status = 200, description = "云台命令下发结果 `{code,msg}`（非 ApiResult 信封，0/1 表示成功/失败）",
          body = serde_json::Value,
          example = json!({"code":0,"msg":"PTZ 控制命令已发送","data":{"sipSent":true,"deviceResult":{"status":"sent"}}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -310,6 +311,7 @@ pub async fn ptz(
         (status = 200, description = "兼容端点：四段指令字节 + 累加校验后下发",
          body = serde_json::Value,
          example = json!({"code":0,"msg":"前端控制命令已发送","data":{"sipSent":true,"deviceResult":{"status":"sent"}}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -356,6 +358,7 @@ pub async fn legacy_front_end_command(
         (status = 200, description = "辅助开关（灯光/雨刷等）控制下发结果",
          body = serde_json::Value,
          example = json!({"code":0,"msg":"辅助开关控制命令已发送","data":{"sipSent":true,"deviceResult":{"status":"sent"}}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -398,6 +401,7 @@ pub async fn auxiliary(
         (status = 200, description = "雨刷开关控制下发结果",
          body = serde_json::Value,
          example = json!({"code":0,"msg":"雨刷控制命令已发送","data":{"sipSent":true,"deviceResult":{"status":"sent"}}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -438,6 +442,7 @@ pub async fn wiper(
         (status = 200, description = "光圈控制下发结果",
          body = serde_json::Value,
          example = json!({"code":0,"msg":"光圈控制命令已发送","data":{"sipSent":true,"deviceResult":{"status":"sent"}}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -504,6 +509,7 @@ pub async fn iris(
         (status = 200, description = "焦距控制下发结果",
          body = serde_json::Value,
          example = json!({"code":0,"msg":"焦距控制命令已发送","data":{"sipSent":true,"deviceResult":{"status":"sent"}}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -575,6 +581,7 @@ pub async fn focus(
         (status = 200, description = "下发预置位查询命令（设备不在线时也返回空列表）",
          body = serde_json::Value,
          example = json!({"code":0,"data":[],"msg":"预置位查询命令已发送"})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -626,6 +633,7 @@ pub async fn preset_query(
         (status = 200, description = "预置位添加结果",
          body = serde_json::Value,
          example = json!({"code":0,"msg":"预置位添加命令已发送","data":{"sipSent":true,"deviceResult":{"status":"sent"}}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -675,6 +683,7 @@ pub async fn preset_add(
         (status = 200, description = "预置位调用结果",
          body = serde_json::Value,
          example = json!({"code":0,"msg":"预置位调用命令已发送","data":{"sipSent":true,"deviceResult":{"status":"sent"}}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -724,6 +733,7 @@ pub async fn preset_call(
         (status = 200, description = "预置位删除结果",
          body = serde_json::Value,
          example = json!({"code":0,"msg":"预置位删除命令已发送","data":{"sipSent":true,"deviceResult":{"status":"sent"}}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -774,6 +784,7 @@ pub async fn preset_delete(
         (status = 200, description = "巡航点添加结果",
          body = serde_json::Value,
          example = json!({"code":0,"msg":"巡航点添加命令已发送","data":{"sipSent":true,"deviceResult":{"status":"sent"}}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -828,6 +839,7 @@ pub async fn cruise_point_add(
         (status = 200, description = "巡航点删除结果",
          body = serde_json::Value,
          example = json!({"code":0,"msg":"巡航点删除命令已发送","data":{"sipSent":true,"deviceResult":{"status":"sent"}}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -882,6 +894,7 @@ pub async fn cruise_point_delete(
         (status = 200, description = "巡航速度设置结果",
          body = serde_json::Value,
          example = json!({"code":0,"msg":"巡航速度设置命令已发送","data":{"sipSent":true,"deviceResult":{"status":"sent"}}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -936,6 +949,7 @@ pub async fn cruise_speed(
         (status = 200, description = "巡航停留时间设置结果",
          body = serde_json::Value,
          example = json!({"code":0,"msg":"巡航时间设置命令已发送","data":{"sipSent":true,"deviceResult":{"status":"sent"}}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -990,6 +1004,7 @@ pub async fn cruise_time(
         (status = 200, description = "巡航启动结果",
          body = serde_json::Value,
          example = json!({"code":0,"msg":"巡航启动命令已发送","data":{"sipSent":true,"deviceResult":{"status":"sent"}}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -1042,6 +1057,7 @@ pub async fn cruise_start(
         (status = 200, description = "巡航停止结果",
          body = serde_json::Value,
          example = json!({"code":0,"msg":"巡航停止命令已发送","data":{"sipSent":true,"deviceResult":{"status":"sent"}}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -1095,6 +1111,7 @@ pub async fn cruise_stop(
         (status = 200, description = "扫描速度设置结果",
          body = serde_json::Value,
          example = json!({"code":0,"msg":"扫描速度设置命令已发送","data":{"sipSent":true,"deviceResult":{"status":"sent"}}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -1149,6 +1166,7 @@ pub async fn scan_set_speed(
         (status = 200, description = "扫描左边界设置结果",
          body = serde_json::Value,
          example = json!({"code":0,"msg":"左边界设置命令已发送","data":{"sipSent":true,"deviceResult":{"status":"sent"}}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -1201,6 +1219,7 @@ pub async fn scan_set_left(
         (status = 200, description = "扫描右边界设置结果",
          body = serde_json::Value,
          example = json!({"code":0,"msg":"右边界设置命令已发送","data":{"sipSent":true,"deviceResult":{"status":"sent"}}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -1253,6 +1272,7 @@ pub async fn scan_set_right(
         (status = 200, description = "扫描启动结果",
          body = serde_json::Value,
          example = json!({"code":0,"msg":"扫描启动命令已发送","data":{"sipSent":true,"deviceResult":{"status":"sent"}}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]
@@ -1305,6 +1325,7 @@ pub async fn scan_start(
         (status = 200, description = "扫描停止结果",
          body = serde_json::Value,
          example = json!({"code":0,"msg":"扫描停止命令已发送","data":{"sipSent":true,"deviceResult":{"status":"sent"}}})),
+        (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
 )]

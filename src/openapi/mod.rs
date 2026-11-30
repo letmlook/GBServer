@@ -218,4 +218,51 @@ mod tests {
         assert_eq!(doc.info.title, "GBServer API");
         assert!(!doc.info.version.is_empty());
     }
+
+    /// 受保护路由上的每个操作都要声明 401：调用方（与据此生成客户端的对接方）靠它知道
+    /// 没带 token 会得到什么，而不是只在 Swagger 里看到一个 200。
+    #[test]
+    fn every_protected_operation_declares_its_401() {
+        let (_, protected, _) = registry_protected_routes::protected_routes();
+        let mut protected = protected;
+        let mut missing = Vec::new();
+        for (path, item) in protected.paths.iter_mut() {
+            let utoipa::openapi::PathItem {
+                get,
+                put,
+                post,
+                delete,
+                options,
+                head,
+                patch,
+                trace,
+                ..
+            } = item;
+            let operations = [
+                ("GET", get),
+                ("PUT", put),
+                ("POST", post),
+                ("DELETE", delete),
+                ("OPTIONS", options),
+                ("HEAD", head),
+                ("PATCH", patch),
+                ("TRACE", trace),
+            ];
+            for (method, operation) in operations {
+                let Some(operation) = operation else {
+                    continue;
+                };
+                let declares_401 = operation.responses.responses.contains_key("401");
+                if !declares_401 {
+                    missing.push(format!("{method} {path}"));
+                }
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "{} protected operations do not declare a 401 response:\n{}",
+            missing.len(),
+            missing.join("\n")
+        );
+    }
 }
