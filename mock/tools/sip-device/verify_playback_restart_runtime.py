@@ -93,14 +93,23 @@ def discover_host_ip(explicit=None):
 def configure_port_range(text, old, new):
     if text.count(old) != 1:
         raise ValueError("expected exactly one port range in configuration")
-    # 本脚本的后端从宿主机经发布端口访问 ZLM；ZLM 的 API 白名单按部署文件的
-    # 默认收紧后不覆盖这条路径（macOS Docker Desktop 的源地址是网关），
-    # 所以隔离环境里把白名单放宽回历史默认 —— ACL 本身由部署文档与配置
-    # 单测覆盖，不在这里测。
-    text = text.replace(
-        "allow_ip_range=::1,127.0.0.1,172.16.0.0-172.31.255.255",
-        "allow_ip_range=::1,127.0.0.1,0.0.0.0/0",
-    )
+    # 本脚本的后端（以及浏览器）从宿主机经发布端口访问 ZLM；部署文件里的白名单
+    # 收紧后不覆盖这条路径 —— macOS Docker Desktop 上容器看到的源地址是网关
+    # 192.168.65.1。隔离环境里改回 ZLM 镜像自带配置的默认值（含 192.168.0.0/16）；
+    # ACL 本身由部署文档与配置单测覆盖，不在这里测。
+    # ZLM 不按 CIDR 解析这一项：写成 0.0.0.0/0 实测整项不命中，API 一律回
+    # -100「Your ip is not allowed to access the service」（2026-11-30 实测）。
+    # 有 allow_ip_range 行却不是预期的收紧值时直接报错 —— 此前这里是无校验的
+    # replace，锚点变了也不会有人发现。后端配置（application.toml）没有这一行，
+    # 只换端口范围。
+    tightened = "allow_ip_range=::1,127.0.0.1,172.16.0.0-172.31.255.255"
+    image_default = ("allow_ip_range=::1,127.0.0.1,172.16.0.0-172.31.255.255,"
+                     "192.168.0.0-192.168.255.255,10.0.0.0-10.255.255.255")
+    allow = [line for line in text.splitlines() if line.startswith("allow_ip_range=")]
+    if allow and allow != [tightened]:
+        raise ValueError("unexpected allow_ip_range in configuration: " + repr(allow))
+    if allow:
+        text = text.replace(tightened + "\n", image_default + "\n")
     return text.replace(old, new)
 
 
