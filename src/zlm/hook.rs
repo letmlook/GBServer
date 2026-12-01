@@ -3822,6 +3822,7 @@ mod tests {
             crate::db::playback_recovery::insert(
                 &self.state.pool,
                 &crate::db::playback_recovery::RecoveryRecord {
+                    stream_type: crate::db::playback_recovery::PLAYBACK.to_string(),
                     stream_id: "dev_ch".into(),
                     call_id: "live-call".into(),
                     device_id: "dev".into(),

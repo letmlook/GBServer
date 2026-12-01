@@ -12,6 +12,7 @@ async fn real_db_lock() -> tokio::sync::MutexGuard<'static, ()> {
 fn sample_record() -> journal::RecoveryRecord {
     let id = uuid::Uuid::new_v4().to_string();
     journal::RecoveryRecord {
+        stream_type: gbserver::db::playback_recovery::PLAYBACK.to_string(),
         stream_id: format!("stream_{id}"),
         call_id: format!("call_{id}"),
         device_id: "device".into(),
@@ -116,6 +117,20 @@ async fn exercise(pool: Pool) {
         journal::get(&pool, &record.stream_id).await.unwrap(),
         Some(record.clone())
     );
+    // 下载的日志行带着它的种类往返：启动时的 SSRC 预留与恢复循环按它区分。
+    let mut download = sample_record();
+    download.stream_type = journal::DOWNLOAD.to_string();
+    download.call_id = format!("download_{}", download.call_id);
+    journal::insert(&pool, &download).await.unwrap();
+    assert_eq!(
+        journal::get(&pool, &download.stream_id).await.unwrap(),
+        Some(download.clone())
+    );
+    assert!(journal::list_retained(&pool)
+        .await
+        .unwrap()
+        .contains(&download));
+    journal::delete(&pool, &download.stream_id).await.unwrap();
     // 收流端口在开端口之后才回填；行已不存在时不应报告成功。
     assert!(!journal::set_media_port(&pool, "missing-stream", 30002)
         .await

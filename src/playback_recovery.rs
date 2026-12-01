@@ -1,9 +1,10 @@
 //! 回放跨进程恢复。
 //!
-//! 每条回放在起流前都写一行恢复日志（见 `handlers::playback::start_playback_invite`），
-//! 对话结束时删除。进程被终止会留下没删的行：这里在启动时以及之后周期性地把它们
-//! 收尾 —— 关掉残留的收流端口、按日志重建对话去通知设备、删除日志行并释放被隔离的
-//! SSRC。
+//! 每条回放（见 `handlers::playback::start_playback_invite`）和每条录像下载（见
+//! `handlers::playback::gb_record_download_start`）在起流前都写一行恢复日志，对话结束时
+//! 删除。进程被终止会留下没删的行：这里在启动时以及之后周期性地把它们收尾 —— 关掉
+//! 残留的收流端口、按日志重建对话去通知设备、删除日志行并释放被隔离的 SSRC（下载的
+//! SSRC 是常量，没有可释放的）。
 //!
 //! 自动处理只在单节点模式下进行：多节点模式下无法证明一行日志属于哪个节点，
 //! 自动去关端口或发 BYE 可能伤到别的节点正在使用的回放，所以只列出来等管理员重试。
@@ -146,14 +147,21 @@ pub(crate) async fn recover_once(state: &AppState) -> sqlx::Result<usize> {
                 continue;
             }
         }
+        // 本进程里仍在进行的下载同理：它归起流请求或下载会话管理器管。
+        if let Some(manager) = state.download_manager.as_ref() {
+            if manager.get(&record.stream_id).await.is_some() {
+                continue;
+            }
+        }
         match recover_record(state, &sip, record, false).await {
             Ok(RecoveryOutcome::Cleaned { device_notified }) => {
                 settled += 1;
                 tracing::info!(
                     stream = %record.stream_id,
                     call_id = %record.call_id,
+                    kind = %record.stream_type,
                     device_notified,
-                    "已收尾上次进程遗留的回放"
+                    "已收尾上次进程遗留的回放或下载"
                 );
             }
             Ok(RecoveryOutcome::Pending { reason }) => {
@@ -307,11 +315,16 @@ async fn restore_dialog(
         .filter(|cseq| *cseq <= i32::MAX as u32)
         .ok_or_else(|| format!("记录的 CSeq 无效或已耗尽：{}", record.last_cseq))?;
 
+    let stream_type = if record.stream_type == crate::db::playback_recovery::DOWNLOAD {
+        StreamType::Download
+    } else {
+        StreamType::Playback
+    };
     let mut session = InviteSession::new(
         &record.call_id,
         &record.device_id,
         &record.channel_id,
-        StreamType::Playback,
+        stream_type,
         peer,
     );
     session.status = InviteSessionStatus::Active;
@@ -325,11 +338,16 @@ async fn restore_dialog(
     session.ssrc = Some(record.ssrc.clone());
     session.signaling_transport = Some(route.transport.clone());
     session.actual_signaling_peer = Some(peer);
-    Ok(Some(sip.register_restored_playback(session).await))
+    Ok(Some(sip.register_restored_dialog(session).await))
 }
 
 /// 确保这条回放出现在恢复列表里（列表取自 `PlaybackManager`）。
+///
+/// 只对回放行：下载没有回放管理器里的条目，收尾时也不需要。
 async fn ensure_manager_entry(state: &AppState, record: &RecoveryRecord) {
+    if record.stream_type != crate::db::playback_recovery::PLAYBACK {
+        return;
+    }
     let Some(manager) = state.playback_manager.as_ref() else {
         return;
     };
@@ -488,6 +506,7 @@ mod tests {
 
     fn record(state: &str) -> RecoveryRecord {
         RecoveryRecord {
+            stream_type: crate::db::playback_recovery::PLAYBACK.to_string(),
             stream_id: "playback_dev_ch".into(),
             call_id: "playback_dev_call".into(),
             device_id: "dev".into(),
@@ -751,6 +770,184 @@ mod tests {
             .get(STREAM)
             .await
             .is_none());
+    }
+
+    /// 上个进程在录像下载进行中被终止后留下的一行：对话已建立，记着实际信令路由。
+    async fn journal_interrupted_download(
+        pool: &crate::db::Pool,
+        peer: std::net::SocketAddr,
+        stream: &str,
+    ) {
+        use crate::db::playback_recovery as journal;
+        journal::ensure_table(pool).await.unwrap();
+        let mut interrupted = record("active");
+        interrupted.stream_type = journal::DOWNLOAD.to_string();
+        interrupted.stream_id = stream.into();
+        interrupted.call_id = format!("download_dev_{stream}");
+        // 下载的 SSRC 是按本级编号算出的常量，不占编号。
+        interrupted.ssrc = "2000000001".into();
+        interrupted.local_tag = Some("local-tag".into());
+        interrupted.remote_tag = Some("remote-tag".into());
+        interrupted.last_cseq = 1;
+        interrupted.media_port = Some(30000);
+        interrupted.created_at = Some("2000-01-01 00:00:00".into());
+        journal::insert(pool, &interrupted).await.unwrap();
+        journal::insert_observed_route(
+            pool,
+            &ObservedRoute {
+                stream_id: stream.into(),
+                peer_addr: peer.to_string(),
+                transport: "udp".into(),
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    const INTERRUPTED_DOWNLOAD: &str = "download_dev_ch_interrupted";
+
+    /// 录像下载此前不写恢复日志：进程被终止后只能靠对账收回端口，没法通知设备，设备
+    /// 会一直往已经不存在的端口推录像。现在它与回放一样收尾：重启后恢复列表里能看到
+    /// 它并标明是下载，收流端口关掉，设备收到原对话内的 BYE，日志行删除。
+    #[tokio::test]
+    async fn restart_closes_and_notifies_an_interrupted_download() {
+        use crate::db::playback_recovery as journal;
+        let pool = crate::test_support::sqlite_pool_with_schema().await;
+        let zlm = fake_zlm(None, vec![INTERRUPTED_DOWNLOAD.into()]).await;
+        let device = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        journal_interrupted_download(&pool, device.local_addr().unwrap(), INTERRUPTED_DOWNLOAD)
+            .await;
+        let state = restarted(pool.clone(), Some(Arc::new(zlm.client.clone())), true).await;
+        let sip = state.sip_server.clone().unwrap();
+
+        let listed = crate::handlers::playback::playback_recovery_list(
+            axum::extract::State(state.clone()),
+            admin_headers(&state),
+            axum::extract::Query(crate::handlers::playback::RecoveryListQuery::default()),
+        )
+        .await
+        .unwrap()
+        .0
+        .data
+        .unwrap();
+        assert_eq!(listed["total"], 1);
+        assert_eq!(listed["items"][0]["streamId"], INTERRUPTED_DOWNLOAD);
+        assert_eq!(listed["items"][0]["streamType"], "download");
+        assert_eq!(listed["items"][0]["retryable"], true, "{listed}");
+
+        // 下载的 SSRC 是常量：启动时没有为这一行预留任何编号。
+        assert_eq!(sip.ssrc_manager().active_count(), 0);
+
+        assert_eq!(recover_once(&state).await.unwrap(), 1);
+
+        // 设备收到的是原对话内的 BYE，标识原样。
+        let mut buf = [0u8; 4096];
+        let message = receive(&mut buf, &device).await;
+        assert!(message.starts_with("BYE "), "{message}");
+        assert!(
+            message.contains(&format!("Call-ID: download_dev_{INTERRUPTED_DOWNLOAD}")),
+            "{message}"
+        );
+        assert!(message.contains(";tag=local-tag"), "{message}");
+        assert!(message.contains(";tag=remote-tag"), "{message}");
+        // 重建的下载对话不走日志里的序号预留（那是回放 INFO / BYE 用的）：重建时在
+        // 日志记录的最大序号 1 之上留出 64 的余量，BYE 再加一，是 66。
+        assert_eq!(commanded_cseq(&message), 66, "{message}");
+
+        // 收流端口已关，日志行已删；回放管理器里没有为它建条目。
+        assert_eq!(zlm.closed.load(Ordering::SeqCst), 1);
+        assert!(journal::get(&pool, INTERRUPTED_DOWNLOAD)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(state
+            .playback_manager
+            .as_ref()
+            .unwrap()
+            .get(INTERRUPTED_DOWNLOAD)
+            .await
+            .is_none());
+        assert_eq!(sip.ssrc_manager().active_count(), 0);
+    }
+
+    /// 本进程里仍在进行的下载归下载会话管理器管，恢复循环不碰它的行。
+    /// 设备联系不上时下载的对话留在内存里等重试：它是**下载**类型的对话（之后按
+    /// 下载类型认领媒体丢失），且回放管理器里不建条目。
+    #[tokio::test]
+    async fn a_download_dialog_that_cannot_be_closed_is_kept_as_a_download() {
+        use crate::db::playback_recovery as journal;
+        use crate::sip::gb28181::invite_session::StreamType;
+        const STRANDED: &str = "download_dev_ch_stranded";
+        let pool = crate::test_support::sqlite_pool_with_schema().await;
+        let zlm = fake_zlm(None, vec![STRANDED.into()]).await;
+        let device = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        journal_interrupted_download(&pool, device.local_addr().unwrap(), STRANDED).await;
+        // SIP 服务没有 socket：BYE 发不出去。
+        let mut state = crate::test_support::app_state().await;
+        state.pool = pool.clone();
+        let mut sip = SipServer::new(crate::config::SipConfig::default(), pool.clone(), None);
+        sip.set_single_node_mode(true);
+        state.sip_server = Some(Arc::new(sip));
+        state.zlm_client = Some(Arc::new(zlm.client.clone()));
+        state.playback_manager = Some(Arc::new(crate::handlers::playback::PlaybackManager::new()));
+
+        assert_eq!(recover_once(&state).await.unwrap(), 0);
+        let sip = state.sip_server.clone().unwrap();
+        let dialog = sip
+            .invite_session_manager()
+            .get(&format!("download_dev_{STRANDED}"))
+            .await
+            .expect("the dialog is kept for retry");
+        assert_eq!(dialog.stream_type, StreamType::Download);
+        assert!(dialog.recovered);
+        assert!(state
+            .playback_manager
+            .as_ref()
+            .unwrap()
+            .get(STRANDED)
+            .await
+            .is_none());
+        assert!(journal::get(&pool, STRANDED).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_download_still_in_progress_is_left_to_its_session() {
+        use crate::db::playback_recovery as journal;
+        const RUNNING: &str = "download_dev_ch_running";
+        let pool = crate::test_support::sqlite_pool_with_schema().await;
+        let zlm = fake_zlm(None, vec![RUNNING.into()]).await;
+        let device = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        journal_interrupted_download(&pool, device.local_addr().unwrap(), RUNNING).await;
+        let mut state = restarted(pool.clone(), Some(Arc::new(zlm.client.clone())), true).await;
+        let downloads = Arc::new(crate::handlers::playback::DownloadManager::new());
+        downloads
+            .create(crate::handlers::playback::DownloadSession {
+                stream_id: RUNNING.into(),
+                call_id: Some(format!("download_dev_{RUNNING}")),
+                device_id: "dev".into(),
+                channel_id: "ch".into(),
+                file_name: "dev_ch.mp4".into(),
+                start_time: String::new(),
+                end_time: String::new(),
+                url: "gb28181://dev@ch/".into(),
+                status: "downloading".into(),
+                progress: 0.0,
+                created_at: chrono::Utc::now(),
+                zlm_stream_id: RUNNING.into(),
+                zlm_app: "rtp".into(),
+                current_bytes: 0,
+                total_bytes: 0,
+                zlm_file_name: None,
+                zlm_file_path: None,
+                zlm_folder: None,
+            })
+            .await;
+        state.download_manager = Some(downloads);
+
+        assert_eq!(recover_once(&state).await.unwrap(), 0);
+        assert_eq!(zlm.closed.load(Ordering::SeqCst), 0);
+        assert!(journal::get(&pool, RUNNING).await.unwrap().is_some());
+        assert_no_request(&device).await;
     }
 
     #[tokio::test]

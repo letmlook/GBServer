@@ -966,6 +966,7 @@ mod tests {
         crate::db::playback_recovery::insert(
             &rig.state.pool,
             &crate::db::playback_recovery::RecoveryRecord {
+                stream_type: crate::db::playback_recovery::PLAYBACK.to_string(),
                 stream_id: JOURNALED.into(),
                 call_id: "call".into(),
                 device_id: DEVICE.into(),

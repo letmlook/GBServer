@@ -605,6 +605,17 @@ pub struct PreparedPlaybackInvite {
     pub ssrc: crate::sip::gb28181::ssrc::SsrcLease,
 }
 
+/// 录像下载对话的标识，由 [`SipServer::prepare_download_invite`] 在任何对外副作用之前
+/// 生成，恢复日志里记的就是 INVITE 实际用的值。
+pub struct PreparedDownloadInvite {
+    pub call_id: String,
+    pub local_tag: String,
+    pub device_addr: SocketAddr,
+    /// INVITE 的 `y=` 所用的下载 SSRC（十进制字符串）。它是按本级编号算出的常量，
+    /// 不占编号，所以没有回放那样的租约。
+    pub ssrc: String,
+}
+
 /// Cleanup owned SIP state if an outbound INVITE future is dropped mid-flight.
 struct OutboundInviteGuard {
     call_id: String,
@@ -929,6 +940,15 @@ impl SipServer {
         &self.pool
     }
 
+    /// 测试用：不起 SIP 收包循环，直接把设备的最终应答交给还在等待的 INVITE。
+    /// 没有在等这条应答的 INVITE 时返回 false。
+    #[cfg(test)]
+    pub(crate) fn answer_pending_invite(&self, call_id: &str, response: SipResponse) -> bool {
+        self.pending_invites
+            .remove(call_id)
+            .is_some_and(|(_, sender)| sender.send(response).is_ok())
+    }
+
     /// Reserve every journaled playback SSRC before the server accepts new calls.
     ///
     /// A number that cannot be reserved (invalid, or two rows claiming the same
@@ -940,6 +960,10 @@ impl SipServer {
         let mut leases = std::collections::HashMap::with_capacity(records.len());
         let mut conflicts = Vec::new();
         for record in &records {
+            // 下载的 SSRC 是常量，不占编号，没有可预留的。
+            if record.stream_type == crate::db::playback_recovery::DOWNLOAD {
+                continue;
+            }
             match self.ssrc_manager.try_restore_lease(
                 &record.ssrc,
                 &record.device_id,
@@ -979,7 +1003,11 @@ impl SipServer {
         let retained = self.restored_playback_ssrcs.clone();
         self.invite_session_manager
             .set_termination_sink(Arc::new(move |session| {
-                if session.stream_type != StreamType::Playback {
+                // 回放与录像下载都写恢复日志；对话结束时日志行随之删除。
+                if !matches!(
+                    session.stream_type,
+                    StreamType::Playback | StreamType::Download
+                ) {
                     return;
                 }
                 let Some(stream_id) = session.zlm_stream_id.clone() else {
@@ -1121,9 +1149,10 @@ impl SipServer {
         )
     }
 
-    /// Register a dialog rebuilt from the journal after a restart. The SSRC
-    /// quarantined for its row, when there is one, becomes owned by the dialog.
-    pub(crate) async fn register_restored_playback(&self, mut session: InviteSession) -> String {
+    /// Register a dialog rebuilt from the journal after a restart (a playback or a
+    /// recording download). The SSRC quarantined for its row, when there is one,
+    /// becomes owned by the dialog; download rows never have one.
+    pub(crate) async fn register_restored_dialog(&self, mut session: InviteSession) -> String {
         let lease = self
             .restored_playback_ssrcs
             .lock()
@@ -7867,12 +7896,12 @@ f=v/1/96/1/2/1/1/0
                 self.invite_session_manager
                     .release_media_loss_cleanup(call_id, stream_id, &stream_type)
                     .await;
-                if stream_type == StreamType::Playback {
+                if matches!(stream_type, StreamType::Playback | StreamType::Download) {
                     if let Err(mark_error) =
                         crate::db::playback_recovery::mark_cleanup_pending(&self.pool, stream_id)
                             .await
                     {
-                        tracing::error!(%call_id, "回放的流已丢失但 BYE 未发出，标记待清理失败: {}", mark_error);
+                        tracing::error!(%call_id, "流已丢失但 BYE 未发出，标记待清理失败: {}", mark_error);
                     }
                 }
                 Err(error)
@@ -9327,17 +9356,40 @@ f=v/1/96/1/2/1/1/0
         result
     }
 
-    /// 发送 GB28181 录像下载 INVITE（Subject 第 4 段 SSRC 前缀 2 表示 Download）
+    /// 备好录像下载对话的标识：先于任何对外副作用生成，恢复日志里记的就是 INVITE 实际
+    /// 用的值。与 [`Self::prepare_playback_invite`] 的区别是下载的 SSRC 是按本级编号算出
+    /// 的常量，不占编号，也就没有要转交会话持有的租约。
+    pub async fn prepare_download_invite(&self, device_id: &str) -> Result<PreparedDownloadInvite> {
+        let device_addr = self
+            .device_manager
+            .get_address(device_id)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("Device {} not registered", device_id))?;
+        Ok(PreparedDownloadInvite {
+            call_id: format!(
+                "download_{}_{}",
+                device_id,
+                chrono::Utc::now().timestamp_millis()
+            ),
+            local_tag: generate_tag(),
+            device_addr,
+            ssrc: build_download_ssrc(&self.config.device_id),
+        })
+    }
+
+    /// 发送 GB28181 录像下载 INVITE（Subject 第 4 段 SSRC 前缀 2 表示 Download），等
+    /// 设备 200 OK，再等 ZLM 媒体到达。
     ///
-    /// 与 send_playback_invite 区别仅在 Subject 字段第 4 段（SSRC）前缀：
-    /// 实时=0、回放=1、下载=2。SDP 内容相同。
-    /// 设备回复 200 OK 后 ZLM 在 9102 端口接收 RTP 流并按 MP4 落盘。
-    /// 发送录像下载 INVITE。
+    /// 与 [`Self::send_playback_invite_and_wait`] 走同一条路：对话标识由
+    /// [`Self::prepare_download_invite`] 事先备好，调用方据此先写恢复日志；收到 200 OK
+    /// 时把日志推进到 `active` 并保存重建对话要用的路由 —— 必须赶在等媒体之前，进程
+    /// 若在此后被终止，重启后的清理全靠这一行。媒体没到位就发 BYE；BYE 发不出去时保留
+    /// 对话与日志行，让恢复循环按原 Call-ID 重试。
     ///
-    /// `media_port` 同 [`Self::send_playback_invite`]，必须是 ZLM 已分配好的
-    /// 收流端口；调用方此前虽然已经 `open_rtp_server`，却把句柄丢掉并传 0。
+    /// `media_port` 必须是 ZLM 已分配好的收流端口。SDP 内容与回放一致。
     pub async fn send_download_invite(
         &self,
+        prepared: PreparedDownloadInvite,
         device_id: &str,
         channel_id: &str,
         start_time: &str,
@@ -9346,126 +9398,135 @@ f=v/1/96/1/2/1/1/0
         media_port: u16,
         timeout_secs: u64,
     ) -> Result<String> {
-        let device_addr = self
-            .device_manager
-            .get_address(device_id)
-            .await
-            .ok_or_else(|| anyhow::anyhow!("Device {} not registered", device_id))?;
+        let PreparedDownloadInvite {
+            call_id,
+            local_tag: from_tag,
+            device_addr,
+            ssrc,
+        } = prepared;
 
-        let call_id = format!(
-            "download_{}_{}",
-            device_id,
-            chrono::Utc::now().timestamp_millis()
-        );
-        let branch = generate_branch();
-        let cseq = cseq_header(1, "INVITE");
-        let from_tag = generate_tag();
-
-        let via = format!(
-            "SIP/2.0/UDP {}:{};branch={};rport",
-            self.config.ip, self.config.port, branch
-        );
-        let from = format!(
-            "<sip:{}@{}:{}>;tag={}",
-            self.config.device_id, self.config.ip, self.config.port, from_tag
-        );
-        let to = format!(
-            "<sip:{}@{}:{}>",
-            channel_id,
-            device_addr.ip(),
-            device_addr.port()
-        );
-        let contact = format!(
-            "<sip:{}@{}:{}>",
-            self.config.device_id, self.config.ip, self.config.port
-        );
-
-        let subject = build_download_subject(&self.config.device_id, channel_id);
-        let ssrc = build_download_ssrc(&self.config.device_id);
-
-        // SDP 与回放一致，端口取自调用方提前 openRtpServer 分配的结果。
-        let sdp = build_playback_sdp(
-            &self.config.ip,
-            media_port,
-            start_time,
-            end_time,
-            Some(&ssrc),
-        );
-
-        let headers: Vec<(&str, &str)> = vec![
-            ("Via", &via),
-            ("From", &from),
-            ("To", &to),
-            ("Call-ID", &call_id),
-            ("CSeq", &cseq),
-            ("Contact", &contact),
-            ("Max-Forwards", "70"),
-            ("User-Agent", crate::sip::USER_AGENT),
-            ("Subject", &subject),
-            ("Content-Type", "application/sdp"),
-        ];
-
-        let uri = format!(
-            "sip:{}@{}:{}",
-            channel_id,
-            device_addr.ip(),
-            device_addr.port()
-        );
-        let message = Parser::generate_request("INVITE", &uri, &headers, Some(&sdp));
-
+        let mut cleanup = OutboundInviteGuard {
+            call_id: call_id.clone(),
+            sessions: self.session_manager.clone(),
+            invites: self.invite_session_manager.clone(),
+            pending: self.pending_invites.clone(),
+            media_waiter: Some(self.media_waiter_manager.clone()),
+            socket: self.socket.clone(),
+            config: self.config.clone(),
+            armed: true,
+        };
         self.media_waiter_manager()
             .forget_early_ready(zlm_stream_id);
-        let (_, media_rx) =
+        let (_waiter_key, media_rx) =
             self.media_waiter_manager()
                 .register(&call_id, zlm_stream_id, "rtp", timeout_secs);
         let (invite_tx, invite_rx) = oneshot::channel::<SipResponse>();
         self.pending_invites.insert(call_id.clone(), invite_tx);
+        {
+            let branch = generate_branch();
+            let cseq = cseq_header(1, "INVITE").to_string();
+            let via = format!(
+                "SIP/2.0/UDP {}:{};branch={};rport",
+                self.config.ip, self.config.port, branch
+            );
+            // 本地 tag 由调用方写入恢复日志：BYE 的 From 头必须与 INVITE 一致，
+            // 重启后重建的对话也用它。
+            let from = format!(
+                "<sip:{}@{}:{}>;tag={}",
+                self.config.device_id, self.config.ip, self.config.port, from_tag
+            );
+            let to = format!(
+                "<sip:{}@{}:{}>",
+                channel_id,
+                device_addr.ip(),
+                device_addr.port()
+            );
+            let contact = format!(
+                "<sip:{}@{}:{}>",
+                self.config.device_id, self.config.ip, self.config.port
+            );
+            let subject = build_download_subject(&self.config.device_id, channel_id);
+            let sdp = build_playback_sdp(
+                &self.config.ip,
+                media_port,
+                start_time,
+                end_time,
+                Some(&ssrc),
+            );
+            let headers: Vec<(&str, &str)> = vec![
+                ("Via", &via),
+                ("From", &from),
+                ("To", &to),
+                ("Call-ID", &call_id),
+                ("CSeq", &cseq),
+                ("Contact", &contact),
+                ("Max-Forwards", "70"),
+                ("User-Agent", crate::sip::USER_AGENT),
+                ("Subject", &subject),
+                ("Content-Type", "application/sdp"),
+            ];
+            let uri = format!(
+                "sip:{}@{}:{}",
+                channel_id,
+                device_addr.ip(),
+                device_addr.port()
+            );
+            let message = Parser::generate_request("INVITE", &uri, &headers, Some(&sdp));
 
-        // ACK 上下文 + 业务会话登记。
-        //
-        // 修正：此前这里**什么都不登记** —— 既没有 `set_invite_context`，
-        // 也没有业务会话。`handle_response` 收到 200 OK 后因为查不到
-        // `session_manager` 上下文而**不发 ACK**，GB28181 三次握手缺一环，
-        // 设备不会推送录像文件；同时 `send_session_bye("download")`/
-        // 会话统计也完全看不到这个下载。
-        let cseq_num: u32 = 1;
-        self.session_manager
-            .create(&call_id, device_id, channel_id, "Download")
+            // ACK 上下文 + 业务会话登记。没有这一段，`handle_response` 收到 200 OK 后
+            // 查不到上下文而不发 ACK，设备不会推送录像文件。
+            let cseq_num: u32 = 1;
+            self.session_manager
+                .create(&call_id, device_id, channel_id, "Download")
+                .await;
+            self.session_manager
+                .set_invite_context(&call_id, from.clone(), cseq_num, device_addr)
+                .await;
+            self.session_manager.set_invite_via(&call_id, &via).await;
+            self.register_outbound_invite(
+                &call_id,
+                device_id,
+                channel_id,
+                crate::sip::gb28181::invite_session::StreamType::Download,
+                device_addr,
+                &from_tag,
+                cseq_num,
+                media_port,
+                Some(ssrc.as_str()),
+                None,
+            )
             .await;
-        self.session_manager
-            .set_invite_context(&call_id, from.clone(), cseq_num, device_addr)
-            .await;
-        self.register_outbound_invite(
-            &call_id,
-            device_id,
-            channel_id,
-            crate::sip::gb28181::invite_session::StreamType::Download,
-            device_addr,
-            &from_tag,
-            cseq_num,
-            media_port,
-            Some(ssrc.as_str()),
-            None,
-        )
-        .await;
-        self.invite_session_manager
-            .set_zlm_stream_by_call_id(&call_id, zlm_stream_id, "rtp")
-            .await;
-        if let Err(error) = self.send_request_to(device_addr, &message).await {
-            self.pending_invites.remove(&call_id);
-            self.media_waiter_manager().cancel_by_call_id(&call_id);
-            self.session_manager.remove(&call_id).await;
-            self.invite_session_manager.remove(&call_id).await;
-            return Err(error);
+            self.invite_session_manager
+                .set_zlm_stream_by_call_id(&call_id, zlm_stream_id, "rtp")
+                .await;
+            self.invite_session_manager
+                .set_original_request_uri(&call_id, &uri)
+                .await;
+            match self.send_request_to_with_route(device_addr, &message).await {
+                Ok(route) => {
+                    let transport = if route.over_tcp { "tcp" } else { "udp" };
+                    self.invite_session_manager
+                        .set_signaling_route(&call_id, transport, route.peer)
+                        .await;
+                }
+                Err(error) => {
+                    self.pending_invites.remove(&call_id);
+                    self.media_waiter_manager().cancel_by_call_id(&call_id);
+                    self.session_manager.remove(&call_id).await;
+                    self.invite_session_manager.remove(&call_id).await;
+                    cleanup.armed = false;
+                    return Err(error);
+                }
+            }
+            tracing::info!(
+                "Sent DOWNLOAD INVITE to device {} channel {} [{}-{}] ssrc={}",
+                device_id,
+                channel_id,
+                start_time,
+                end_time,
+                ssrc
+            );
         }
-        tracing::info!(
-            "Sent DOWNLOAD INVITE to device {} channel {} [{}-{}] ssrc={}",
-            device_id,
-            channel_id,
-            start_time,
-            end_time,
-            ssrc
-        );
 
         let invite_result =
             match tokio::time::timeout(Duration::from_secs(timeout_secs), invite_rx).await {
@@ -9479,12 +9540,20 @@ f=v/1/96/1/2/1/1/0
                 Err(_) => Err(anyhow::anyhow!("Download INVITE timeout")),
             };
         if let Err(error) = invite_result {
+            if let Some(ctx) = self.session_manager.get(&call_id).await {
+                self.session_manager.remember_rejected(ctx).await;
+            }
             self.pending_invites.remove(&call_id);
             self.media_waiter_manager().cancel_by_call_id(&call_id);
             self.session_manager.remove(&call_id).await;
             self.invite_session_manager.remove(&call_id).await;
+            cleanup.armed = false;
             return Err(error);
         }
+
+        // 对话已建立：把日志推进到 active 并保存重建所需的地址与路由。
+        self.journal_playback_dialog(&call_id, zlm_stream_id).await;
+
         let media_result =
             match tokio::time::timeout(Duration::from_secs(timeout_secs), media_rx).await {
                 Ok(Ok(MediaWaitResult::MediaReady { .. })) => Ok(()),
@@ -9502,13 +9571,30 @@ f=v/1/96/1/2/1/1/0
             };
         if let Err(error) = media_result {
             self.media_waiter_manager().cancel_by_call_id(&call_id);
-            if let Err(bye_error) = self.send_session_bye_by_call_id(&call_id).await {
-                tracing::warn!(%call_id, "下载媒体失败后发送 BYE 失败: {bye_error}");
+            match self.send_session_bye_by_call_id(&call_id).await {
+                Ok(_) => {
+                    self.session_manager.remove(&call_id).await;
+                    self.invite_session_manager.remove(&call_id).await;
+                }
+                Err(bye_error) => {
+                    // BYE 没发出去，设备侧的对话还在。保留会话与恢复日志（标为待清理），
+                    // 让恢复列表能按原 Call-ID 重试。
+                    tracing::warn!(%call_id, "下载媒体失败后发送 BYE 失败，保留对话待重试: {bye_error}");
+                    self.journal_playback_dialog(&call_id, zlm_stream_id).await;
+                    if let Err(error) = crate::db::playback_recovery::mark_cleanup_pending(
+                        &self.pool,
+                        zlm_stream_id,
+                    )
+                    .await
+                    {
+                        tracing::error!(%call_id, "标记下载待清理失败: {}", error);
+                    }
+                }
             }
-            self.session_manager.remove(&call_id).await;
-            self.invite_session_manager.remove(&call_id).await;
+            cleanup.armed = false;
             return Err(error);
         }
+        cleanup.armed = false;
 
         Ok(call_id)
     }
@@ -12302,6 +12388,7 @@ mod dialog_tag_tests {
         let ssrc = old.ssrc().to_string();
         drop(old);
         let record = crate::db::playback_recovery::RecoveryRecord {
+            stream_type: crate::db::playback_recovery::PLAYBACK.to_string(),
             stream_id: "restore-stream".into(),
             call_id: "restore-call".into(),
             device_id: "device".into(),
@@ -12349,6 +12436,7 @@ mod dialog_tag_tests {
         drop(old);
         for id in ["one", "two"] {
             let record = crate::db::playback_recovery::RecoveryRecord {
+                stream_type: crate::db::playback_recovery::PLAYBACK.to_string(),
                 stream_id: id.into(),
                 call_id: id.into(),
                 device_id: "device".into(),
@@ -12471,6 +12559,195 @@ mod dialog_tag_tests {
         })
         .await
         .expect("answered playback cancellation leaked state");
+    }
+
+    /// 录像下载与回放走同一条路：设备接受之后、媒体到达之前，恢复日志就已推进到
+    /// `active`，记着本地 tag、远端 tag 与实际信令路由 —— 进程若在此后被终止，重启后
+    /// 靠这一行重建对话去通知设备。此前下载根本不写日志。
+    #[tokio::test]
+    async fn a_download_the_device_accepts_is_journaled_before_the_media_arrives() {
+        use crate::db::playback_recovery as journal;
+        let state = crate::test_support::app_state().await;
+        journal::ensure_table(&state.pool).await.unwrap();
+        let remote = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server = Arc::new(SipServer::new(
+            SipConfig::default(),
+            state.pool.clone(),
+            None,
+        ));
+        *server.socket.write().await =
+            Some(Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()));
+        server
+            .device_manager
+            .register("device", remote.local_addr().unwrap())
+            .await;
+        let prepared = server.prepare_download_invite("device").await.unwrap();
+        let ssrc = prepared.ssrc.clone();
+        assert!(ssrc.starts_with('2'), "下载 SSRC 的首位是类型域 2：{ssrc}");
+        assert!(prepared.call_id.starts_with("download_device_"));
+        journal::insert(
+            &state.pool,
+            &journal::RecoveryRecord {
+                stream_type: journal::DOWNLOAD.to_string(),
+                stream_id: "download-stream".into(),
+                call_id: prepared.call_id.clone(),
+                device_id: "device".into(),
+                channel_id: "channel".into(),
+                ssrc: ssrc.clone(),
+                peer_addr: remote.local_addr().unwrap().to_string(),
+                transport: "unknown".into(),
+                local_tag: Some(prepared.local_tag.clone()),
+                remote_tag: None,
+                media_server_id: "zlm".into(),
+                app: "rtp".into(),
+                state: "inviting".into(),
+                last_cseq: 1,
+                media_port: Some(30001),
+                created_at: None,
+                updated_at: None,
+            },
+        )
+        .await
+        .unwrap();
+        let call_id = prepared.call_id.clone();
+        let worker = server.clone();
+        let task = tokio::spawn(async move {
+            worker
+                .send_download_invite(
+                    prepared,
+                    "device",
+                    "channel",
+                    "2026-01-01T00:00:00",
+                    "2026-01-01T00:01:00",
+                    "download-stream",
+                    30001,
+                    30,
+                )
+                .await
+        });
+
+        // 设备收到 INVITE：对话标识与日志里记的一致。
+        let mut buf = [0u8; 4096];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), remote.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let invite = std::str::from_utf8(&buf[..n]).unwrap();
+        assert!(invite.starts_with("INVITE "), "{invite}");
+        assert!(invite.contains(&format!("Call-ID: {call_id}")), "{invite}");
+        let from = invite
+            .lines()
+            .find(|line| line.starts_with("From: "))
+            .unwrap();
+        assert!(from.contains(";tag="), "{from}");
+        let local_tag = from
+            .split(";tag=")
+            .nth(1)
+            .unwrap()
+            .trim_end_matches('>')
+            .to_string();
+        assert_eq!(
+            journal::get(&state.pool, "download-stream")
+                .await
+                .unwrap()
+                .unwrap()
+                .local_tag
+                .as_deref(),
+            Some(local_tag.as_str()),
+            "INVITE 的 From tag 必须就是日志里记的那个"
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let session = server.invite_session_manager.get(&call_id).await.unwrap();
+                if session.signaling_transport.as_deref() == Some("udp")
+                    && session.actual_signaling_peer == Some(remote.local_addr().unwrap())
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("actual transport was not recorded");
+
+        // 设备接受；此时媒体还没到，调用方仍在等。
+        assert!(
+            server
+                .invite_session_manager
+                .mark_answered(&call_id, Some("remote"), None)
+                .await
+        );
+        server
+            .pending_invites
+            .remove(&call_id)
+            .unwrap()
+            .1
+            .send(SipResponse::new(200))
+            .expect("the INVITE was no longer waiting for the device's answer");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if journal::get(&state.pool, "download-stream")
+                    .await
+                    .unwrap()
+                    .is_some_and(|record| record.state == "active")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the journal was not advanced when the device accepted");
+        let saved = journal::get(&state.pool, "download-stream")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.stream_type, journal::DOWNLOAD);
+        assert_eq!(saved.local_tag.as_deref(), Some(local_tag.as_str()));
+        assert_eq!(saved.remote_tag.as_deref(), Some("remote"));
+        assert_eq!(saved.ssrc, ssrc);
+        assert_eq!(saved.media_port, Some(30001));
+        let route = journal::get_observed_route(&state.pool, "download-stream")
+            .await
+            .unwrap()
+            .expect("the actual signalling route was not recorded");
+        assert_eq!(route.peer_addr, remote.local_addr().unwrap().to_string());
+        assert_eq!(route.transport, "udp");
+        assert!(!task.is_finished(), "media has not arrived yet");
+
+        // 媒体到达：调用返回，日志行仍在，直到对话结束。
+        assert!(server
+            .media_waiter_manager()
+            .resolve_by_stream("download-stream", "rtp"));
+        assert_eq!(task.await.unwrap().unwrap(), call_id);
+        assert_eq!(
+            journal::get(&state.pool, "download-stream")
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "active"
+        );
+
+        // 对话结束：日志行随之删除（终结回调此前只认回放）。
+        assert!(
+            server
+                .invite_session_manager
+                .mark_answered(&call_id, None, None)
+                .await
+        );
+        server.send_session_bye_by_call_id(&call_id).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while journal::get(&state.pool, "download-stream")
+                .await
+                .unwrap()
+                .is_some()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("a finished download left its journal row behind");
     }
 
     #[tokio::test]
@@ -13142,6 +13419,200 @@ mod dialog_tag_tests {
 
     /// 设备主动结束对话后，这条回放的日志行必须跟着删除；否则它会在下次重启时
     /// 被当成未结束的回放，一直占着 SSRC 并出现在恢复列表里。
+    /// 下载的媒体丢了、BYE 又发不出去：与回放一样把日志行标成待清理，恢复列表才能按
+    /// 原 Call-ID 重试。此前只有回放这么做，下载的行会一直停在 `active`。
+    /// 设备接受了下载 INVITE，媒体却被拒，BYE 又发不出去（发送 socket 没了）：对话与
+    /// 日志行都保留，行标成待清理，恢复列表能按原 Call-ID 重试。
+    #[tokio::test]
+    async fn a_rejected_download_whose_bye_cannot_be_sent_is_left_for_retry() {
+        use crate::db::playback_recovery as journal;
+        let state = crate::test_support::app_state().await;
+        journal::ensure_table(&state.pool).await.unwrap();
+        let remote = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server = Arc::new(SipServer::new(
+            SipConfig::default(),
+            state.pool.clone(),
+            None,
+        ));
+        *server.socket.write().await =
+            Some(Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()));
+        server
+            .device_manager
+            .register("device", remote.local_addr().unwrap())
+            .await;
+        let prepared = server.prepare_download_invite("device").await.unwrap();
+        let call_id = prepared.call_id.clone();
+        journal::insert(
+            &state.pool,
+            &journal::RecoveryRecord {
+                stream_type: journal::DOWNLOAD.to_string(),
+                stream_id: "rejected-download".into(),
+                call_id: call_id.clone(),
+                device_id: "device".into(),
+                channel_id: "channel".into(),
+                ssrc: prepared.ssrc.clone(),
+                peer_addr: remote.local_addr().unwrap().to_string(),
+                transport: "unknown".into(),
+                local_tag: Some(prepared.local_tag.clone()),
+                remote_tag: None,
+                media_server_id: "zlm".into(),
+                app: "rtp".into(),
+                state: "inviting".into(),
+                last_cseq: 1,
+                media_port: Some(30001),
+                created_at: None,
+                updated_at: None,
+            },
+        )
+        .await
+        .unwrap();
+        let worker = server.clone();
+        let task = tokio::spawn(async move {
+            worker
+                .send_download_invite(
+                    prepared,
+                    "device",
+                    "channel",
+                    "2026-01-01T00:00:00",
+                    "2026-01-01T00:01:00",
+                    "rejected-download",
+                    30001,
+                    30,
+                )
+                .await
+        });
+        let mut buf = [0u8; 4096];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), remote.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let invite = std::str::from_utf8(&buf[..n]).unwrap();
+        assert!(invite.contains(&format!("Call-ID: {call_id}")), "{invite}");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if server
+                    .invite_session_manager
+                    .get(&call_id)
+                    .await
+                    .is_some_and(|session| session.signaling_transport.is_some())
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("actual transport was not recorded");
+        // 设备接受，随后拒绝提供媒体。
+        assert!(
+            server
+                .invite_session_manager
+                .mark_answered(&call_id, Some("remote"), None)
+                .await
+        );
+        server
+            .pending_invites
+            .remove(&call_id)
+            .unwrap()
+            .1
+            .send(SipResponse::new(200))
+            .expect("the INVITE was no longer waiting for the device's answer");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while journal::get(&state.pool, "rejected-download")
+                .await
+                .unwrap()
+                .is_none_or(|record| record.state != "active")
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the journal was not advanced when the device accepted");
+        // 发送 socket 没了：BYE 发不出去。
+        *server.socket.write().await = None;
+        assert!(server
+            .media_waiter_manager()
+            .reject_by_call_id(&call_id, 486, "busy here"));
+        assert!(task.await.unwrap().is_err());
+        let saved = journal::get(&state.pool, "rejected-download")
+            .await
+            .unwrap()
+            .expect("the journal row is kept for retry");
+        assert_eq!(saved.state, "cleanup_pending");
+        assert_eq!(saved.remote_tag.as_deref(), Some("remote"));
+        assert!(
+            server
+                .invite_session_manager
+                .get(&call_id)
+                .await
+                .is_some_and(|session| session.is_active()),
+            "the dialog is kept for retry"
+        );
+    }
+
+    #[tokio::test]
+    async fn download_media_loss_whose_bye_cannot_be_sent_is_left_for_retry() {
+        use crate::db::playback_recovery as journal;
+        let state = crate::test_support::app_state().await;
+        journal::ensure_table(&state.pool).await.unwrap();
+        // 没有 socket：BYE 发不出去。
+        let server = SipServer::new(SipConfig::default(), state.pool.clone(), None);
+        let mut session = InviteSession::new(
+            "download-call",
+            "device",
+            "channel",
+            StreamType::Download,
+            "127.0.0.1:15060".parse().unwrap(),
+        );
+        session.status = InviteSessionStatus::Active;
+        session.set_local_dialog("local", 1);
+        session.set_remote_tag("remote");
+        session.set_zlm_stream("download-stream", "rtp");
+        server.invite_session_manager.create(session).await;
+        let mut record = journal::RecoveryRecord {
+            stream_type: journal::DOWNLOAD.to_string(),
+            stream_id: "download-stream".into(),
+            call_id: "download-call".into(),
+            device_id: "device".into(),
+            channel_id: "channel".into(),
+            ssrc: "2000000001".into(),
+            peer_addr: "127.0.0.1:15060".into(),
+            transport: "udp".into(),
+            local_tag: Some("local".into()),
+            remote_tag: Some("remote".into()),
+            media_server_id: "zlm".into(),
+            app: "rtp".into(),
+            state: "active".into(),
+            last_cseq: 1,
+            media_port: Some(30001),
+            created_at: None,
+            updated_at: None,
+        };
+        journal::insert(&state.pool, &record).await.unwrap();
+
+        assert!(server
+            .end_dialog_for_media_loss("download-call", "download-stream", StreamType::Download)
+            .await
+            .is_err());
+        record.state = "cleanup_pending".into();
+        assert_eq!(
+            journal::get(&state.pool, "download-stream")
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "cleanup_pending"
+        );
+        assert!(
+            server
+                .invite_session_manager
+                .get("download-call")
+                .await
+                .is_some_and(|session| session.is_active()),
+            "the dialog is handed back for retry"
+        );
+    }
+
     #[tokio::test]
     async fn device_bye_ends_the_playback_journal_row() {
         let state = crate::test_support::app_state().await;
@@ -13175,6 +13646,7 @@ mod dialog_tag_tests {
         crate::db::playback_recovery::insert(
             &state.pool,
             &crate::db::playback_recovery::RecoveryRecord {
+                stream_type: crate::db::playback_recovery::PLAYBACK.to_string(),
                 stream_id: "playback-stream".into(),
                 call_id: "playback-call".into(),
                 device_id: "device".into(),

@@ -20,7 +20,18 @@ pub struct RecoveryRecord {
     pub media_port: Option<i32>,
     pub created_at: Option<String>,
     pub updated_at: Option<String>,
+    /// 这一行记的是哪一种对话：[`PLAYBACK`]（回放）或 [`DOWNLOAD`]（录像下载）。
+    ///
+    /// 两者的收尾一样（关端口、按日志重建对话发 BYE、删行），差别在三处：下载的
+    /// SSRC 是常量、不占编号，启动时不为它预留；重建的对话类型不同；下载没有
+    /// 回放管理器里的条目。旧行没有这一列，补列时按回放填。
+    pub stream_type: String,
 }
+
+/// 回放对话的日志行。
+pub const PLAYBACK: &str = "playback";
+/// 录像下载对话的日志行。
+pub const DOWNLOAD: &str = "download";
 
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct DialogAddress {
@@ -43,9 +54,10 @@ const CREATE_TABLE: &str = "CREATE TABLE IF NOT EXISTS gb_playback_recovery (\
     ssrc VARCHAR(10) NOT NULL, peer_addr VARCHAR(128) NOT NULL, transport VARCHAR(16) NOT NULL,\
     local_tag VARCHAR(128), remote_tag VARCHAR(128), media_server_id VARCHAR(128) NOT NULL,\
     app VARCHAR(128) NOT NULL, state VARCHAR(32) NOT NULL, last_cseq BIGINT NOT NULL,\
-    media_port INTEGER, created_at VARCHAR(32), updated_at VARCHAR(32))";
+    media_port INTEGER, created_at VARCHAR(32), updated_at VARCHAR(32),\
+    stream_type VARCHAR(16) NOT NULL DEFAULT 'playback')";
 
-/// 旧库的日志表没有这三列。`CREATE TABLE IF NOT EXISTS` 不会给已存在的表补列，
+/// 旧库的日志表没有这四列（`stream_type` 是 2026-12-01 下载接入日志时加的，旧行按回放填）。`CREATE TABLE IF NOT EXISTS` 不会给已存在的表补列，
 /// 所以每次启动都补一次；三方言对「列已存在」的回应不同（PostgreSQL 支持
 /// `IF NOT EXISTS`，MySQL / SQLite 只能靠忽略重复列的错误）。
 pub async fn ensure_table(pool: &Pool) -> sqlx::Result<()> {
@@ -116,13 +128,14 @@ pub async fn ensure_table(pool: &Pool) -> sqlx::Result<()> {
     Ok(())
 }
 
-const UPGRADE_COLUMNS: [&str; 3] = [
+const UPGRADE_COLUMNS: [&str; 4] = [
     "media_port INTEGER",
     "created_at VARCHAR(32)",
     "updated_at VARCHAR(32)",
+    "stream_type VARCHAR(16) NOT NULL DEFAULT 'playback'",
 ];
 
-const RECORD_COLUMNS: &str = "stream_id, call_id, device_id, channel_id, ssrc, peer_addr, transport, local_tag, remote_tag, media_server_id, app, state, last_cseq, media_port, created_at, updated_at";
+const RECORD_COLUMNS: &str = "stream_id, call_id, device_id, channel_id, ssrc, peer_addr, transport, local_tag, remote_tag, media_server_id, app, state, last_cseq, media_port, created_at, updated_at, stream_type";
 
 /// 平台自己写入的时间列统一用本地墙钟的纯格式（`%Y-%m-%d %H:%M:%S`）。
 fn now_text() -> String {
@@ -264,7 +277,7 @@ pub async fn insert(pool: &Pool, record: &RecoveryRecord) -> sqlx::Result<()> {
     let now = now_text();
     let created_at = record.created_at.clone().unwrap_or_else(|| now.clone());
     let updated_at = record.updated_at.clone().unwrap_or(now);
-    let sql = pool.sql("INSERT INTO gb_playback_recovery (stream_id, call_id, device_id, channel_id, ssrc, peer_addr, transport, local_tag, remote_tag, media_server_id, app, state, last_cseq, media_port, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+    let sql = pool.sql("INSERT INTO gb_playback_recovery (stream_id, call_id, device_id, channel_id, ssrc, peer_addr, transport, local_tag, remote_tag, media_server_id, app, state, last_cseq, media_port, created_at, updated_at, stream_type) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
     crate::dispatch_exec!(pool, |p| {
         sqlx::query(&sql)
             .bind(&record.stream_id)
@@ -283,6 +296,7 @@ pub async fn insert(pool: &Pool, record: &RecoveryRecord) -> sqlx::Result<()> {
             .bind(record.media_port)
             .bind(&created_at)
             .bind(&updated_at)
+            .bind(&record.stream_type)
             .execute(p)
     })?;
     Ok(())

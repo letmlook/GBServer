@@ -70,6 +70,7 @@ mod command_state_tests {
         state: &str,
     ) -> crate::db::playback_recovery::RecoveryRecord {
         crate::db::playback_recovery::RecoveryRecord {
+            stream_type: crate::db::playback_recovery::PLAYBACK.to_string(),
             stream_id: stream_id.into(),
             call_id: call_id.into(),
             device_id: "device".into(),
@@ -261,6 +262,7 @@ mod command_state_tests {
             .await;
         assert!(sip.retain_playback_ssrc("recover-call", &stream, "1200000001"));
         let saved = crate::db::playback_recovery::RecoveryRecord {
+            stream_type: crate::db::playback_recovery::PLAYBACK.to_string(),
             stream_id: stream.clone(),
             call_id: "recover-call".into(),
             device_id: "device".into(),
@@ -642,6 +644,7 @@ mod command_state_tests {
         crate::db::playback_recovery::insert(
             &state.pool,
             &crate::db::playback_recovery::RecoveryRecord {
+                stream_type: crate::db::playback_recovery::PLAYBACK.to_string(),
                 stream_id: stream.clone(),
                 call_id: "before-insert".into(),
                 device_id: "device".into(),
@@ -1272,6 +1275,7 @@ mod command_state_tests {
         crate::db::playback_recovery::insert(
             &state.pool,
             &crate::db::playback_recovery::RecoveryRecord {
+                stream_type: crate::db::playback_recovery::PLAYBACK.to_string(),
                 stream_id: stream.clone(),
                 call_id: "stop-call".into(),
                 device_id: "device".into(),
@@ -2018,6 +2022,7 @@ pub(crate) async fn start_playback_invite(
 
     // 1. 先写恢复日志。写失败就不开端口、不发 INVITE。
     let record = crate::db::playback_recovery::RecoveryRecord {
+        stream_type: crate::db::playback_recovery::PLAYBACK.to_string(),
         stream_id: stream_id.clone(),
         call_id: prepared.call_id.clone(),
         device_id: device_id.to_string(),
@@ -2476,7 +2481,8 @@ pub async fn playback_recovery_list(
             key,
             serde_json::json!({
                 "streamId": record.stream_id, "deviceId": record.device_id, "channelId": record.channel_id,
-                "callId": record.call_id, "status": "recovery_required", "deviceResult": "unconfirmed",
+                "callId": record.call_id, "streamType": record.stream_type,
+                "status": "recovery_required", "deviceResult": "unconfirmed",
                 "retryable": retryable, "retryReason": reason, "signalingRoute": signaling_route
             }),
         ));
@@ -2826,6 +2832,78 @@ pub async fn gb_record_query(
     })))
 }
 
+/// 对话已建立、下载会话还没登记的那段时间里起流请求被取消时，替这条下载收尾。
+///
+/// 与 `PlaybackStartGuard` 同一套做法：先发 BYE（最多三次），发出去或对话已经不在
+/// 就删掉没建立对话的日志行（已建立的随会话终结删除）；发不出去就把日志行推进为
+/// 待清理，对话留在内存里等恢复循环或管理员重试。下载的 SSRC 是常量，没有要保留的
+/// 租约，也没有回放管理器里的条目。
+struct DownloadStartGuard {
+    sip: Arc<crate::sip::SipServer>,
+    call_id: String,
+    stream_id: String,
+    armed: bool,
+}
+
+impl Drop for DownloadStartGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let sip = self.sip.clone();
+        let call_id = self.call_id.clone();
+        let stream_id = self.stream_id.clone();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let mut sent = false;
+                for (attempt, delay_ms) in [100_u64, 300, 0].into_iter().enumerate() {
+                    match sip.send_session_bye_by_call_id(&call_id).await {
+                        Ok(_) => {
+                            sent = true;
+                            break;
+                        }
+                        Err(error) => {
+                            tracing::warn!(%call_id, %stream_id, attempt = attempt + 1, "下载启动取消后发送 BYE 失败: {}", error);
+                            let active = sip
+                                .invite_session_manager()
+                                .get(&call_id)
+                                .await
+                                .is_some_and(|session| session.is_active());
+                            if !active {
+                                break;
+                            }
+                            if delay_ms > 0 {
+                                tokio::time::sleep(std::time::Duration::from_millis(delay_ms))
+                                    .await;
+                            }
+                        }
+                    }
+                }
+                let active = sip
+                    .invite_session_manager()
+                    .get(&call_id)
+                    .await
+                    .is_some_and(|session| session.is_active());
+                if sent || !active {
+                    sip.discard_unestablished_playback_journal(&stream_id)
+                        .await;
+                } else {
+                    sip.journal_playback_dialog(&call_id, &stream_id).await;
+                    if let Err(error) = crate::db::playback_recovery::mark_cleanup_pending(
+                        sip.database_pool(),
+                        &stream_id,
+                    )
+                    .await
+                    {
+                        tracing::error!(%call_id, %stream_id, "标记下载待清理失败: {}", error);
+                    }
+                    tracing::error!(%call_id, %stream_id, "BYE 未发送，保留下载对话供后续重试；设备结束状态未确认");
+                }
+            });
+        }
+    }
+}
+
 /// 下载的 INVITE 已被设备接受：让 ZLM 把收到的流录成 MP4。
 ///
 /// 录制起不来时这条下载当场收尾 —— 设备收到 BYE、收流端口收回（关不掉就留给后台
@@ -2856,7 +2934,17 @@ async fn start_download_recording(
         .await
     {
         if let Some(sip) = state.sip_server.as_ref() {
-            let _ = sip.send_session_bye_by_call_id(call_id).await;
+            if let Err(bye_error) = sip.send_session_bye_by_call_id(call_id).await {
+                // BYE 没发出去，设备侧的对话还在：把日志行推进为待清理，恢复列表能按
+                // 原 Call-ID 重试；删掉对话就再没有途径结束它。
+                tracing::warn!(%call_id, %stream_id, "下载录制启动失败后发送 BYE 失败，保留对话待重试: {bye_error}");
+                sip.journal_playback_dialog(call_id, stream_id).await;
+                if let Err(error) =
+                    crate::db::playback_recovery::mark_cleanup_pending(&state.pool, stream_id).await
+                {
+                    tracing::error!(%call_id, %stream_id, "标记下载待清理失败: {}", error);
+                }
+            }
         }
         if let Err(error) = zlm
             .close_rtp_server_eventually(
@@ -2935,119 +3023,173 @@ pub async fn gb_record_download_start(
         let sip = &*sip_server;
         if let Some(device) = sip.device_manager().get(&device_id).await {
             if device.online && device.addr.is_some() {
-                // 提前开 ZLM RTP server 监听设备推流。
-                // 修正：此前把返回的端口整个丢掉（`let _ =`），随后发出
-                // 的 INVITE 里 m=video 端口是 0，设备根本收不到可推流的目标。
-                let media_port = match state.zlm_client.as_ref() {
-                    Some(zlm) => {
-                        match zlm
-                            .open_rtp_server(&crate::zlm::OpenRtpServerRequest {
-                                secret: zlm.secret.clone(),
-                                stream_id: stream_id.clone(),
-                                port: Some(0),
-                                use_tcp: Some(false),
-                                rtp_type: Some(0),
-                                recv_port: None,
-                            })
-                            .await
-                        {
-                            Ok(info) => {
-                                match crate::zlm::port_guard::validate_allocated_rtp_port(
-                                    &state,
-                                    zlm,
-                                    &stream_id,
-                                    info.port,
-                                    "gb_record/download/start",
-                                )
-                                .await
-                                {
-                                    Ok(()) => info.port,
-                                    Err(problem) => {
-                                        return Json(ApiResult::error(problem));
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                tracing::error!(
-                                    "openRtpServer for download {}/{} failed: {}",
-                                    device_id,
-                                    channel_id,
-                                    e
-                                );
-                                return Json(ApiResult::error(format!(
-                                    "ZLM 下载收流端口分配失败（流 {}）：{}",
-                                    stream_id, e
-                                )));
-                            }
-                        }
-                    }
-                    None => return Json(ApiResult::error("ZLM 未配置，无法建立下载收流")),
+                let Some(zlm) = state.zlm_client.as_ref() else {
+                    return Json(ApiResult::error("ZLM 未配置，无法建立下载收流"));
                 };
+                // 从写日志行到请求结束，这一行归本请求管，恢复循环不碰它。
+                let _starting = crate::playback_recovery::mark_starting(&stream_id);
+                // 对话标识先于一切对外副作用生成，日志里记的就是 INVITE 实际使用的值。
+                let prepared = match sip.prepare_download_invite(&device_id).await {
+                    Ok(prepared) => prepared,
+                    Err(error) => {
+                        tracing::error!("录像下载启动失败（设备 {device_id} 不在线）：{error}");
+                        return Json(ApiResult::error(format!("录像下载启动失败：{error}")));
+                    }
+                };
+
+                // 先写恢复日志。写失败就不开端口、不发 INVITE：进程在此后任何一步被
+                // 终止，重启后都靠这一行找到收流端口、重建对话去通知设备。
+                let record = crate::db::playback_recovery::RecoveryRecord {
+                    stream_type: crate::db::playback_recovery::DOWNLOAD.to_string(),
+                    stream_id: stream_id.clone(),
+                    call_id: prepared.call_id.clone(),
+                    device_id: device_id.clone(),
+                    channel_id: channel_id.clone(),
+                    ssrc: prepared.ssrc.clone(),
+                    // 此刻只知道设备的注册地址，也还不知道实际使用的传输；
+                    // 对话建立后另存实际信令路由。
+                    peer_addr: prepared.device_addr.to_string(),
+                    transport: "unknown".into(),
+                    local_tag: Some(prepared.local_tag.clone()),
+                    remote_tag: None,
+                    media_server_id: zlm_node_id(&state, zlm).unwrap_or_default(),
+                    app: "rtp".to_string(),
+                    state: "inviting".into(),
+                    last_cseq: 1,
+                    media_port: None,
+                    created_at: None,
+                    updated_at: None,
+                };
+                if let Err(error) = crate::db::playback_recovery::insert(&state.pool, &record).await
+                {
+                    tracing::error!(
+                        "下载恢复日志写入失败，不启动录像下载（流 {stream_id}）：{error}"
+                    );
+                    return Json(ApiResult::error("下载恢复日志写入失败，未启动录像下载"));
+                }
+
+                // 提前开 ZLM RTP server 监听设备推流（端口由 ZLM 分配）。
+                let media_port = match zlm
+                    .open_rtp_server(&crate::zlm::OpenRtpServerRequest {
+                        secret: zlm.secret.clone(),
+                        stream_id: stream_id.clone(),
+                        port: Some(0),
+                        use_tcp: Some(false),
+                        rtp_type: Some(0),
+                        recv_port: None,
+                    })
+                    .await
+                {
+                    Ok(info) => info.port,
+                    Err(e) => {
+                        tracing::error!(
+                            "openRtpServer for download {}/{} failed: {}",
+                            device_id,
+                            channel_id,
+                            e
+                        );
+                        // 端口没有开出来时，日志行没有可清理的资源。
+                        forget_playback_journal(&state, &stream_id).await;
+                        return Json(ApiResult::error(format!(
+                            "ZLM 下载收流端口分配失败（流 {}）：{}",
+                            stream_id, e
+                        )));
+                    }
+                };
+                if let Err(problem) = crate::zlm::port_guard::validate_allocated_rtp_port(
+                    &state,
+                    zlm,
+                    &stream_id,
+                    media_port,
+                    "gb_record/download/start",
+                )
+                .await
+                {
+                    forget_playback_journal(&state, &stream_id).await;
+                    return Json(ApiResult::error(problem));
+                }
                 if media_port == 0 {
                     // 端口 0 在 SDP 里表示媒体流被禁用，发出去也不会收到流。
-                    // 此前只记一条 warn 然后照发（对调用方伪装成"下载已开始"），
-                    // 改为直接失败，避免留下一个永远不会完成的下载会话。
                     tracing::error!(
                         "ZLM 收流端口分配失败，放弃录像下载 INVITE ({}/{})",
                         device_id,
                         channel_id
                     );
+                    forget_playback_journal(&state, &stream_id).await;
                     return Json(ApiResult::error("ZLM 未分配有效的下载收流端口"));
-                } else {
-                    match sip
-                        .send_download_invite(
-                            &device_id,
-                            &channel_id,
-                            &start_time,
-                            &end_time,
-                            &stream_id,
-                            media_port,
-                            15,
-                        )
-                        .await
-                    {
-                        Ok(call_id) => {
-                            tracing::info!("GB28181 DOWNLOAD INVITE sent, call_id={}", call_id);
-                            // **必须让 ZLM 真的把收到的 RTP 录成 MP4**。
-                            //
-                            // 此前这里只发了 INVITE：设备把录像 RTP 推到 ZLM
-                            // 的收流端口后，ZLM 并没有在录像 —— `openRtpServer`
-                            // 只创建流，不落盘（需要 startRecord，或连接上
-                            // `protocol.enable_mp4` 全局开关）。结果是"下载成功"
-                            // 却永远没有文件，on_record_mp4 也永不触发，
-                            // 云录像列表里什么都不出现。
-                            if let Err(problem) =
-                                start_download_recording(&state, &call_id, &stream_id, media_port)
-                                    .await
-                            {
-                                return Json(ApiResult::error(problem));
-                            }
-                            used_gb28181 = true;
-                            gb_invite_call_id = Some(call_id);
+                }
+                if let Err(error) = crate::db::playback_recovery::set_media_port(
+                    &state.pool,
+                    &stream_id,
+                    media_port,
+                )
+                .await
+                {
+                    tracing::warn!(%stream_id, "回填下载收流端口失败: {}", error);
+                }
+
+                match sip
+                    .send_download_invite(
+                        prepared,
+                        &device_id,
+                        &channel_id,
+                        &start_time,
+                        &end_time,
+                        &stream_id,
+                        media_port,
+                        15,
+                    )
+                    .await
+                {
+                    Ok(call_id) => {
+                        tracing::info!("GB28181 DOWNLOAD INVITE sent, call_id={}", call_id);
+                        // 对话已建立、下载会话还没登记的这段时间里请求若被取消，由它收尾。
+                        let mut guard = DownloadStartGuard {
+                            sip: sip_server.clone(),
+                            call_id: call_id.clone(),
+                            stream_id: stream_id.clone(),
+                            armed: true,
+                        };
+                        // **必须让 ZLM 真的把收到的 RTP 录成 MP4**。
+                        //
+                        // 此前这里只发了 INVITE：设备把录像 RTP 推到 ZLM
+                        // 的收流端口后，ZLM 并没有在录像 —— `openRtpServer`
+                        // 只创建流，不落盘（需要 startRecord，或连接上
+                        // `protocol.enable_mp4` 全局开关）。结果是"下载成功"
+                        // 却永远没有文件，on_record_mp4 也永不触发，
+                        // 云录像列表里什么都不出现。
+                        if let Err(problem) =
+                            start_download_recording(&state, &call_id, &stream_id, media_port).await
+                        {
+                            return Json(ApiResult::error(problem));
                         }
-                        Err(e) => {
-                            tracing::warn!("Failed to send GB28181 DOWNLOAD INVITE: {}", e);
-                            if let Some(zlm) = state.zlm_client.as_ref() {
-                                if let Err(error) = zlm
-                                    .close_rtp_server_eventually(
-                                        &stream_id,
-                                        Some(media_port),
-                                        crate::zlm::cleanup_queue::AFTER_FAILED_START,
-                                    )
-                                    .await
-                                {
-                                    tracing::warn!(
-                                        "下载邀请失败后收回端口失败，稍后重试 stream={}: {}",
-                                        stream_id,
-                                        error
-                                    );
-                                }
-                            }
-                            return Json(ApiResult::error(format!(
-                                "录像下载邀请失败（流 {}）：{}",
-                                stream_id, e
-                            )));
+                        used_gb28181 = true;
+                        gb_invite_call_id = Some(call_id);
+                        guard.armed = false;
+                    }
+                    Err(e) => {
+                        tracing::warn!("Failed to send GB28181 DOWNLOAD INVITE: {}", e);
+                        // 对话没建立起来时日志行没有可通知的设备对话，删掉；BYE 发不出去
+                        // 的那种失败在 `send_download_invite` 里已把这一行标为待清理，保留。
+                        sip.discard_unestablished_playback_journal(&stream_id).await;
+                        if let Err(error) = zlm
+                            .close_rtp_server_eventually(
+                                &stream_id,
+                                Some(media_port),
+                                crate::zlm::cleanup_queue::AFTER_FAILED_START,
+                            )
+                            .await
+                        {
+                            tracing::warn!(
+                                "下载邀请失败后收回端口失败，稍后重试 stream={}: {}",
+                                stream_id,
+                                error
+                            );
                         }
+                        return Json(ApiResult::error(format!(
+                            "录像下载邀请失败（流 {}）：{}",
+                            stream_id, e
+                        )));
                     }
                 }
             }
@@ -3686,6 +3828,11 @@ mod download_start_tests {
         let client = Arc::new(crate::zlm::ZlmClient::new("127.0.0.1", web_port, "test"));
 
         let mut state = crate::test_support::app_state().await;
+        // 下载现在先写恢复日志再开端口。
+        crate::db::playback_recovery::ensure_table(&state.pool)
+            .await
+            .unwrap();
+        let pool = state.pool.clone();
         state.zlm_client = Some(client.clone());
         let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let sip = Arc::new(crate::sip::SipServer::new(
@@ -3733,6 +3880,14 @@ mod download_start_tests {
         );
         assert!(closes[0].starts_with("download_device_channel_"));
         assert!(client.cleanup_queue().snapshot().is_empty());
+        // 对话没有建立，日志行没有可通知的设备对话，随失败的启动一起删掉。
+        assert!(
+            crate::db::playback_recovery::list_retained(&pool)
+                .await
+                .unwrap()
+                .is_empty(),
+            "a download whose dialog was never established left its journal row behind"
+        );
         // INVITE 没有得到应答，对话没有建立：不发 BYE。
         let mut buf = [0u8; 2048];
         let (n, _) =
@@ -3750,6 +3905,462 @@ mod download_start_tests {
     }
 
     /// 下载的 INVITE 已经被设备接受，ZLM 却启动不了录制：这条下载必须当场收尾 ——
+    /// 设备已经接受下载、请求在等 ZLM 开始录制时被取消：这条下载仍要收尾 —— 设备收到
+    /// 对话内的 BYE，日志行随对话终结删除。此前这条路径没有任何收尾。
+    #[tokio::test]
+    async fn a_download_cancelled_after_the_device_accepted_still_tells_the_device() {
+        use crate::sip::gb28181::register_nonce::RegistrationIngress;
+        let recording = Arc::new(tokio::sync::Notify::new());
+        let recording_entered = recording.clone();
+        let app = axum::Router::new()
+            .route(
+                "/index/api/openRtpServer",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({"code": 0, "port": 30001}))
+                }),
+            )
+            .route(
+                "/index/api/getMediaList",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({"code": 0, "data": []}))
+                }),
+            )
+            .route(
+                "/index/api/startRecord",
+                axum::routing::get(move || {
+                    let entered = recording_entered.clone();
+                    async move {
+                        entered.notify_one();
+                        std::future::pending::<()>().await;
+                    }
+                }),
+            )
+            .route(
+                "/index/api/closeRtpServer",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({"code": 0, "hit": 1}))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let web_port = listener.local_addr().unwrap().port();
+        let web = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = Arc::new(crate::zlm::ZlmClient::new("127.0.0.1", web_port, "test"));
+
+        let mut state = crate::test_support::app_state().await;
+        crate::db::playback_recovery::ensure_table(&state.pool)
+            .await
+            .unwrap();
+        let pool = state.pool.clone();
+        state.zlm_client = Some(client.clone());
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sip = Arc::new(crate::sip::SipServer::new(
+            crate::config::SipConfig::default(),
+            state.pool.clone(),
+            None,
+        ));
+        sip.set_test_udp_socket(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap())
+            .await;
+        sip.device_manager()
+            .register_authenticated(
+                "device",
+                peer.local_addr().unwrap(),
+                60,
+                RegistrationIngress::Udp,
+            )
+            .await;
+        state.sip_server = Some(sip.clone());
+        // 被取消的下载不会走到登记下载会话那一步。
+        let downloads = Arc::new(DownloadManager::new());
+        state.download_manager = Some(downloads.clone());
+
+        let task = tokio::spawn(async move {
+            gb_record_download_start(
+                State(state),
+                Path(("device".into(), "channel".into())),
+                Query(RecordQuery {
+                    start_time: Some("2026-11-01T10:00:00".into()),
+                    end_time: Some("2026-11-01T10:05:00".into()),
+                    page: None,
+                    count: None,
+                }),
+            )
+            .await
+        });
+
+        // 设备收到 INVITE 并接受。
+        let mut buf = [0u8; 4096];
+        let (n, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), peer.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+        let invite = String::from_utf8_lossy(&buf[..n]).to_string();
+        let call_id = invite
+            .lines()
+            .find_map(|line| line.strip_prefix("Call-ID: "))
+            .unwrap()
+            .trim()
+            .to_string();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if sip
+                    .invite_session_manager()
+                    .get(&call_id)
+                    .await
+                    .is_some_and(|session| session.signaling_transport.is_some())
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("actual transport was not recorded");
+        assert!(
+            sip.invite_session_manager()
+                .mark_answered(&call_id, Some("remote"), None)
+                .await
+        );
+        assert!(
+            sip.answer_pending_invite(&call_id, crate::sip::core::SipResponse::new(200)),
+            "the INVITE was no longer waiting for the device's answer"
+        );
+        assert!(sip.media_waiter_manager().resolve_by_stream(
+            &crate::db::playback_recovery::list_retained(&pool)
+                .await
+                .unwrap()[0]
+                .stream_id,
+            "rtp",
+        ));
+        // 请求停在「让 ZLM 开始录制」这一步时被取消。
+        tokio::time::timeout(std::time::Duration::from_secs(2), recording.notified())
+            .await
+            .unwrap();
+        task.abort();
+        let _ = task.await;
+
+        // 设备收到对话内的 BYE；日志行随对话终结删除。
+        let (n, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), peer.recv_from(&mut buf))
+                .await
+                .expect("the device was never told the download is over")
+                .unwrap();
+        let bye = String::from_utf8_lossy(&buf[..n]).to_string();
+        assert!(bye.starts_with("BYE "), "{bye}");
+        assert!(bye.contains(&format!("Call-ID: {call_id}")), "{bye}");
+        assert!(bye.contains(";tag=remote"), "{bye}");
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !crate::db::playback_recovery::list_retained(&pool)
+                .await
+                .unwrap()
+                .is_empty()
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("a cancelled download left its journal row behind");
+        assert!(downloads.get_all().await.is_empty());
+        web.abort();
+    }
+
+    /// 恢复日志先于开端口写入：进程若在开端口之后任何一步被终止，重启后靠这一行找到
+    /// 收流端口、重建对话去通知设备。开端口的请求还在进行时，这一行归请求自己管。
+    #[tokio::test]
+    async fn a_download_journals_before_it_opens_the_port() {
+        use crate::sip::gb28181::register_nonce::RegistrationIngress;
+        use std::collections::HashSet;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let proceed = Arc::new(tokio::sync::Notify::new());
+        let listeners = Arc::new(std::sync::Mutex::new(HashSet::<String>::new()));
+        let closed = Arc::new(AtomicUsize::new(0));
+        let listing = listeners.clone();
+        let listeners_on_close = listeners.clone();
+        // The routes take their own clones so the test can keep using the originals.
+        let entered_route = entered.clone();
+        let proceed_route = proceed.clone();
+        let listeners_route = listeners.clone();
+        let closed_route = closed.clone();
+        let app = axum::Router::new()
+            .route(
+                "/index/api/openRtpServer",
+                axum::routing::get(move |Query(params): Query<HashMap<String, String>>| {
+                    let entered = entered_route.clone();
+                    let proceed = proceed_route.clone();
+                    let listeners = listeners_route.clone();
+                    async move {
+                        // The node opens the listener as soon as the request arrives;
+                        // only its answer waits.
+                        listeners
+                            .lock()
+                            .unwrap()
+                            .insert(params["stream_id"].clone());
+                        entered.notify_one();
+                        proceed.notified().await;
+                        axum::Json(serde_json::json!({"code": 0, "port": 30001}))
+                    }
+                }),
+            )
+            .route(
+                "/index/api/closeRtpServer",
+                axum::routing::get(move |Query(params): Query<HashMap<String, String>>| {
+                    let closed = closed_route.clone();
+                    let listeners = listeners_on_close.clone();
+                    async move {
+                        closed.fetch_add(1, Ordering::SeqCst);
+                        listeners.lock().unwrap().remove(&params["stream_id"]);
+                        axum::Json(serde_json::json!({"code": 0, "hit": 1}))
+                    }
+                }),
+            )
+            .route(
+                "/index/api/listRtpServer",
+                axum::routing::get(move || {
+                    let listing = listing.clone();
+                    async move {
+                        let data: Vec<serde_json::Value> = listing
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .map(|id| serde_json::json!({"stream_id": id, "port": 30001}))
+                            .collect();
+                        axum::Json(serde_json::json!({"code": 0, "data": data}))
+                    }
+                }),
+            )
+            .route(
+                "/index/api/close_streams",
+                axum::routing::get(|| async { axum::Json(serde_json::json!({"code": 0})) }),
+            )
+            .route(
+                "/index/api/startRecord",
+                axum::routing::get(|| async { axum::Json(serde_json::json!({"code": 0})) }),
+            )
+            .route(
+                "/index/api/getMediaList",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({"code": 0, "data": []}))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let web_port = listener.local_addr().unwrap().port();
+        let web = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = Arc::new(crate::zlm::ZlmClient::new("127.0.0.1", web_port, "test"));
+
+        let mut state = crate::test_support::app_state().await;
+        crate::db::playback_recovery::ensure_table(&state.pool)
+            .await
+            .unwrap();
+        let pool = state.pool.clone();
+        state.zlm_client = Some(client.clone());
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut sip_service = crate::sip::SipServer::new(
+            crate::config::SipConfig::default(),
+            state.pool.clone(),
+            None,
+        );
+        // 只有单节点模式下恢复循环才会自动处理。
+        sip_service.set_single_node_mode(true);
+        let sip = Arc::new(sip_service);
+        sip.set_test_udp_socket(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap())
+            .await;
+        sip.device_manager()
+            .register_authenticated(
+                "device",
+                peer.local_addr().unwrap(),
+                60,
+                RegistrationIngress::Udp,
+            )
+            .await;
+        state.sip_server = Some(sip);
+        let observed = state.clone();
+
+        let task = tokio::spawn(async move {
+            gb_record_download_start(
+                State(state),
+                Path(("device".into(), "channel".into())),
+                Query(RecordQuery {
+                    start_time: Some("2026-11-01T10:00:00".into()),
+                    end_time: Some("2026-11-01T10:05:00".into()),
+                    page: None,
+                    count: None,
+                }),
+            )
+            .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+            .await
+            .unwrap();
+
+        // 开端口的请求还在进行时日志行就已经写好。
+        let journaled = crate::db::playback_recovery::list_retained(&pool)
+            .await
+            .unwrap();
+        assert_eq!(journaled.len(), 1);
+        let row = &journaled[0];
+        assert_eq!(row.stream_type, crate::db::playback_recovery::DOWNLOAD);
+        assert_eq!(row.state, "inviting");
+        assert!(
+            row.stream_id.starts_with("download_device_channel_"),
+            "{}",
+            row.stream_id
+        );
+        assert!(
+            row.call_id.starts_with("download_device_"),
+            "{}",
+            row.call_id
+        );
+        assert_eq!(
+            row.ssrc.chars().next(),
+            Some('2'),
+            "下载 SSRC 的首位是类型域 2"
+        );
+        assert_eq!(row.media_port, None);
+        assert!(row.local_tag.as_deref().is_some_and(|tag| !tag.is_empty()));
+        // 请求还在进行：恢复循环不碰它的日志行，也不去关它刚申请的收流端口。
+        assert_eq!(
+            crate::playback_recovery::recover_once(&observed)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(closed.load(Ordering::SeqCst), 0);
+
+        // 进程在等节点答复时被终止：端口在节点上已经开着，只剩这一行知道它。重启后
+        // 恢复循环收尾：对话没建立，关掉端口、删行，不发 BYE。
+        task.abort();
+        let _ = task.await;
+        assert_eq!(listeners.lock().unwrap().len(), 1);
+        assert_eq!(
+            crate::playback_recovery::recover_once(&observed)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(closed.load(Ordering::SeqCst), 1);
+        assert!(crate::db::playback_recovery::list_retained(&pool)
+            .await
+            .unwrap()
+            .is_empty());
+        let mut buf = [0u8; 2048];
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(300),
+                peer.recv_from(&mut buf)
+            )
+            .await
+            .is_err(),
+            "a dialog that was never established must not get a BYE"
+        );
+        web.abort();
+    }
+
+    /// 录制起不来、BYE 又发不出去（SIP 服务没有 socket）：日志行推进为待清理，对话保留，
+    /// 恢复列表才能按原 Call-ID 重试。
+    #[tokio::test]
+    async fn a_download_whose_recording_cannot_start_keeps_its_row_when_the_bye_cannot_be_sent() {
+        use crate::sip::gb28181::invite_session::{InviteSession, InviteSessionStatus, StreamType};
+        let app = axum::Router::new()
+            .route(
+                "/index/api/getMediaList",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({"code": 0, "data": []}))
+                }),
+            )
+            .route(
+                "/index/api/startRecord",
+                axum::routing::get(|| async {
+                    axum::Json(
+                        serde_json::json!({"code": -300, "msg": "injected: recorder unavailable"}),
+                    )
+                }),
+            )
+            .route(
+                "/index/api/closeRtpServer",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({"code": 0, "hit": 1}))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let web_port = listener.local_addr().unwrap().port();
+        let web = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = Arc::new(crate::zlm::ZlmClient::new("127.0.0.1", web_port, "test"));
+
+        let mut state = crate::test_support::app_state().await;
+        crate::db::playback_recovery::ensure_table(&state.pool)
+            .await
+            .unwrap();
+        state.zlm_client = Some(client.clone());
+        // SIP 服务没有 socket：BYE 发不出去。
+        let sip = Arc::new(crate::sip::SipServer::new(
+            crate::config::SipConfig::default(),
+            state.pool.clone(),
+            None,
+        ));
+        let mut session = InviteSession::new(
+            "download-call",
+            "device",
+            "channel",
+            StreamType::Download,
+            "127.0.0.1:15060".parse().unwrap(),
+        );
+        session.set_local_dialog("local", 1);
+        session.set_remote_tag("remote");
+        session.set_zlm_stream("download_device_channel_2", "rtp");
+        session.status = InviteSessionStatus::Active;
+        sip.invite_session_manager().create(session).await;
+        state.sip_server = Some(sip);
+        crate::db::playback_recovery::insert(
+            &state.pool,
+            &crate::db::playback_recovery::RecoveryRecord {
+                stream_type: crate::db::playback_recovery::DOWNLOAD.to_string(),
+                stream_id: "download_device_channel_2".into(),
+                call_id: "download-call".into(),
+                device_id: "device".into(),
+                channel_id: "channel".into(),
+                ssrc: "2000000001".into(),
+                peer_addr: "127.0.0.1:15060".into(),
+                transport: "udp".into(),
+                local_tag: Some("local".into()),
+                remote_tag: Some("remote".into()),
+                media_server_id: "zlm".into(),
+                app: "rtp".into(),
+                state: "active".into(),
+                last_cseq: 1,
+                media_port: Some(30001),
+                created_at: None,
+                updated_at: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let problem =
+            start_download_recording(&state, "download-call", "download_device_channel_2", 30001)
+                .await
+                .expect_err("recording was reported as started");
+        assert!(problem.contains("录制启动失败"), "{problem}");
+        let saved = crate::db::playback_recovery::get(&state.pool, "download_device_channel_2")
+            .await
+            .unwrap()
+            .expect("the journal row is kept for retry");
+        assert_eq!(saved.state, "cleanup_pending");
+        assert!(
+            state
+                .sip_server
+                .as_ref()
+                .unwrap()
+                .invite_session_manager()
+                .get("download-call")
+                .await
+                .is_some_and(|session| session.is_active()),
+            "the dialog is kept for retry"
+        );
+        web.abort();
+    }
+
     /// 设备收到 BYE，收流端口关掉。此前收回端口的那次调用没有 `.await`，
     /// future 被直接丢掉：端口既没关，也没进重试队列。
     #[tokio::test]
