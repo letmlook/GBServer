@@ -136,7 +136,7 @@ impl<'a> SharedLoginLimiter<'a> {
         self.local.clear(username, ip);
         if let Some(conn) = self.redis {
             let mut conn = conn.clone();
-            let removed: Result<(), _> = conn.del(&Self::key(username, ip)).await;
+            let removed: Result<(), _> = conn.del(Self::key(username, ip)).await;
             if let Err(error) = removed {
                 tracing::warn!("登录限流清不掉共享计数: {error}");
             }
