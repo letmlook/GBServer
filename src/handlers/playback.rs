@@ -3995,6 +3995,7 @@ mod download_start_tests {
                 .unwrap()
                 .unwrap();
         let invite = String::from_utf8_lossy(&buf[..n]).to_string();
+        assert!(invite.contains("s=Download"), "{invite}");
         let call_id = invite
             .lines()
             .find_map(|line| line.strip_prefix("Call-ID: "))

@@ -9380,13 +9380,15 @@ f=v/1/96/1/2/1/1/0
     /// 发送 GB28181 录像下载 INVITE（Subject 第 4 段 SSRC 前缀 2 表示 Download），等
     /// 设备 200 OK，再等 ZLM 媒体到达。
     ///
+    /// SDP 里是 `s=Download`，其余（`t=` 时间段、`y=` 的下载 SSRC）与回放相同。
+    ///
     /// 与 [`Self::send_playback_invite_and_wait`] 走同一条路：对话标识由
     /// [`Self::prepare_download_invite`] 事先备好，调用方据此先写恢复日志；收到 200 OK
     /// 时把日志推进到 `active` 并保存重建对话要用的路由 —— 必须赶在等媒体之前，进程
     /// 若在此后被终止，重启后的清理全靠这一行。媒体没到位就发 BYE；BYE 发不出去时保留
     /// 对话与日志行，让恢复循环按原 Call-ID 重试。
     ///
-    /// `media_port` 必须是 ZLM 已分配好的收流端口。SDP 内容与回放一致。
+    /// `media_port` 必须是 ZLM 已分配好的收流端口。
     pub async fn send_download_invite(
         &self,
         prepared: PreparedDownloadInvite,
@@ -9446,12 +9448,15 @@ f=v/1/96/1/2/1/1/0
                 self.config.device_id, self.config.ip, self.config.port
             );
             let subject = build_download_subject(&self.config.device_id, channel_id);
-            let sdp = build_playback_sdp(
+            // SDP 的会话名是 `s=Download`（GB/T 28181-2016：回放才是 `s=Playback`）。
+            // 此前这里用的是回放的 SDP，会话名写着 Playback，按 `s=` 分流的设备会把
+            // 下载当回放处理；与 Subject、`y=` 里的下载 SSRC 也不一致。
+            let sdp = crate::sip::gb28181::sdp_builder::download_sdp(
                 &self.config.ip,
                 media_port,
+                &ssrc,
                 start_time,
                 end_time,
-                Some(&ssrc),
             );
             let headers: Vec<(&str, &str)> = vec![
                 ("Via", &via),
@@ -12640,6 +12645,7 @@ mod dialog_tag_tests {
             .find(|line| line.starts_with("From: "))
             .unwrap();
         assert!(from.contains(";tag="), "{from}");
+        assert!(invite.contains("s=Download"), "{invite}");
         let local_tag = from
             .split(";tag=")
             .nth(1)
