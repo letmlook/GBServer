@@ -53,9 +53,10 @@ pub async fn login(
     axum::extract::ConnectInfo(addr): axum::extract::ConnectInfo<std::net::SocketAddr>,
     Query(params): Query<LoginParams>,
 ) -> Result<impl IntoResponse, AppError> {
-    use crate::handlers::login_guard::{ip_of, LoginRateLimiter};
+    use crate::handlers::login_guard::{ip_of, SharedLoginLimiter};
     let client_ip = ip_of(addr);
-    let limiter = LoginRateLimiter::global();
+    // 多实例部署时各实例通过 Redis 看同一份失败计数；没配 Redis 时就是本进程的计数。
+    let limiter = SharedLoginLimiter::new(state.redis.as_ref());
     let username_for_limit = params.username.clone().unwrap_or_default();
     let username = params
         .username
@@ -66,7 +67,7 @@ pub async fn login(
         .as_deref()
         .ok_or_else(|| AppError::business(ErrorCode::Error400, "缺少 password"))?;
     // 限流：同一「用户名 + 来源 IP」在窗口内失败到上限后拒绝（契约不变：仍回 200 + 业务码）。
-    if limiter.is_limited(&username_for_limit, &client_ip) {
+    if limiter.is_limited(&username_for_limit, &client_ip).await {
         return Err(AppError::business(
             ErrorCode::Error100,
             "登录尝试过于频繁，请几分钟后再试",
@@ -78,7 +79,9 @@ pub async fn login(
     // 兼容校验：Argon2id ↔ 旧版 MD5 ↔ 明文（见 auth::verify_password_compat）
     let stored = user.password.clone().unwrap_or_default();
     if !crate::auth::verify_password_flexible(password, &stored) {
-        let attempts = limiter.record_failure(&username_for_limit, &client_ip);
+        let attempts = limiter
+            .record_failure(&username_for_limit, &client_ip)
+            .await;
         // 失败审计：此前爆破一个账号不留任何痕迹。
         let audit_pool = state.pool.clone();
         let audit_username = username.to_string();
@@ -107,7 +110,7 @@ pub async fn login(
         );
         return Err(AppError::business(ErrorCode::Error100, "用户名或密码错误"));
     }
-    limiter.clear(&username_for_limit, &client_ip);
+    limiter.clear(&username_for_limit, &client_ip).await;
     // 机会式升级：旧格式（MD5 / 明文）在登录成功后自动替换为 Argon2id，用户无感。
     // 这样种子 admin 的弱 MD5 会在首次登录后自行变强，无需人工改密。
     if !crate::auth::is_argon2_hash(&stored) {
