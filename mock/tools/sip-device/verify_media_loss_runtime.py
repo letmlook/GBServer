@@ -7,7 +7,8 @@ ZLM 在 `rtp_proxy.timeoutSec` 秒后报 `on_rtp_server_timeout`，同一次丢�
 
   - 直播：ZLM 上的收流监听关闭；
   - 回放：收流监听关闭，恢复日志行随对话删除，回放列表里不再有它；
-  - 下载：收流监听关闭，已收到的部分落盘，进度变为「已完成」。
+  - 下载：收流监听关闭，已收到的部分落盘，进度变为「已完成」；下载自 2026-12-01 起
+    也写恢复日志，这一行同样随对话删除。
 
 之后新的回放照常可用。隔离环境（后端、临时 ZLM 容器、端口）与
 `verify_playback_restart_runtime.py` 相同，这里只多给模拟器加 `--rtp-stop-file`：
@@ -148,7 +149,8 @@ def lose_media(rig, kind, index):
     stream = start_stream(kind, rig)
     assert media_count(rig.base, rig.token, stream) > 0, f"{kind} stream is not registered"
     assert stream in rtp_servers(rig.zlm, rig.secret), f"{kind} has no RTP listener"
-    assert journal_rows(rig.args, rig.database) == (1 if kind == "playback" else 0), \
+    # 回放与录像下载在起流前各写一行恢复日志；直播不写。
+    assert journal_rows(rig.args, rig.database) == (0 if kind == "live" else 1), \
         "unexpected journal rows while media flows"
     print(f"{kind}: stream={stream} running", flush=True)
 
@@ -196,8 +198,8 @@ def lose_media(rig, kind, index):
     assert len(byes) == 1, f"{kind}: {byes}"
     assert media_count(rig.base, rig.token, stream) == 0, f"{kind}: stream still registered"
 
-    if kind == "playback":
-        assert journal_rows(rig.args, rig.database) == 0, "ended playback still has a journal row"
+    if kind in ("playback", "download"):
+        assert journal_rows(rig.args, rig.database) == 0, f"ended {kind} still has a journal row"
         # 条目已从回放列表删除：再停一次得到的是「无活动回放会话」，不会再发 BYE。
         again = api(rig.base, f"/api/playback/stop/{DEVICE_ID}/{rig.channel}/{stream}", rig.token)
         assert again["code"] != 0 and "无活动回放会话" in again["msg"], again

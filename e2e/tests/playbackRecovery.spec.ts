@@ -109,6 +109,7 @@ test('重启后保留的记录说明受阻原因，可重试的直接重试', as
   await page.route('**/playback/recovery?*', route => route.fulfill({ json: {
     code: 0, msg: '成功', data: { total: 3, offset: 0, limit: 20, items: [{
       streamId: 'persisted-stream', deviceId: 'dev', channelId: 'ch', callId: 'call', status: 'recovery_required',
+      streamType: 'download',
       deviceResult: 'unconfirmed', retryable: true, retryReason: reasons['persisted-stream'], signalingRoute: 'matched'
     }, {
       streamId: 'unverified-stream', deviceId: 'dev2', channelId: 'ch2', callId: 'call2', status: 'recovery_required',
@@ -132,6 +133,9 @@ test('重启后保留的记录说明受阻原因，可重试的直接重试', as
   await expect(blocked).toContainText('暂不能重试')
   await expect(blocked).toContainText('未核实')
   await expect(card.getByRole('row').filter({ hasText: 'persisted-stream' })).toContainText('信令地址匹配')
+  // 录像下载与回放都写恢复日志：列表按类型区分。
+  await expect(card.getByRole('row').filter({ hasText: 'persisted-stream' })).toContainText('录像下载')
+  await expect(blocked).toContainText('回放')
   await expect(card).toContainText('匹配不代表对话可恢复')
   // 受阻原因放在悬停提示里；两条可重试的记录各有一个按钮。
   await expect(card.getByTitle(reasons['unverified-stream'])).toHaveCount(1)

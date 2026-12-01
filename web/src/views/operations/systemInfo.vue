@@ -60,10 +60,11 @@
     </el-row>
 
     <el-card v-if="isAdmin" class="recovery-card" data-testid="playback-recovery">
-      <template #header><span>待清理的回放会话与收流端口</span></template>
-      <p class="recovery-note">回放清理后设备是否执行仍需确认。单节点部署下，服务重启后会自动关闭上次遗留回放的收流端口，并按原对话向设备发送结束请求；没能自动完成的记录会留在这里。TCP 信令的对话要等设备重新注册后才能重试。信令地址匹配不代表对话可恢复。</p>
+      <template #header><span>待清理的回放与录像下载会话</span></template>
+      <p class="recovery-note">清理后设备是否执行仍需确认。单节点部署下，服务重启后会自动关闭上次遗留回放与录像下载的收流端口，并按原对话向设备发送结束请求；没能自动完成的记录会留在这里。TCP 信令的对话要等设备重新注册后才能重试。信令地址匹配不代表对话可恢复。</p>
       <el-alert v-if="recoveryError" :title="recoveryError" type="error" :closable="false" show-icon />
       <el-table table-layout="auto" :data="recoveryRows" v-loading="recoveryLoading" stripe empty-text="暂无待清理会话">
+        <el-table-column label="类型" width="100"><template #default="{ row }">{{ row.streamType === 'download' ? '录像下载' : '回放' }}</template></el-table-column>
         <el-table-column prop="deviceId" label="设备 ID" min-width="170" show-overflow-tooltip />
         <el-table-column prop="channelId" label="通道 ID" min-width="170" show-overflow-tooltip />
         <el-table-column prop="streamId" label="流 ID" min-width="190" show-overflow-tooltip />

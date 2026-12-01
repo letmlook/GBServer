@@ -9,8 +9,10 @@
      ZLM 上的监听还在；代理恢复后不到半分钟，后台重试把监听关掉，列表清空。
   2. 等待重试期间同一个通道重新点播（流名相同）：重试发现流名已被新会话占用，
      不关新流的端口，也不多发一条 BYE。
-  3. 录像下载进行中后端被 `kill -9`：下载没有恢复日志，残留的监听靠对账收尾——
-     重启后连续两轮无主即被关闭；之后新的下载照常可用。
+  3. 录像下载进行中后端被 `kill -9`：下载与回放一样先写恢复日志。重启后恢复循环
+     启动时先处理一次——关掉残留的监听、按原对话向设备发一条 BYE、删掉日志行；对账要
+     连续两轮无主（60 秒后）才关，所以收尾的必须是恢复循环而不是对账。INVITE 的
+     SDP 会话名是 `s=Download`；之后新的下载照常可用。
 
 模拟器以 `--keep-rtp-after-bye` 运行：收到 BYE 照常应答，但继续推流。真实 ZLM 自己会在
 大约 15 秒后关掉不再收流的监听，只有设备还在往端口里推时端口才会一直被占着 —— 这正是
@@ -234,14 +236,21 @@ def a_replacement_on_the_same_name_is_spared(rig, channel):
                lambda: not listeners(rig.zlm, rig.secret), 15)
 
 
-def a_leftover_download_is_reconciled(args, root, env, rig, backend, channel):
-    """第 3 段：下载进行中后端被强制终止，残留的监听靠对账收尾。"""
+def a_leftover_download_is_recovered(args, root, env, rig, backend, channel):
+    """第 3 段：下载进行中后端被强制终止，重启后按恢复日志收尾并通知设备。"""
     result = api(rig.base, f"/api/gb_record/download/start/{DEVICE_ID}/{channel}?{PERIOD}",
                  rig.token, timeout=40)
     assert result["code"] == 0 and result["data"]["status"] == "downloading", result
     stream = result["data"]["streamId"]
     port = listeners(rig.zlm, rig.secret)[stream]
     Viewer(rig.flv(stream)).close()
+    # 录像下载 INVITE 的会话名是 `s=Download`（GB/T 28181-2016），不是回放的 `s=Playback`。
+    mock_log = (root / "mock.log").read_text(errors="replace")
+    download_invites = [line for line in mock_log.splitlines() if "INVITE 收到" in line and "s=Download" in line]
+    assert download_invites, "the download INVITE did not carry s=Download:\n" + "\n".join(
+        line for line in mock_log.splitlines() if "INVITE 收到" in line)[-600:]
+    before = json.loads(rig.bye_path.read_text()) if rig.bye_path.exists() else {}
+    byes_before, invalid_before = before.get("total", 0), before.get("invalid", 0)
     os.kill(backend.pid, signal.SIGKILL)
     backend.wait(timeout=5)
     assert listeners(rig.zlm, rig.secret).get(stream) == port, "precondition gone: the listener should survive"
@@ -253,16 +262,25 @@ def a_leftover_download_is_reconciled(args, root, env, rig, backend, channel):
     backend, base = start_backend(args, root, env, "server-2.log")
     rig.base, rig.token = base, login(base)
 
-    # 启动时看一轮，60 秒后再看一轮：连续两轮无主才关。
-    wait_until("the leftover listener to be reconciled away",
-               lambda: not listeners(rig.zlm, rig.secret) or None, 150)
+    # 恢复循环启动时先处理一遍上一进程留下的日志行：关端口、按原对话发 BYE、删行。
+    # 对账要连续两轮无主（60 秒后）才关：55 秒内收掉的才是恢复循环。
+    wait_until("the leftover download listener to be closed by the recovery sweep",
+               lambda: stream not in listeners(rig.zlm, rig.secret) or None, 90)
     elapsed = time.monotonic() - restarted_at
-    assert elapsed >= 50, f"closed after only {elapsed:.0f}s: the listener was not seen twice"
-    assert media_cleanup(rig.base, rig.token) == {}, media_cleanup(rig.base, rig.token)
-    assert bye_total(rig.bye_path) >= 1, "precondition gone: the earlier BYEs"
+    assert elapsed < 55, f"closed only after {elapsed:.0f}s: the journal row was left to the reconciliation"
+    wait_bye_count(rig.bye_path, byes_before + 1)
+    report = json.loads(rig.bye_path.read_text())
+    assert report["invalid"] == invalid_before, ("the device did not recognise the BYE as part of the download dialog",
+                                                 report)
+    listing = api(rig.base, "/api/playback/recovery?offset=0&limit=100", rig.token)
+    assert listing["code"] == 0, listing
+    assert listing["data"]["items"] == [], listing["data"]["items"]
+    assert listing["data"]["mediaCleanup"] == [], listing["data"]["mediaCleanup"]
     log = (root / "server-2.log").read_text(errors="replace")
-    assert "重启前遗留的收流端口已关闭" in log, "the backend log does not show the reconciliation"
-    print(f"reconciled {elapsed:.0f}s after the restart: leftover listener closed, list empty", flush=True)
+    assert "已收尾上次进程遗留的回放或下载" in log, "the backend log does not show the recovery sweep"
+    assert "重启前遗留的收流端口已关闭" not in log, "the listener was closed by the reconciliation, not the journal"
+    print(f"recovered {elapsed:.0f}s after the restart: listener closed, BYE sent in the download dialog "
+          f"(dialog check valid), journal row gone", flush=True)
 
     result = api(rig.base, f"/api/gb_record/download/start/{DEVICE_ID}/{channel}?{PERIOD}",
                  rig.token, timeout=40)
@@ -340,7 +358,7 @@ def run(args, root):
 
         refused_close_is_retried(rig, channel)
         a_replacement_on_the_same_name_is_spared(rig, channel)
-        backend = a_leftover_download_is_reconciled(args, root, env, rig, backend, channel)
+        backend = a_leftover_download_is_recovered(args, root, env, rig, backend, channel)
     finally:
         if proxy is not None:
             proxy.shutdown()

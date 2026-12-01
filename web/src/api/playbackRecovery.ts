@@ -3,6 +3,8 @@ import type { ApiResult } from '@/types/api'
 
 export interface PlaybackRecoveryItem {
   streamId: string
+  /** 这一行是回放还是录像下载（两者都写恢复日志）。只剩内存条目时没有这个字段。 */
+  streamType?: 'playback' | 'download'
   deviceId: string
   channelId: string
   callId: string | null
