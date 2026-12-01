@@ -81,15 +81,22 @@ export TEST_POSTGRES_URL='postgres://postgres:postgrespw@127.0.0.1:5432/gbserver
 export TEST_MYSQL_URL='mysql://root:rootpw@127.0.0.1:3306/gbserver'
 cargo test --locked \
   --test postgres_jt1078 --test postgres_device_lookup --test postgres_platform_channel \
-  --test mysql_catalog_channel --test mysql_platform_channel \
+  --test postgres_dialect_judgment --test mysql_catalog_channel --test mysql_platform_channel \
+  --test mysql_jt1078 --test mysql_dialect_judgment --test playback_recovery_store \
   -- --ignored
 
-# 「首次启动自动建表」的真实库用例在 lib 里（会自己建空库，角色要能建库）：
-cargo test --locked --lib -- --ignored db::schema_init::tests::startup_
+# 其余真实库用例在 lib 里（会自己建空库，角色要能建库）。名称过滤要放在 --ignored 之后：
+cargo test --locked --lib -- --ignored db::schema_init::tests::startup_      # 首次启动自动建表 4 条
+cargo test --locked --lib -- --ignored tests::startup_synchronizes tests::sequence_sync   # 序列同步 2 条
+# 登录限流跨实例共享：指向一个隔离的 Redis 库，跑完删掉 gb:login:fail:* 键
+TEST_REDIS_URL=redis://127.0.0.1:6379/15 cargo test --locked --lib -- \
+  --ignored instances_share_the_failure_count_through_redis
 ```
 
 > 不要用 `cargo test -- --ignored` 一把梭 —— 那会把标记为 `ignore` 的 doc-test
 > 伪代码示例也拉出来跑（它们本来就跑不通），**必须逐个 test target 指定**。
+> `cargo test` 自己只接受一个名称过滤参数；传给测试二进制的参数（`--ignored`、名称、
+> `--test-threads`）放在 `--` 之后。
 
 **预期"失败"（不是缺陷）**：CSV 导出的 `/log/list?format=csv` 返回 CSV 文本而非
 JSON；`proxy/start` 指向不存在的 RTSP 源时真实 ZLM 回 404。
