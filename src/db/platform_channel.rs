@@ -52,51 +52,6 @@ pub struct PlatformChannel {
     pub custom_svc_time_support_mode: Option<i32>,
 }
 
-/// 根据平台ID获取通道列表
-pub async fn list_by_platform_id(
-    pool: &Pool,
-    platform_id: i64,
-    page: u32,
-    count: u32,
-) -> sqlx::Result<Vec<PlatformChannel>> {
-    let limit = count.min(100);
-    let offset = crate::pagination::offset(page, limit);
-
-    crate::dispatch_dialect!(
-        pool,
-        |p| {
-            sqlx::query_as::<_, PlatformChannel>(
-                    "SELECT * FROM gb_platform_channel WHERE platform_id = $1 ORDER BY id LIMIT $2 OFFSET $3",
-                )
-                .bind(platform_id)
-                .bind(limit as i64)
-                .bind(offset)
-                .fetch_all(p)
-                .await
-        },
-        |p| {
-            sqlx::query_as::<_, PlatformChannel>(
-                    &pool.sql("SELECT * FROM gb_platform_channel WHERE platform_id = ? ORDER BY id LIMIT ? OFFSET ?"),
-                )
-                .bind(platform_id)
-                .bind(limit as i64)
-                .bind(offset)
-                .fetch_all(p)
-                .await
-        },
-        |p| {
-            sqlx::query_as::<_, PlatformChannel>(
-                    &pool.sql("SELECT * FROM gb_platform_channel WHERE platform_id = ? ORDER BY id LIMIT ? OFFSET ?"),
-                )
-                .bind(platform_id)
-                .bind(limit as i64)
-                .bind(offset)
-                .fetch_all(p)
-                .await
-        },
-    )
-}
-
 /// 统计平台通道数量
 pub async fn count_by_platform_id(pool: &Pool, platform_id: i64) -> sqlx::Result<i64> {
     crate::dispatch_dialect!(
@@ -416,48 +371,6 @@ pub async fn delete_by_device_channel_id(
     Ok(r.rows_affected())
 }
 
-/// 根据平台ID和通道ID查询
-pub async fn get_by_platform_and_channel(
-    pool: &Pool,
-    platform_id: i64,
-    channel_id: &str,
-) -> sqlx::Result<Option<PlatformChannel>> {
-    crate::dispatch_dialect!(
-        pool,
-        |p| {
-            sqlx::query_as::<_, PlatformChannel>(
-                "SELECT * FROM gb_platform_channel WHERE platform_id = $1 AND channel_id = $2",
-            )
-            .bind(platform_id)
-            .bind(channel_id)
-            .fetch_optional(p)
-            .await
-        },
-        |p| {
-            sqlx::query_as::<_, PlatformChannel>(
-                &pool.sql(
-                    "SELECT * FROM gb_platform_channel WHERE platform_id = ? AND channel_id = ?",
-                ),
-            )
-            .bind(platform_id)
-            .bind(channel_id)
-            .fetch_optional(p)
-            .await
-        },
-        |p| {
-            sqlx::query_as::<_, PlatformChannel>(
-                &pool.sql(
-                    "SELECT * FROM gb_platform_channel WHERE platform_id = ? AND channel_id = ?",
-                ),
-            )
-            .bind(platform_id)
-            .bind(channel_id)
-            .fetch_optional(p)
-            .await
-        },
-    )
-}
-
 /// 批量添加平台通道
 pub async fn batch_add_channels(
     pool: &Pool,
@@ -501,50 +414,6 @@ pub async fn batch_add_channels(
                 .bind(channel_id)
                 .bind(&now)
                 .bind(&now)
-                .execute(p)
-            },
-        )?;
-        total += r.rows_affected();
-    }
-    Ok(total)
-}
-
-/// 批量删除平台通道
-pub async fn batch_delete_channels(
-    pool: &Pool,
-    platform_id: i64,
-    channel_ids: &[String],
-) -> sqlx::Result<u64> {
-    if channel_ids.is_empty() {
-        return Ok(0);
-    }
-    let mut total = 0u64;
-
-    for channel_id in channel_ids {
-        let r = crate::dispatch_exec_dialect!(
-            pool,
-            |p| {
-                sqlx::query(
-                    "DELETE FROM gb_platform_channel WHERE platform_id = $1 AND channel_id = $2",
-                )
-                .bind(platform_id)
-                .bind(channel_id)
-                .execute(p)
-            },
-            |p| {
-                sqlx::query(&pool.sql(
-                    "DELETE FROM gb_platform_channel WHERE platform_id = ? AND channel_id = ?",
-                ))
-                .bind(platform_id)
-                .bind(channel_id)
-                .execute(p)
-            },
-            |p| {
-                sqlx::query(&pool.sql(
-                    "DELETE FROM gb_platform_channel WHERE platform_id = ? AND channel_id = ?",
-                ))
-                .bind(platform_id)
-                .bind(channel_id)
                 .execute(p)
             },
         )?;

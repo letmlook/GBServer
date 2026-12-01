@@ -349,34 +349,6 @@ pub async fn sync_from_config_full(
     Ok(r.rows_affected())
 }
 
-/// 获取默认媒体服务器
-pub async fn get_default_server(pool: &Pool) -> sqlx::Result<Option<MediaServer>> {
-    crate::dispatch_dialect!(
-        pool,
-        |p| {
-            sqlx::query_as::<_, MediaServer>(
-                "SELECT * FROM gb_media_server WHERE default_server = true LIMIT 1",
-            )
-            .fetch_optional(p)
-            .await
-        },
-        |p| {
-            sqlx::query_as::<_, MediaServer>(
-                "SELECT * FROM gb_media_server WHERE default_server = 1 LIMIT 1",
-            )
-            .fetch_optional(p)
-            .await
-        },
-        |p| {
-            sqlx::query_as::<_, MediaServer>(
-                "SELECT * FROM gb_media_server WHERE default_server = 1 LIMIT 1",
-            )
-            .fetch_optional(p)
-            .await
-        },
-    )
-}
-
 /// 统计媒体服务器数量
 pub async fn count_all(pool: &Pool) -> sqlx::Result<i64> {
     let sql = pool
@@ -703,41 +675,6 @@ pub async fn update_last_keepalive(pool: &Pool, id: &str, now: &str) -> sqlx::Re
     Ok(r.rows_affected())
 }
 
-/// Mark media servers as offline if their last keepalive is older than `before_time`.
-///
-/// Only rows currently with `status = 1` are eligible; the timestamp is
-/// compared against `last_keepalive_time` **as a string**, so `before_time`
-/// 必须与写入方同格式同时区（`%Y-%m-%d %H:%M:%S`，本地时区）。
-///
-/// Returns the number of rows updated (i.e. newly-offline nodes).
-pub async fn mark_offline_if_expired(pool: &Pool, before_time: &str) -> sqlx::Result<u64> {
-    let r = crate::dispatch_exec_dialect!(
-        pool,
-        |p| {
-            sqlx::query(
-                    "UPDATE gb_media_server SET status = 0 WHERE status = 1 AND last_keepalive_time < $1",
-                )
-                .bind(before_time)
-                .execute(p)
-        },
-        |p| {
-            sqlx::query(
-                    &pool.sql("UPDATE gb_media_server SET status = 0 WHERE status = 1 AND last_keepalive_time < ?"),
-                )
-                .bind(before_time)
-                .execute(p)
-        },
-        |p| {
-            sqlx::query(
-                    &pool.sql("UPDATE gb_media_server SET status = 0 WHERE status = 1 AND last_keepalive_time < ?"),
-                )
-                .bind(before_time)
-                .execute(p)
-        },
-    )?;
-    Ok(r.rows_affected())
-}
-
 /// Phase 4 follow-up: keepalive_grace_count 容错版本（拆分两个原子 SQL）
 ///
 /// 步骤 1：`increment_miss_count_if_expired` —
@@ -933,82 +870,6 @@ pub async fn get_white_list_cidrs(pool: &Pool, media_server_id: &str) -> sqlx::R
         },
     );
     Ok(rows)
-}
-
-/// 新增一条白名单 CIDR
-pub async fn add_white_list_cidr(
-    pool: &Pool,
-    media_server_id: &str,
-    cidr: &str,
-    now: &str,
-) -> sqlx::Result<u64> {
-    let r = crate::dispatch_exec_dialect!(
-        pool,
-        |p| {
-            sqlx::query(
-                    "INSERT INTO gb_media_server_white_list (media_server_id, cidr, create_time) VALUES ($1, $2, $3)"
-                )
-                .bind(media_server_id)
-                .bind(cidr)
-                .bind(now)
-                .execute(p)
-        },
-        |p| {
-            sqlx::query(
-                    &pool.sql("INSERT INTO gb_media_server_white_list (media_server_id, cidr, create_time) VALUES (?, ?, ?)")
-                )
-                .bind(media_server_id)
-                .bind(cidr)
-                .bind(now)
-                .execute(p)
-        },
-        |p| {
-            sqlx::query(
-                    &pool.sql("INSERT INTO gb_media_server_white_list (media_server_id, cidr, create_time) VALUES (?, ?, ?)")
-                )
-                .bind(media_server_id)
-                .bind(cidr)
-                .bind(now)
-                .execute(p)
-        },
-    )?;
-    Ok(r.rows_affected())
-}
-
-/// 删除一条白名单 CIDR（按 media_server_id + cidr 唯一匹配）
-pub async fn remove_white_list_cidr(
-    pool: &Pool,
-    media_server_id: &str,
-    cidr: &str,
-) -> sqlx::Result<u64> {
-    let r = crate::dispatch_exec_dialect!(
-        pool,
-        |p| {
-            sqlx::query(
-                "DELETE FROM gb_media_server_white_list WHERE media_server_id = $1 AND cidr = $2",
-            )
-            .bind(media_server_id)
-            .bind(cidr)
-            .execute(p)
-        },
-        |p| {
-            sqlx::query(&pool.sql(
-                "DELETE FROM gb_media_server_white_list WHERE media_server_id = ? AND cidr = ?",
-            ))
-            .bind(media_server_id)
-            .bind(cidr)
-            .execute(p)
-        },
-        |p| {
-            sqlx::query(&pool.sql(
-                "DELETE FROM gb_media_server_white_list WHERE media_server_id = ? AND cidr = ?",
-            ))
-            .bind(media_server_id)
-            .bind(cidr)
-            .execute(p)
-        },
-    )?;
-    Ok(r.rows_affected())
 }
 
 /// 幂等迁移：为已存在的 `gb_media_server` 表补 `enabled` 列。

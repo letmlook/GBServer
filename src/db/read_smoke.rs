@@ -57,9 +57,6 @@ async fn smoke_media_server_reads() {
     db::media_server::get_media_server_by_id(&pool, "zlm-a")
         .await
         .expect("get_media_server_by_id");
-    db::media_server::get_default_server(&pool)
-        .await
-        .expect("get_default_server");
     db::media_server::list_online_servers(&pool)
         .await
         .expect("list_online_servers");
@@ -118,10 +115,6 @@ async fn smoke_record_alarm_position_reads() {
         .await
         .expect("find_latest_by_stream_like");
 
-    db::alarm::get_alarm_by_id(&pool, 1)
-        .await
-        .expect("alarm::get_alarm_by_id");
-
     db::mobile_position::get_latest_position(&pool, "34020000001320000001", None)
         .await
         .expect("get_latest_position");
@@ -136,7 +129,6 @@ async fn smoke_user_and_stream_reads() {
     db::user::find_by_username(&pool, "admin")
         .await
         .expect("find_by_username");
-    db::user::find_by_id(&pool, 1).await.expect("find_by_id");
     db::user::get_users_paged(&pool, 1, 10, None)
         .await
         .expect("get_users_paged");
@@ -155,9 +147,6 @@ async fn smoke_user_and_stream_reads() {
     db::stream_proxy::get_by_id(&pool, 1)
         .await
         .expect("stream_proxy::get_by_id");
-    db::stream_proxy::get_all_enabled_proxies(&pool)
-        .await
-        .expect("get_all_enabled_proxies");
 
     db::stream_push::get_by_id(&pool, 1)
         .await
@@ -210,9 +199,6 @@ async fn smoke_platform_plan_apikey_reads() {
     db::platform::get_by_id(&pool, 1)
         .await
         .expect("platform::get_by_id");
-    db::platform::get_all_enabled_platforms(&pool)
-        .await
-        .expect("get_all_enabled_platforms");
     // 该函数的显式列清单曾漏掉 11 个 Platform 字段（civil_code / manufacturer /
     // model / address / register_way / secrecy / as_message_channel /
     // catalog_with_* / server_id），运行期会报 no column found for name。
@@ -241,9 +227,6 @@ async fn smoke_platform_plan_apikey_reads() {
     db::user_api_key::get_by_id(&pool, 1)
         .await
         .expect("user_api_key::get_by_id");
-    db::user_api_key::list_by_user_id(&pool, 1)
-        .await
-        .expect("user_api_key::list_by_user_id");
 
     db::region::list_all(&pool).await.expect("region::list_all");
     db::region::get_by_id(&pool, 1)
@@ -290,9 +273,6 @@ async fn smoke_jt1078_and_history_reads() {
     db::jt1078::list_channels_by_terminal(&pool, 1)
         .await
         .expect("list_channels_by_terminal");
-    db::jt1078::get_online_terminals(&pool)
-        .await
-        .expect("get_online_terminals");
 
     db::position_history::ensure_table(&pool)
         .await

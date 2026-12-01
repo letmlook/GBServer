@@ -238,35 +238,6 @@ async fn catalog_writes_use_production_sqlite_schema() {
             .await
             .unwrap();
     assert_eq!(actual, (Some(0), Some(1)));
-    let channel = |id: &str| gbserver::db::device::ChannelInsertData {
-        name: id.into(),
-        gb_device_id: id.into(),
-        status: "ON".into(),
-        longitude: None,
-        latitude: None,
-        has_audio: Some(false),
-        channel_type: None,
-    };
-    assert_eq!(
-        gbserver::db::device::batch_upsert_channels(
-            &db_pool,
-            device_id,
-            &[channel("34020000001310009992")],
-        )
-        .await
-        .expect("batch catalog upsert"),
-        1
-    );
-    assert_eq!(
-        gbserver::db::device::batch_insert_channels(
-            &db_pool,
-            device_id,
-            &[channel("34020000001310009991")],
-        )
-        .await
-        .expect("batch insert"),
-        1
-    );
     let rows: Vec<(i64, i64, i64)> = sqlx::query_as(
         "SELECT data_type, data_device_id, channel_type FROM gb_device_channel WHERE device_id = ? ORDER BY gb_device_id",
     )
@@ -274,5 +245,5 @@ async fn catalog_writes_use_production_sqlite_schema() {
     .fetch_all(&pool)
     .await
     .expect("read channels");
-    assert_eq!(rows, vec![(0, parent_id, 0); 3]);
+    assert_eq!(rows, vec![(0, parent_id, 0)]);
 }

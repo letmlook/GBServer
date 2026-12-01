@@ -399,53 +399,6 @@ pub async fn get_channel_by_id(pool: &Pool, id: i32) -> sqlx::Result<Option<JtCh
     )
 }
 
-/// 获取所有在线终端
-pub async fn get_online_terminals(pool: &Pool) -> sqlx::Result<Vec<JtTerminal>> {
-    crate::dispatch_dialect!(
-        pool,
-        |p| {
-            sqlx::query_as::<_, JtTerminal>(&pool.sql("SELECT id, phone_number, terminal_id, CAST(province_id AS TEXT) AS province_id, province_text, CAST(city_id AS TEXT) AS city_id, city_text, maker_id, model, plate_color, plate_no, longitude, latitude, status, register_time, update_time, create_time, geo_coord_sys, media_server_id, sdp_ip, auth_code FROM gb_jt_terminal WHERE status = true ORDER BY id"))
-                    .fetch_all(p).await
-        },
-        |p| {
-            sqlx::query_as::<_, JtTerminal>(&pool.sql("SELECT id, phone_number, terminal_id, CAST(province_id AS CHAR) AS province_id, province_text, CAST(city_id AS CHAR) AS city_id, city_text, maker_id, model, plate_color, plate_no, longitude, latitude, status, register_time, update_time, create_time, geo_coord_sys, media_server_id, sdp_ip, auth_code FROM gb_jt_terminal WHERE status = 1 ORDER BY id"))
-                    .fetch_all(p).await
-        },
-        |p| {
-            sqlx::query_as::<_, JtTerminal>(&pool.sql("SELECT id, phone_number, terminal_id, CAST(province_id AS CHAR) AS province_id, province_text, CAST(city_id AS CHAR) AS city_id, city_text, maker_id, model, plate_color, plate_no, longitude, latitude, status, register_time, update_time, create_time, geo_coord_sys, media_server_id, sdp_ip, auth_code FROM gb_jt_terminal WHERE status = 1 ORDER BY id"))
-                    .fetch_all(p).await
-        },
-    )
-}
-
-/// 统计在线终端数量（按手机号去重 —— 历史重复行不能把同一个终端算两次）。
-pub async fn count_online_terminals(pool: &Pool) -> sqlx::Result<i64> {
-    crate::dispatch_dialect!(
-        pool,
-        |p| {
-            sqlx::query_scalar::<_, i64>(
-                "SELECT COUNT(DISTINCT phone_number) FROM gb_jt_terminal WHERE status = true",
-            )
-            .fetch_one(p)
-            .await
-        },
-        |p| {
-            sqlx::query_scalar::<_, i64>(
-                "SELECT COUNT(DISTINCT phone_number) FROM gb_jt_terminal WHERE status = 1",
-            )
-            .fetch_one(p)
-            .await
-        },
-        |p| {
-            sqlx::query_scalar::<_, i64>(
-                "SELECT COUNT(DISTINCT phone_number) FROM gb_jt_terminal WHERE status = 1",
-            )
-            .fetch_one(p)
-            .await
-        },
-    )
-}
-
 /// Insert a new JT1078 channel for a terminal identified by phone_number.
 /// Returns number of rows affected.
 pub async fn insert_channel(
@@ -2387,20 +2340,5 @@ mod dedupe_tests {
                 .execute(p)
         });
         assert!(duplicate.is_err(), "the unique index did not engage");
-    }
-
-    /// 在线统计按号码去重：同一号码的两行在线只算一次。
-    #[tokio::test]
-    async fn online_count_counts_phone_numbers_not_rows() {
-        let pool = crate::test_support::sqlite_pool_with_schema().await;
-        for _ in 0..2 {
-            insert_with_auth(&pool, "13912345678", None).await;
-        }
-        crate::dispatch_exec!(&pool, |p| {
-            sqlx::query("UPDATE gb_jt_terminal SET status = 1 WHERE phone_number = '13912345678'")
-                .execute(p)
-        })
-        .unwrap();
-        assert_eq!(count_online_terminals(&pool).await.unwrap(), 1);
     }
 }

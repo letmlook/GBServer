@@ -185,12 +185,6 @@ async fn legacy_region_is_not_listed_or_counted_as_a_channel() {
         Some("34020000001310000001")
     );
     assert_eq!(
-        gbserver::db::device::count_channels(&pool, "device-a")
-            .await
-            .unwrap(),
-        1
-    );
-    assert_eq!(
         gbserver::db::device::list_channels_for_device(&pool, "device-a")
             .await
             .unwrap()

@@ -1,6 +1,6 @@
 //! 用户 API Key 表 gb_user_api_key
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use sqlx::FromRow;
 
 use super::Pool;
@@ -16,24 +16,6 @@ pub struct UserApiKey {
     pub enable: Option<bool>,
     pub create_time: Option<String>,
     pub update_time: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct UserApiKeyAdd {
-    #[serde(alias = "userId")]
-    pub user_id: Option<i64>,
-    pub app: Option<String>,
-    #[serde(alias = "expiresAt")]
-    #[serde(alias = "expiredAt")]
-    pub expired_at: Option<i64>,
-    pub enable: Option<bool>,
-    pub remark: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct UserApiKeyRemark {
-    pub id: Option<i64>,
-    pub remark: Option<String>,
 }
 
 /// 分页列出 API Key，**最新的排在最前**（`id` 倒序）。
@@ -143,23 +125,15 @@ pub async fn delete_by_id(pool: &Pool, id: i32) -> sqlx::Result<u64> {
     Ok(r.rows_affected())
 }
 
-/// 根据 API Key 查询（用于认证）
+/// 按明文查（仅供测试）：库里只存哈希（见 `key_hash`），这个查询永远查不到；
+/// B54 的用例用它断言「创建接口返回的明文没有落库」。认证走 `get_by_api_key_hash`。
+#[cfg(test)]
 pub async fn get_by_api_key(pool: &Pool, api_key: &str) -> sqlx::Result<Option<UserApiKey>> {
     let sql = pool.sql("SELECT id, user_id, app, api_key, expired_at, remark, enable, create_time, update_time FROM gb_user_api_key WHERE api_key = ?").into_owned();
     return crate::dispatch!(pool, |p| {
         sqlx::query_as::<_, UserApiKey>(&sql)
             .bind(api_key)
             .fetch_optional(p)
-    });
-}
-
-/// 根据用户ID查询 API Key 列表（**最新的排在最前**，与 `list_paged` 同口径）。
-pub async fn list_by_user_id(pool: &Pool, user_id: i64) -> sqlx::Result<Vec<UserApiKey>> {
-    let sql = pool.sql("SELECT id, user_id, app, api_key, expired_at, remark, enable, create_time, update_time FROM gb_user_api_key WHERE user_id = ? ORDER BY id DESC").into_owned();
-    return crate::dispatch!(pool, |p| {
-        sqlx::query_as::<_, UserApiKey>(&sql)
-            .bind(user_id)
-            .fetch_all(p)
     });
 }
 
@@ -352,36 +326,6 @@ mod ordering_tests {
             *second_page.iter().max().unwrap() < *first_page.iter().min().unwrap(),
             "第二页必须整体排在第一页之后：{second_page:?} vs {first_page:?}"
         );
-    }
-
-    /// 回归：`list_by_user_id` 与 `list_paged` 同口径（新的在前）。
-    #[tokio::test]
-    async fn list_by_user_id_is_newest_first() {
-        let pool = crate::test_support::sqlite_pool_with_schema().await;
-        seed(&pool, 2).await;
-        add(&pool, 2, "other-user", "key-other", None, true, None, NOW)
-            .await
-            .unwrap();
-        add(
-            &pool,
-            1,
-            "my-newest",
-            "key-my-newest",
-            None,
-            true,
-            None,
-            NOW,
-        )
-        .await
-        .unwrap();
-
-        let rows = list_by_user_id(&pool, 1).await.unwrap();
-        assert_eq!(rows.len(), 3, "只应返回 user 1 的 3 条");
-        assert_eq!(rows[0].app.as_deref(), Some("my-newest"));
-        let ids: Vec<i32> = rows.iter().map(|k| k.id).collect();
-        let mut desc = ids.clone();
-        desc.sort_by(|a, b| b.cmp(a));
-        assert_eq!(ids, desc, "必须按 id 倒序，实际 {ids:?}");
     }
 
     /// 回归：超大 `page` 不能让列表接口 panic。

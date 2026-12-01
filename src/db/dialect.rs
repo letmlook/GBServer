@@ -79,11 +79,6 @@ impl Dialect {
     pub fn is_mysql(self) -> bool {
         matches!(self, Dialect::MySql)
     }
-
-    /// 连接串里是否带**用户名**（pg / mysql 需要，sqlite 忽略）。
-    pub fn is_sqlite_like(self) -> bool {
-        self.is_sqlite()
-    }
 }
 
 /// 全局当前方言。
@@ -118,6 +113,7 @@ pub fn current() -> Dialect {
 }
 
 /// 仅供测试：清掉全局方言。
+#[cfg(test)]
 pub fn reset_for_test() {
     CURRENT.store(0, Ordering::SeqCst);
 }

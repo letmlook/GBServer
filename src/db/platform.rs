@@ -222,23 +222,6 @@ pub async fn update_status(pool: &Pool, id: i64, status: bool) -> sqlx::Result<u
     Ok(r.rows_affected())
 }
 
-/// 更新平台启用状态
-pub async fn update_enable(pool: &Pool, id: i64, enable: bool) -> sqlx::Result<u64> {
-    let sql = pool.sql("UPDATE gb_platform SET enable = ? WHERE id = ?");
-    let r = crate::dispatch_exec!(pool, |p| {
-        sqlx::query(&sql).bind(enable).bind(id).execute(p)
-    })?;
-    Ok(r.rows_affected())
-}
-
-/// 获取所有启用的平台
-pub async fn get_all_enabled_platforms(pool: &Pool) -> sqlx::Result<Vec<Platform>> {
-    let sql = pool.sql("SELECT * FROM gb_platform WHERE enable = ? ORDER BY id");
-    crate::dispatch!(pool, |p| {
-        sqlx::query_as::<_, Platform>(&sql).bind(true).fetch_all(p)
-    })
-}
-
 /// 获取所有平台
 pub async fn list_platforms(pool: &Pool) -> sqlx::Result<Vec<Platform>> {
     let sql = pool.sql("SELECT * FROM gb_platform ORDER BY id");

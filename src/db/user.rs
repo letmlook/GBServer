@@ -59,39 +59,6 @@ pub struct UserListRow {
     pub update_time: Option<String>,
 }
 
-pub async fn find_by_username_password(
-    pool: &Pool,
-    username: &str,
-    password_md5: &str,
-) -> sqlx::Result<Option<User>> {
-    let sql = pool.sql(
-        r#"SELECT u.id, u.username, u.password, u.role_id, u.create_time, u.update_time, u.push_key,
-               r.name AS role_name, r.authority AS role_authority
-        FROM gb_user u JOIN gb_user_role r ON u.role_id = r.id
-        WHERE u.username = ? AND u.password = ?"#,
-    )
-    .into_owned();
-    let u = crate::dispatch!(pool, |p| {
-        sqlx::query_as::<_, User>(&sql)
-            .bind(username)
-            .bind(password_md5)
-            .fetch_optional(p)
-    })?;
-    Ok(u)
-}
-
-pub async fn find_by_id(pool: &Pool, id: i32) -> sqlx::Result<Option<User>> {
-    let sql = pool.sql(
-        r#"SELECT u.id, u.username, u.password, u.role_id, u.create_time, u.update_time, u.push_key,
-               r.name AS role_name, r.authority AS role_authority
-        FROM gb_user u JOIN gb_user_role r ON u.role_id = r.id WHERE u.id = ?"#,
-    )
-    .into_owned();
-    return crate::dispatch!(pool, |p| {
-        sqlx::query_as::<_, User>(&sql).bind(id).fetch_optional(p)
-    });
-}
-
 pub async fn find_by_username(pool: &Pool, username: &str) -> sqlx::Result<Option<User>> {
     let sql = pool.sql(
         r#"SELECT u.id, u.username, u.password, u.role_id, u.create_time, u.update_time, u.push_key,

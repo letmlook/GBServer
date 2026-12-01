@@ -495,7 +495,7 @@ async fn test_list_all_streams_unified_format() {
 }
 
 /// Phase 3.7: cloud_record 三态 cfg 验证（SQLite 路径）
-/// 验证 insert_records + query_by_device_channel round-trip 与分页
+/// 验证 insert_records 落库后能按设备/通道用生产的 `list_filtered` 查回来，且分页正确
 #[tokio::test]
 async fn sqlite_cloud_record_insert_and_query_roundtrip() {
     use gbserver::db::cloud_record;
@@ -569,18 +569,23 @@ async fn sqlite_cloud_record_insert_and_query_roundtrip() {
     .expect("insert_records should succeed on sqlite");
     assert_eq!(inserted, 2, "应该插入 2 条 record");
 
-    // 查询（page=1&count=10）
-    let queried =
-        cloud_record::query_by_device_channel(&db_pool, "dev-1", "ch1", None, None, 1, 10)
-            .await
-            .expect("query_by_device_channel should succeed on sqlite");
+    // 查询（page=1&count=10）：走平台列表与 SY list-url 共用的筛选查询。
+    let filter = cloud_record::CloudRecordFilter {
+        device_id: Some("dev-1"),
+        channel_id: Some("ch1"),
+        ..Default::default()
+    };
+    let (queried, total) = cloud_record::list_filtered(&db_pool, &filter, 1, 10)
+        .await
+        .expect("list_filtered should succeed on sqlite");
+    assert_eq!(total, 2);
     assert_eq!(queried.len(), 2);
     let names: Vec<String> = queried.iter().filter_map(|r| r.file_name.clone()).collect();
     assert!(names.contains(&"seg-1.mp4".to_string()));
     assert!(names.contains(&"seg-2.mp4".to_string()));
 
     // 分页：page=1&count=1
-    let paged = cloud_record::query_by_device_channel(&db_pool, "dev-1", "ch1", None, None, 1, 1)
+    let (paged, _) = cloud_record::list_filtered(&db_pool, &filter, 1, 1)
         .await
         .expect("paged query should succeed");
     assert_eq!(paged.len(), 1, "page=1&count=1 应只返回 1 条");

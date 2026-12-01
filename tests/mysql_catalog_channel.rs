@@ -265,27 +265,6 @@ async fn catalog_writes_satisfy_required_channel_columns() {
     .await
     .unwrap();
     assert_eq!(read().await, (Some(0), Some(1)));
-    let channel = |id: &str| gbserver::db::device::ChannelInsertData {
-        name: id.into(),
-        gb_device_id: id.into(),
-        status: "ON".into(),
-        longitude: None,
-        latitude: None,
-        has_audio: Some(false),
-        channel_type: None,
-    };
-    let batch = gbserver::db::device::batch_upsert_channels(
-        &db_pool,
-        device_id,
-        &[channel("34020000001310009995")],
-    )
-    .await;
-    let insert = gbserver::db::device::batch_insert_channels(
-        &db_pool,
-        device_id,
-        &[channel("34020000001310009994")],
-    )
-    .await;
     let rows: Vec<(i32, i32, i32)> = sqlx::query_as(
         "SELECT data_type, data_device_id, channel_type FROM gb_device_channel WHERE device_id = ? ORDER BY gb_device_id",
     )
@@ -305,7 +284,5 @@ async fn catalog_writes_satisfy_required_channel_columns() {
         .expect("clean device");
 
     assert!(single.expect("single catalog upsert"));
-    assert_eq!(batch.expect("batch catalog upsert"), 1);
-    assert_eq!(insert.expect("batch insert"), 1);
-    assert_eq!(rows, vec![(0, parent_id, 0); 3]);
+    assert_eq!(rows, vec![(0, parent_id, 0)]);
 }

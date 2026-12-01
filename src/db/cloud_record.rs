@@ -545,19 +545,6 @@ pub async fn batch_delete(pool: &Pool, ids: &[i64]) -> sqlx::Result<u64> {
     Ok(result.rows_affected())
 }
 
-/// 设置/取消收藏
-pub async fn set_collect(pool: &Pool, id: i64, collect: bool) -> sqlx::Result<bool> {
-    let sql = pool
-        .sql("UPDATE gb_cloud_record SET collect = ? WHERE id = ?")
-        .into_owned();
-
-    let result = crate::dispatch_exec!(pool, |p| {
-        sqlx::query(&sql).bind(collect).bind(id).execute(p)
-    })?;
-
-    Ok(result.rows_affected() > 0)
-}
-
 /// 根据 call_id 查询录像
 pub async fn get_by_call_id(pool: &Pool, call_id: &str) -> sqlx::Result<Option<CloudRecord>> {
     let sql = pool.sql("SELECT id, app, stream, call_id, start_time, end_time, media_server_id, file_name, file_path, file_size, collect, server_id, folder, time_len FROM gb_cloud_record WHERE call_id = ?").into_owned();
@@ -566,17 +553,6 @@ pub async fn get_by_call_id(pool: &Pool, call_id: &str) -> sqlx::Result<Option<C
             .bind(call_id)
             .fetch_optional(p)
     });
-}
-
-/// 删除指定流的录像
-pub async fn delete_by_app_stream(pool: &Pool, app: &str, stream: &str) -> sqlx::Result<u64> {
-    let sql = pool
-        .sql("DELETE FROM gb_cloud_record WHERE app = ? AND stream = ?")
-        .into_owned();
-    let r = crate::dispatch_exec!(pool, |p| {
-        sqlx::query(&sql).bind(app).bind(stream).execute(p)
-    })?;
-    Ok(r.rows_affected())
 }
 
 /// 删除"某条流 + 某个日期目录"下的**全部**录像记录。
@@ -606,17 +582,6 @@ pub async fn delete_by_app_stream_period(
         .execute(p)
     })?;
     Ok(r.rows_affected())
-}
-
-/// 获取收藏的录像
-pub async fn get_collect_records(pool: &Pool) -> sqlx::Result<Vec<CloudRecord>> {
-    let sql = match pool.dialect() {
-        crate::db::Dialect::Postgres => pool.sql("SELECT id, app, stream, call_id, start_time, end_time, media_server_id, file_name, file_path, file_size, collect, server_id, folder, time_len FROM gb_cloud_record WHERE collect = true ORDER BY create_time DESC").into_owned(),
-        _ => pool.sql("SELECT id, app, stream, call_id, start_time, end_time, media_server_id, file_name, file_path, file_size, collect, server_id, folder, time_len FROM gb_cloud_record WHERE collect = 1 ORDER BY create_time DESC").into_owned(),
-    };
-    return crate::dispatch!(pool, |p| {
-        sqlx::query_as::<_, CloudRecord>(&sql).fetch_all(p)
-    });
 }
 
 /// 删除指定时间之前的录像
@@ -803,30 +768,6 @@ pub async fn insert_records(
     }
 
     Ok(inserted)
-}
-
-/// Phase 3.3: 按 device_id + channel_id + 时间窗口分页查询录像
-pub async fn query_by_device_channel(
-    pool: &Pool,
-    device_id: &str,
-    channel_id: &str,
-    start_time: Option<i64>,
-    end_time: Option<i64>,
-    page: i64,
-    count: i64,
-) -> sqlx::Result<Vec<CloudRecord>> {
-    let stream = format!("{}/{}", device_id, channel_id);
-    list_paged(
-        pool,
-        Some("record_info"),
-        Some(&stream),
-        None,
-        start_time,
-        end_time,
-        page,
-        count,
-    )
-    .await
 }
 
 /// 查最近一条 `stream` 中包含 `needle` 的录像记录（按 `end_time` 倒序取 1 条）。
