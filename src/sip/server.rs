@@ -716,7 +716,10 @@ async fn handle_abandoned_invite_200(
         generate_branch()
     );
     let ack = Parser::generate_ack(&uri, &via, from, to, call_id, &cseq_header(number, "ACK"));
-    if let Err(error) = crate::sip::transport::tcp::send_sip_out(socket, peer, &ack).await {
+    if let Err(error) =
+        crate::sip::transport::tcp::send_sip_out(socket, peer, &ack, config.local_sip_address())
+            .await
+    {
         tracing::warn!(%call_id, "发送迟到应答 ACK 失败: {}", error);
         return true;
     }
@@ -741,7 +744,10 @@ async fn handle_abandoned_invite_200(
             ],
             None,
         );
-        if let Err(error) = crate::sip::transport::tcp::send_sip_out(socket, peer, &bye).await {
+        if let Err(error) =
+            crate::sip::transport::tcp::send_sip_out(socket, peer, &bye, config.local_sip_address())
+                .await
+        {
             tracing::warn!(%call_id, "发送迟到对话 BYE 失败: {}", error);
             sessions.unclaim_late_bye(call_id).await;
         }
@@ -893,6 +899,17 @@ async fn load_playback_journal(
         }
     }
     Ok(Some(record))
+}
+
+impl crate::config::SipConfig {
+    /// 本级的 SIP 地址（UDP 与 TCP 端口），出站请求选 TCP 传输时据此改写 Via 与 Contact。
+    pub(crate) fn local_sip_address(&self) -> crate::sip::transport::tcp::LocalSipAddress<'_> {
+        crate::sip::transport::tcp::LocalSipAddress {
+            ip: self.ip.as_str(),
+            udp_port: self.port,
+            tcp_port: self.tcp_port,
+        }
+    }
 }
 
 /// 处理一个 SIP 包要用到的全部依赖，UDP 与 TCP 两条收包路径共用。
@@ -2109,6 +2126,7 @@ impl SipServer {
                                 &heartbeat_socket,
                                 addr,
                                 &sip_msg,
+                                heartbeat_config.local_sip_address(),
                             )
                             .await
                             {
@@ -5239,8 +5257,13 @@ impl SipServer {
                         &call_id,
                         &cseq_header(number, "ACK"),
                     );
-                    if let Err(error) =
-                        crate::sip::transport::tcp::send_sip_out(socket, peer, &ack).await
+                    if let Err(error) = crate::sip::transport::tcp::send_sip_out(
+                        socket,
+                        peer,
+                        &ack,
+                        config.local_sip_address(),
+                    )
+                    .await
                     {
                         tracing::warn!(%call_id, "发送 INVITE 拒绝 ACK 失败: {}", error);
                     }
@@ -6256,7 +6279,13 @@ impl SipServer {
         let socket = socket
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("Socket not initialized"))?;
-        crate::sip::transport::tcp::send_sip_out(socket, addr, message).await
+        crate::sip::transport::tcp::send_sip_out(
+            socket,
+            addr,
+            message,
+            self.config.local_sip_address(),
+        )
+        .await
     }
 
     async fn send_request_to_variants(
@@ -6288,7 +6317,13 @@ impl SipServer {
         let socket = socket
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("Socket not initialized"))?;
-        crate::sip::transport::tcp::send_sip_out_with_route(socket, addr, message).await
+        crate::sip::transport::tcp::send_sip_out_with_route(
+            socket,
+            addr,
+            message,
+            self.config.local_sip_address(),
+        )
+        .await
     }
 
     async fn send_response(
@@ -10936,7 +10971,13 @@ async fn send_subscribe_internal(
         Some(&body),
     );
 
-    crate::sip::transport::tcp::send_sip_out(socket, device_addr, &request).await?;
+    crate::sip::transport::tcp::send_sip_out(
+        socket,
+        device_addr,
+        &request,
+        config.local_sip_address(),
+    )
+    .await?;
     tracing::debug!("SUBSCRIBE sent to {} for event {}", device_id, event);
 
     let subscription =
@@ -11042,6 +11083,14 @@ pub fn build_upstream_device_status_response(sn: &str, local_device_id: &str, no
 
 #[cfg(test)]
 mod dialog_tag_tests {
+    /// `tcp_response_routes()` 是进程级全局表，模块里用到它的用例并行执行时会互相看到
+    /// 对方的连接：一条同 IP 的连接就会让「按 IP 兜底」选中它或被压制。用一把异步锁把
+    /// 这些用例串行化。
+    fn route_lock() -> &'static tokio::sync::Mutex<()> {
+        static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+        LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+    }
+
     use super::*;
 
     #[tokio::test]
@@ -11648,6 +11697,7 @@ mod dialog_tag_tests {
     #[tokio::test]
     async fn live_invite_via_and_contact_match_tcp_signaling_route() {
         use tokio::io::AsyncReadExt;
+        let _guard = route_lock().lock().await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut device = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
             .await
@@ -11690,9 +11740,123 @@ mod dialog_tag_tests {
         crate::sip::transport::tcp::tcp_response_routes().remove(&peer);
     }
 
+    /// 回放 INVITE 经 TCP 发出时，Via 与 Contact 是 TCP 的 —— 与实时 INVITE 同一口径。
+    /// 此前两种传输发的是同一条报文，Via 里写着 UDP。
+    #[tokio::test]
+    async fn playback_invite_via_and_contact_match_tcp_signaling_route() {
+        use tokio::io::AsyncReadExt;
+        let _guard = route_lock().lock().await;
+        let pool = crate::test_support::sqlite_pool_with_schema().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut device = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server_conn, peer) = listener.accept().await.unwrap();
+        let mut config = SipConfig::default();
+        config.ip = "127.0.0.1".into();
+        config.port = 40500;
+        config.tcp_port = 40501;
+        let server = Arc::new(SipServer::new(config, pool, None));
+        server
+            .set_test_udp_socket(UdpSocket::bind("127.0.0.1:0").await.unwrap())
+            .await;
+        server
+            .tcp_connection_manager
+            .add_connection(peer, server_conn.into_split().1)
+            .await;
+        crate::sip::transport::tcp::tcp_response_routes()
+            .insert(peer, server.tcp_connection_manager.as_ref().clone());
+        server.device_manager.register("device", peer).await;
+        let worker = server.clone();
+        let task = tokio::spawn(async move {
+            let prepared = worker
+                .prepare_playback_invite("device", "channel")
+                .await
+                .unwrap();
+            worker
+                .send_playback_invite_and_wait(
+                    prepared,
+                    "device",
+                    "channel",
+                    "2026-01-01T00:00:00",
+                    "2026-01-01T00:01:00",
+                    "tcp-playback",
+                    30001,
+                    30,
+                )
+                .await
+        });
+        let mut bytes = [0u8; 4096];
+        let n = tokio::time::timeout(Duration::from_secs(1), device.read(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap();
+        let wire = std::str::from_utf8(&bytes[..n]).unwrap();
+        assert!(wire.starts_with("INVITE "), "{wire}");
+        assert!(wire.contains("Via: SIP/2.0/TCP 127.0.0.1:40501;"), "{wire}");
+        assert!(wire.contains("@127.0.0.1:40501;transport=tcp>"), "{wire}");
+        assert!(!wire.contains("SIP/2.0/UDP"), "{wire}");
+        task.abort();
+        let _ = task.await;
+        crate::sip::transport::tcp::tcp_response_routes().remove(&peer);
+    }
+
+    /// 经单一报文入口（`send_request_to`）发出的请求同样如此：以录像查询为例。
+    #[tokio::test]
+    async fn a_message_request_routed_over_tcp_carries_the_tcp_via() {
+        use tokio::io::AsyncReadExt;
+        let _guard = route_lock().lock().await;
+        let pool = crate::test_support::sqlite_pool_with_schema().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut device = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server_conn, peer) = listener.accept().await.unwrap();
+        let mut config = SipConfig::default();
+        config.ip = "127.0.0.1".into();
+        config.port = 40500;
+        config.tcp_port = 40501;
+        let server = Arc::new(SipServer::new(config, pool, None));
+        server
+            .set_test_udp_socket(UdpSocket::bind("127.0.0.1:0").await.unwrap())
+            .await;
+        server
+            .tcp_connection_manager
+            .add_connection(peer, server_conn.into_split().1)
+            .await;
+        crate::sip::transport::tcp::tcp_response_routes()
+            .insert(peer, server.tcp_connection_manager.as_ref().clone());
+        server.device_manager.register("device", peer).await;
+        let worker = server.clone();
+        let task = tokio::spawn(async move {
+            worker
+                .send_record_info_query(
+                    "device",
+                    "channel",
+                    "2026-01-01T00:00:00",
+                    "2026-01-01T00:01:00",
+                    1,
+                )
+                .await
+        });
+        let mut bytes = [0u8; 4096];
+        let n = tokio::time::timeout(Duration::from_secs(1), device.read(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap();
+        let wire = std::str::from_utf8(&bytes[..n]).unwrap();
+        assert!(wire.starts_with("MESSAGE "), "{wire}");
+        assert!(wire.contains("Via: SIP/2.0/TCP 127.0.0.1:40501;"), "{wire}");
+        assert!(!wire.contains("SIP/2.0/UDP"), "{wire}");
+        task.abort();
+        let _ = task.await;
+        crate::sip::transport::tcp::tcp_response_routes().remove(&peer);
+    }
+
     #[tokio::test]
     async fn live_bye_via_matches_tcp_signaling_route() {
         use tokio::io::AsyncReadExt;
+        let _guard = route_lock().lock().await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut device = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
             .await
@@ -11841,6 +12005,7 @@ mod dialog_tag_tests {
     #[tokio::test]
     async fn automatic_catalog_rejection_matches_reconnected_tcp_peer() {
         use tokio::io::AsyncReadExt;
+        let _guard = route_lock().lock().await;
         let listener = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
         let client = tokio::net::TcpSocket::new_v6().unwrap();
         client.bind("[::1]:0".parse().unwrap()).unwrap();
@@ -11956,6 +12121,7 @@ mod dialog_tag_tests {
     #[tokio::test]
     async fn register_response_rejects_wrong_tcp_generation() {
         use tokio::io::AsyncReadExt;
+        let _guard = route_lock().lock().await;
         let listener = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let old_client = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -12009,6 +12175,7 @@ mod dialog_tag_tests {
     #[tokio::test]
     async fn udp_registration_response_does_not_use_same_address_tcp_route() {
         use tokio::io::AsyncReadExt;
+        let _guard = route_lock().lock().await;
         let listener = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let udp_peer = UdpSocket::bind(addr).await.unwrap();
@@ -12309,6 +12476,7 @@ mod dialog_tag_tests {
     #[tokio::test]
     async fn playback_invite_records_actual_tcp_transport() {
         use tokio::io::AsyncReadExt;
+        let _guard = route_lock().lock().await;
         let state = crate::test_support::app_state().await;
         let listener = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
         let address = listener.local_addr().unwrap();

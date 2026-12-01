@@ -429,8 +429,94 @@ pub async fn send_sip_out(
     udp: &tokio::net::UdpSocket,
     addr: std::net::SocketAddr,
     message: &str,
+    local: LocalSipAddress<'_>,
 ) -> anyhow::Result<bool> {
-    Ok(send_sip_out_with_route(udp, addr, message).await?.over_tcp)
+    Ok(send_sip_out_with_route(udp, addr, message, local)
+        .await?
+        .over_tcp)
+}
+
+/// 本级 SIP 地址：同一个 IP 上的 UDP 与 TCP 端口。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalSipAddress<'a> {
+    pub ip: &'a str,
+    pub udp_port: u16,
+    pub tcp_port: u16,
+}
+
+/// 平台发往设备的请求走 TCP 时的线缆形态。
+///
+/// 设备以 TCP 注册时出站请求改走它的 TCP 连接（见 [`send_sip_out_with_route_hook`]）。
+/// 此前两种传输发的是同一条报文：Via 里写着 `SIP/2.0/UDP`，Contact 没有传输参数。
+/// RFC 3261 §18.1.1 要求 Via 指明这条事务实际使用的传输；Contact 决定设备把对话内
+/// 由它发起的请求发回哪个端口。这里把请求头里的 Via 改成 TCP 的传输与端口、Contact
+/// 补上 `;transport=tcp`，正文不动。与本级 UDP 地址对不上的 Via / Contact（不是本级
+/// 按本级地址写的）原样保留。
+pub(crate) fn tcp_wire_form(message: &str, local: LocalSipAddress<'_>) -> String {
+    let (headers, rest) = match message.find("\r\n\r\n") {
+        Some(at) => (&message[..at], &message[at..]),
+        None => (message, ""),
+    };
+    let udp_sent_by = format!("{}:{}", local.ip, local.udp_port);
+    let tcp_sent_by = format!("{}:{}", local.ip, local.tcp_port);
+    let mut out = String::with_capacity(message.len() + 32);
+    for (index, line) in headers.split("\r\n").enumerate() {
+        if index > 0 {
+            out.push_str("\r\n");
+        }
+        let (name, value) = line.split_once(':').unwrap_or((line, ""));
+        // 紧凑头名（RFC 3261 §7.3.3）：`v` 就是 Via，`m` 就是 Contact。
+        let name = name.trim();
+        let is_via = name.eq_ignore_ascii_case("via") || name.eq_ignore_ascii_case("v");
+        let is_contact = name.eq_ignore_ascii_case("contact") || name.eq_ignore_ascii_case("m");
+        if is_via {
+            out.push_str(name);
+            out.push(':');
+            out.push_str(&tcp_via_value(value, &udp_sent_by, &tcp_sent_by));
+        } else if is_contact {
+            out.push_str(name);
+            out.push(':');
+            out.push_str(&tcp_contact_value(value, &udp_sent_by, &tcp_sent_by));
+        } else {
+            out.push_str(line);
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Via 头的值：传输层改成 TCP；sent-by 是本级 UDP 地址时换成 TCP 端口。
+fn tcp_via_value(value: &str, udp_sent_by: &str, tcp_sent_by: &str) -> String {
+    let mut value = value.to_string();
+    if let Some(at) = value.find("SIP/2.0/") {
+        let transport = at + "SIP/2.0/".len();
+        if value[transport..].starts_with("UDP") {
+            value.replace_range(transport..transport + 3, "TCP");
+        }
+    }
+    if value.contains(udp_sent_by) {
+        value = value.replacen(udp_sent_by, tcp_sent_by, 1);
+    }
+    value
+}
+
+/// Contact 头的值：本级 UDP 地址上的 URI 换成 TCP 端口并带上 `transport=tcp`。
+/// 已经写了传输参数的 URI 不动。
+fn tcp_contact_value(value: &str, udp_sent_by: &str, tcp_sent_by: &str) -> String {
+    if value.contains("transport=") {
+        return value.to_string();
+    }
+    let udp_host = format!("@{udp_sent_by}");
+    let tcp_host = format!("@{tcp_sent_by}");
+    let plain = format!("{udp_host}>");
+    let parameterised = format!("{udp_host};");
+    if value.contains(&plain) {
+        value.replacen(&plain, &format!("{tcp_host};transport=tcp>"), 1)
+    } else if value.contains(&parameterised) {
+        value.replacen(&parameterised, &format!("{tcp_host};transport=tcp;"), 1)
+    } else {
+        value.to_string()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -439,12 +525,15 @@ pub struct SentSipRoute {
     pub peer: SocketAddr,
 }
 
+/// Send one request, choosing the wire form only once the transport route is
+/// known: the message as written over UDP, its [`tcp_wire_form`] over TCP.
 pub async fn send_sip_out_with_route(
     udp: &tokio::net::UdpSocket,
     addr: std::net::SocketAddr,
     message: &str,
+    local: LocalSipAddress<'_>,
 ) -> anyhow::Result<SentSipRoute> {
-    send_sip_out_with_variants(udp, addr, message, message).await
+    send_sip_out_with_variants(udp, addr, message, &tcp_wire_form(message, local)).await
 }
 
 /// Only a single registered connection for this IP is safe to use.
@@ -552,6 +641,176 @@ pub(crate) async fn send_sip_out_with_route_hook(
 mod outbound_transport_tests {
     use super::*;
 
+    fn test_local() -> LocalSipAddress<'static> {
+        LocalSipAddress {
+            ip: "192.0.2.1",
+            udp_port: 5060,
+            tcp_port: 5061,
+        }
+    }
+
+    fn invite(udp_via: &str, contact: &str) -> String {
+        format!(
+            "INVITE sip:channel@192.0.2.9:5060 SIP/2.0\r\n\
+             Via: {udp_via}\r\n\
+             From: <sip:34020000002000000001@192.0.2.1:5060>;tag=local\r\n\
+             To: <sip:channel@192.0.2.9:5060>\r\n\
+             Call-ID: call\r\n\
+             CSeq: 1 INVITE\r\n\
+             Contact: {contact}\r\n\
+             Content-Type: application/sdp\r\n\
+             Content-Length: 7\r\n\
+             \r\n\
+             v=0\r\n\
+             o=- 1 0 IN IP4 192.0.2.1:5060\r\n\
+             s=Play\r\n\
+             "
+        )
+    }
+
+    /// 走 TCP 时 Via 的传输与端口换成 TCP 的，Contact 带上 `transport=tcp`，正文不动
+    /// （正文里恰好出现本级 UDP 地址、甚至有一行长得像请求头，也不动）。
+    #[test]
+    fn tcp_wire_form_rewrites_via_and_contact_and_leaves_the_body() {
+        let message = invite(
+            "SIP/2.0/UDP 192.0.2.1:5060;branch=z9hG4bK1;rport",
+            "<sip:34020000002000000001@192.0.2.1:5060>",
+        ) + "Via: SIP/2.0/UDP 192.0.2.1:5060;branch=in-the-body\r\n";
+        let tcp = tcp_wire_form(&message, test_local());
+        assert!(
+            tcp.contains("Via: SIP/2.0/TCP 192.0.2.1:5061;branch=z9hG4bK1;rport\r\n"),
+            "{tcp}"
+        );
+        assert!(
+            tcp.ends_with("Via: SIP/2.0/UDP 192.0.2.1:5060;branch=in-the-body\r\n"),
+            "a header-looking line in the body was rewritten: {tcp}"
+        );
+        assert!(
+            tcp.contains("Contact: <sip:34020000002000000001@192.0.2.1:5061;transport=tcp>\r\n"),
+            "{tcp}"
+        );
+        assert!(
+            tcp.contains("\r\n\r\nv=0\r\no=- 1 0 IN IP4 192.0.2.1:5060\r\ns=Play\r\n"),
+            "{tcp}"
+        );
+        assert!(
+            !tcp.contains("Via: SIP/2.0/UDP 192.0.2.1:5060;branch=z9hG4bK1"),
+            "the request Via was left on UDP: {tcp}"
+        );
+    }
+
+    /// 已经带参数的 Contact URI、别的传输（TLS）、紧凑头名都按同样规则处理。
+    #[test]
+    fn tcp_wire_form_handles_parameters_and_compact_names() {
+        let message = invite(
+            "SIP/2.0/TLS 192.0.2.1:5061;branch=z9hG4bK2",
+            "<sip:34020000002000000001@192.0.2.1:5060;line=1>",
+        );
+        let tcp = tcp_wire_form(&message, test_local());
+        assert!(
+            tcp.contains("Via: SIP/2.0/TLS 192.0.2.1:5061;branch=z9hG4bK2\r\n"),
+            "{tcp}"
+        );
+        assert!(
+            tcp.contains(
+                "Contact: <sip:34020000002000000001@192.0.2.1:5061;transport=tcp;line=1>\r\n"
+            ),
+            "{tcp}"
+        );
+
+        let compact = "MESSAGE sip:channel@192.0.2.9:5060 SIP/2.0\r\nv: SIP/2.0/UDP 192.0.2.1:5060;branch=b\r\nm: <sip:34020000002000000001@192.0.2.1:5060>\r\n\r\nbody";
+        let tcp = tcp_wire_form(compact, test_local());
+        assert!(
+            tcp.contains("v: SIP/2.0/TCP 192.0.2.1:5061;branch=b\r\n"),
+            "{tcp}"
+        );
+        assert!(
+            tcp.contains("m: <sip:34020000002000000001@192.0.2.1:5061;transport=tcp>\r\n"),
+            "{tcp}"
+        );
+        assert!(tcp.ends_with("\r\n\r\nbody"), "{tcp}");
+    }
+
+    /// 不是按本级地址写的 Via / Contact、已经写明传输的 Contact、没有头部的报文，原样保留。
+    #[test]
+    fn tcp_wire_form_leaves_what_it_does_not_own() {
+        let message = invite(
+            "SIP/2.0/UDP 198.51.100.7:5060;branch=z9hG4bK3",
+            "<sip:34020000002000000001@198.51.100.7:5060;transport=udp>",
+        );
+        let tcp = tcp_wire_form(&message, test_local());
+        assert!(
+            tcp.contains("Via: SIP/2.0/TCP 198.51.100.7:5060;branch=z9hG4bK3\r\n"),
+            "{tcp}"
+        );
+        assert!(
+            tcp.contains("Contact: <sip:34020000002000000001@198.51.100.7:5060;transport=udp>\r\n"),
+            "{tcp}"
+        );
+
+        let headerless = "OPTIONS sip:channel@192.0.2.9:5060 SIP/2.0\r\nVia: SIP/2.0/UDP 192.0.2.1:5060;branch=b";
+        assert_eq!(
+            tcp_wire_form(headerless, test_local()),
+            "OPTIONS sip:channel@192.0.2.9:5060 SIP/2.0\r\nVia: SIP/2.0/TCP 192.0.2.1:5061;branch=b"
+        );
+    }
+
+    /// 经 UDP 发出时报文一个字节都不变。
+    #[tokio::test]
+    async fn the_udp_wire_form_is_the_message_itself() {
+        let _guard = route_lock().lock().await;
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer.local_addr().unwrap();
+        let message = invite(
+            "SIP/2.0/UDP 192.0.2.1:5060;branch=z9hG4bK4;rport",
+            "<sip:34020000002000000001@192.0.2.1:5060>",
+        );
+        let route = send_sip_out_with_route(&udp, peer_addr, &message, test_local())
+            .await
+            .unwrap();
+        assert!(!route.over_tcp);
+        let mut buf = [0u8; 2048];
+        let (n, _) = peer.recv_from(&mut buf).await.unwrap();
+        assert_eq!(std::str::from_utf8(&buf[..n]).unwrap(), message);
+    }
+
+    /// 设备有 TCP 连接时，经单一报文入口发出的请求带着 TCP 的 Via 与 Contact 到达设备。
+    #[tokio::test]
+    async fn a_request_routed_over_tcp_arrives_in_its_tcp_wire_form() {
+        let _guard = route_lock().lock().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listen_addr = listener.local_addr().unwrap();
+        let client = TokioTcpStream::connect(listen_addr).await.unwrap();
+        let (_r, w) = client.into_split();
+        let mgr = TcpConnectionManager::new();
+        mgr.add_connection(listen_addr, w).await;
+        tcp_response_routes().insert(listen_addr, mgr);
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        let message = invite(
+            "SIP/2.0/UDP 192.0.2.1:5060;branch=z9hG4bK5;rport",
+            "<sip:34020000002000000001@192.0.2.1:5060>",
+        );
+        let route = send_sip_out_with_route(&udp, listen_addr, &message, test_local())
+            .await
+            .unwrap();
+        assert!(route.over_tcp);
+        let (mut accepted, _) = listener.accept().await.unwrap();
+        let expected = tcp_wire_form(&message, test_local());
+        let mut buf = vec![0u8; expected.len()];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            accepted.read_exact(&mut buf),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(String::from_utf8_lossy(&buf), expected);
+        assert!(String::from_utf8_lossy(&buf).contains("Via: SIP/2.0/TCP 192.0.2.1:5061;"));
+        tcp_response_routes().remove(&listen_addr);
+    }
+
     #[test]
     fn unique_route_counts_connections_instead_of_managers() {
         let manager = TcpConnectionManager::new();
@@ -586,8 +845,9 @@ mod outbound_transport_tests {
         old_write.shutdown().await.unwrap();
         let udp = Arc::new(tokio::net::UdpSocket::bind("[::1]:0").await.unwrap());
         let udp_for_task = udp.clone();
-        let sender =
-            tokio::spawn(async move { send_sip_out_with_route(&udp_for_task, addr, "old").await });
+        let sender = tokio::spawn(async move {
+            send_sip_out_with_route(&udp_for_task, addr, "old", test_local()).await
+        });
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             while Arc::strong_count(&old) < 3 {
                 tokio::task::yield_now().await;
@@ -700,7 +960,9 @@ mod outbound_transport_tests {
 
         // 精确地址未命中时按 IP 兜底：换一个端口仍应命中同 IP 的连接
         let alt_addr: SocketAddr = format!("127.0.0.1:1").parse().unwrap();
-        let route = send_sip_out_with_route(&udp, alt_addr, msg).await.unwrap();
+        let route = send_sip_out_with_route(&udp, alt_addr, msg, test_local())
+            .await
+            .unwrap();
         assert!(route.over_tcp);
         assert_eq!(route.peer, listen_addr);
         tokio::time::timeout(
