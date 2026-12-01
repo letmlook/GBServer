@@ -884,6 +884,37 @@ async fn load_playback_journal(
     Ok(Some(record))
 }
 
+/// 处理一个 SIP 包要用到的全部依赖，UDP 与 TCP 两条收包路径共用。
+///
+/// 此前这 20 项以位置参数逐层透传：`handle_tcp_connection` 25 个、`process_tcp_message`
+/// 24 个、`handle_packet` 23 个，再到 `handle_request` / `handle_response`。加一个依赖要改
+/// 五处签名与三处调用；几个 `Arc<DashMap<..>>` 挨在一起，顺序错一位编译器也发现不了。
+/// 现在每个包任务整体克隆一次上下文（此前是每个包 21 个变量各克隆一次）。
+#[derive(Clone)]
+struct PacketContext {
+    config: Arc<SipConfig>,
+    device_manager: Arc<DeviceManager>,
+    session_manager: Arc<SessionManager>,
+    invite_session_manager: Arc<InviteSessionManager>,
+    talk_manager: Arc<TalkManager>,
+    catalog_subscription_manager: Arc<CatalogSubscriptionManager>,
+    zlm_client: Option<Arc<ZlmClient>>,
+    pool: Pool,
+    socket: Arc<UdpSocket>,
+    ws_state: Option<Arc<WsState>>,
+    pending_request_manager: Arc<PendingRequestManager>,
+    pending_invites: Arc<DashMap<String, oneshot::Sender<SipResponse>>>,
+    cascade_registrar: Option<Arc<CascadeRegistrar>>,
+    send_rtp_manager: Arc<SendRtpManager>,
+    subscription_lifecycle:
+        Option<Arc<crate::sip::gb28181::subscription_lifecycle::SubscriptionLifecycle>>,
+    renewal_failures: Arc<DashMap<String, u32>>,
+    sqlite_max_devices: Option<usize>,
+    media_waiter_manager: Arc<MediaWaiterManager>,
+    transaction_manager: Arc<TransactionManager>,
+    catalog_sync_manager: Arc<CatalogSyncManager>,
+}
+
 impl SipServer {
     #[cfg(test)]
     pub(crate) fn test_playback_lease(
@@ -1651,6 +1682,37 @@ impl SipServer {
         Ok(())
     }
 
+    /// 收包上下文：各项依赖都取自本服务，只有回包用的 socket 与 ZLM 客户端由调用方给出
+    /// （`run` 里 socket 来自已启动的监听；测试里给测试 socket 与 `None`）。
+    fn packet_context(
+        &self,
+        socket: Arc<UdpSocket>,
+        zlm_client: Option<Arc<ZlmClient>>,
+    ) -> PacketContext {
+        PacketContext {
+            config: self.config.clone(),
+            device_manager: self.device_manager.clone(),
+            session_manager: self.session_manager.clone(),
+            invite_session_manager: self.invite_session_manager.clone(),
+            talk_manager: self.talk_manager.clone(),
+            catalog_subscription_manager: self.catalog_subscription_manager.clone(),
+            zlm_client,
+            pool: self.pool.clone(),
+            socket,
+            ws_state: self.ws_state.clone(),
+            pending_request_manager: self.pending_request_manager.clone(),
+            pending_invites: self.pending_invites.clone(),
+            cascade_registrar: self.cascade_registrar.clone(),
+            send_rtp_manager: self.send_rtp_manager.clone(),
+            subscription_lifecycle: Some(self.subscription_lifecycle.clone()),
+            renewal_failures: self.renewal_failures.clone(),
+            sqlite_max_devices: self.sqlite_max_devices,
+            media_waiter_manager: self.media_waiter_manager.clone(),
+            transaction_manager: self.transaction_manager.clone(),
+            catalog_sync_manager: self.catalog_sync_manager.clone(),
+        }
+    }
+
     /// Run the SIP server event loops. Takes `&self` so the outer `Arc<SipServer>`
     /// wrapper is NOT held under write-lock for the entire process lifetime
     /// (which would deadlock all `sip_server.read().await` callers).
@@ -1670,37 +1732,15 @@ impl SipServer {
         };
         let config = self.config.clone();
         let device_manager = self.device_manager.clone();
-        let session_manager = self.session_manager.clone();
-        let invite_session_manager = self.invite_session_manager.clone();
-        let talk_manager = self.talk_manager.clone();
         let catalog_subscription_manager = self.catalog_subscription_manager.clone();
         let zlm_client = self.zlm_client.clone();
         let pool = self.pool.clone();
-        let pending_request_manager = self.pending_request_manager.clone();
         let tcp_connection_manager = self.tcp_connection_manager.clone();
 
         let tcp_listener = self.tcp_listener.write().await.take();
 
         let udp_socket = socket.clone();
-        let udp_config = config.clone();
-        let udp_device_manager = device_manager.clone();
-        let udp_session_manager = session_manager.clone();
-        let udp_invite_manager = invite_session_manager.clone();
-        let udp_talk_manager = talk_manager.clone();
-        let udp_catalog_manager = catalog_subscription_manager.clone();
-        let udp_zlm = zlm_client.clone();
-        let udp_pool = pool.clone();
-        let udp_ws_state = self.ws_state.clone();
-        let udp_pending_invites = self.pending_invites.clone();
-        let udp_pending_request = pending_request_manager.clone();
-        let udp_cascade_registrar = self.cascade_registrar.clone();
-        let udp_send_rtp_manager = self.send_rtp_manager.clone();
-        let udp_subscription_lifecycle = self.subscription_lifecycle.clone();
-        let udp_renewal_failures = self.renewal_failures.clone();
-        let udp_catalog_sync_manager = self.catalog_sync_manager.clone();
-        let udp_sqlite_max_devices = self.sqlite_max_devices;
-        let udp_media_waiter_manager = self.media_waiter_manager.clone();
-        let udp_transaction_manager = self.transaction_manager.clone();
+        let udp_context = self.packet_context(socket.clone(), zlm_client.clone());
 
         tokio::spawn(async move {
             loop {
@@ -1709,54 +1749,11 @@ impl SipServer {
                 match socket_clone.recv_from(&mut buf).await {
                     Ok((len, addr)) => {
                         let data = buf[..len].to_vec();
-                        let config = udp_config.clone();
-                        let device_manager = udp_device_manager.clone();
-                        let session_manager = udp_session_manager.clone();
-                        let invite_session_manager = udp_invite_manager.clone();
-                        let talk_manager = udp_talk_manager.clone();
-                        let catalog_subscription_manager = udp_catalog_manager.clone();
-                        let zlm_client = udp_zlm.clone();
-                        let pool = udp_pool.clone();
-                        let socket_for_response = udp_socket.clone();
-
-                        let ws_state = udp_ws_state.clone();
-                        let pending_invites = udp_pending_invites.clone();
-                        let cascade_registrar = udp_cascade_registrar.clone();
-                        let pending_request_manager = udp_pending_request.clone();
-                        let send_rtp_manager = udp_send_rtp_manager.clone();
-                        let subscription_lifecycle = udp_subscription_lifecycle.clone();
-                        let renewal_failures = udp_renewal_failures.clone();
-                        let sqlite_max_devices = udp_sqlite_max_devices;
-                        let media_waiter_manager = udp_media_waiter_manager.clone();
-                        let transaction_manager = udp_transaction_manager.clone();
-                        let catalog_sync_manager = udp_catalog_sync_manager.clone();
+                        let ctx = udp_context.clone();
                         tokio::spawn(async move {
-                            if let Err(e) = Self::handle_packet(
-                                &data,
-                                addr,
-                                &config,
-                                &device_manager,
-                                &session_manager,
-                                &invite_session_manager,
-                                &talk_manager,
-                                &catalog_subscription_manager,
-                                &zlm_client,
-                                &pool,
-                                &socket_for_response,
-                                RegistrationIngress::Udp,
-                                &ws_state,
-                                &pending_request_manager,
-                                &pending_invites,
-                                &cascade_registrar,
-                                &send_rtp_manager,
-                                &Some(subscription_lifecycle),
-                                &renewal_failures,
-                                sqlite_max_devices,
-                                &media_waiter_manager,
-                                &transaction_manager,
-                                &catalog_sync_manager,
-                            )
-                            .await
+                            if let Err(e) =
+                                Self::handle_packet(&ctx, &data, addr, RegistrationIngress::Udp)
+                                    .await
                             {
                                 tracing::error!("SIP handler error: {}", e);
                             }
@@ -1770,33 +1767,12 @@ impl SipServer {
         });
 
         if let Some(mut listener) = tcp_listener {
-            let tcp_config = config.clone();
-            let tcp_device_manager = device_manager.clone();
-            let tcp_session_manager = session_manager.clone();
-            let tcp_invite_manager = invite_session_manager.clone();
-            let tcp_talk_manager = talk_manager.clone();
-            let tcp_catalog_manager = catalog_subscription_manager.clone();
-            let tcp_zlm_client = zlm_client.clone();
-            let tcp_pool = pool.clone();
             let tcp_conn_mgr = tcp_connection_manager.clone();
-            let tcp_pending_request = pending_request_manager.clone();
-            let tcp_send_rtp_manager = self.send_rtp_manager.clone();
-            let tcp_sqlite_max_devices = self.sqlite_max_devices;
-            let tcp_media_waiter_manager = self.media_waiter_manager.clone();
-            // TCP 与 UDP 共用同一条分发路径所需的上下文：
+            // TCP 与 UDP 共用同一条分发路径，也共用同一份依赖；回包仍用同一个 UDP socket
+            // 发 ACK（GB28181 允许 INVITE 走 TCP 注册但媒体/ACK 走 UDP）。
             // 此前 TCP 分支用一次性空对象顶替这些句柄，导致 TCP 信令下
             // INVITE 响应无法唤醒 pending_invites、级联注册无法完成等。
-            let tcp_ws_state = self.ws_state.clone();
-            let tcp_pending_invites = self.pending_invites.clone();
-            let tcp_cascade_registrar = self.cascade_registrar.clone();
-            let tcp_subscription_lifecycle = self.subscription_lifecycle.clone();
-            let tcp_renewal_failures = self.renewal_failures.clone();
-            let tcp_transaction_manager = self.transaction_manager.clone();
-            let tcp_catalog_sync_manager = self.catalog_sync_manager.clone();
-            // TCP 路径下也用同一个 UDP socket 发 ACK(GB28181 允许 INVITE
-            // 走 TCP 注册但媒体/ACK 走 UDP)。dummy_arc 是 TCP Request 分支里
-            // 给 handle_packet 的占位 socket,这里换成主 socket 更稳。
-            let tcp_socket = socket.clone();
+            let tcp_context = self.packet_context(socket.clone(), zlm_client.clone());
 
             tokio::spawn(async move {
                 loop {
@@ -1804,27 +1780,7 @@ impl SipServer {
                         Ok((reader, write_half, addr)) => {
                             tracing::debug!("TCP connection from: {}", addr);
 
-                            let config = tcp_config.clone();
-                            let device_manager = tcp_device_manager.clone();
-                            let session_manager = tcp_session_manager.clone();
-                            let invite_session_manager = tcp_invite_manager.clone();
-                            let talk_manager = tcp_talk_manager.clone();
-                            let catalog_subscription_manager = tcp_catalog_manager.clone();
-                            let zlm_client = tcp_zlm_client.clone();
-                            let pool = tcp_pool.clone();
                             let conn_manager = tcp_conn_mgr.clone();
-                            let pending_request_manager = tcp_pending_request.clone();
-                            let send_rtp_manager = tcp_send_rtp_manager.clone();
-                            let sqlite_max_devices = tcp_sqlite_max_devices;
-                            let media_waiter_manager = tcp_media_waiter_manager.clone();
-                            let socket = tcp_socket.clone();
-                            let ws_state = tcp_ws_state.clone();
-                            let pending_invites = tcp_pending_invites.clone();
-                            let cascade_registrar = tcp_cascade_registrar.clone();
-                            let subscription_lifecycle = tcp_subscription_lifecycle.clone();
-                            let renewal_failures = tcp_renewal_failures.clone();
-                            let transaction_manager = tcp_transaction_manager.clone();
-                            let catalog_sync_manager = tcp_catalog_sync_manager.clone();
 
                             // 写半交给连接管理器（供响应与平台主动请求使用），
                             // 读半留在读循环里 —— 两者不共用锁，避免
@@ -1834,33 +1790,15 @@ impl SipServer {
                                 .add_connection_with_generation(addr, write_half, generation)
                                 .await;
 
+                            let ctx = tcp_context.clone();
                             tokio::spawn(async move {
                                 Self::handle_tcp_connection(
+                                    ctx,
                                     addr,
                                     reader,
                                     connection,
                                     generation,
-                                    &config,
-                                    &device_manager,
-                                    &session_manager,
-                                    &invite_session_manager,
-                                    &talk_manager,
-                                    &catalog_subscription_manager,
-                                    &zlm_client,
-                                    &pool,
                                     &conn_manager,
-                                    &pending_request_manager,
-                                    &send_rtp_manager,
-                                    sqlite_max_devices,
-                                    &media_waiter_manager,
-                                    &socket,
-                                    &ws_state,
-                                    &pending_invites,
-                                    &cascade_registrar,
-                                    &Some(subscription_lifecycle),
-                                    &renewal_failures,
-                                    &transaction_manager,
-                                    &catalog_sync_manager,
                                 )
                                 .await;
                             });
@@ -2234,35 +2172,16 @@ impl SipServer {
     }
 
     async fn handle_tcp_connection(
+        ctx: PacketContext,
         addr: SocketAddr,
         mut reader: crate::sip::transport::tcp::TcpReader,
         connection: Arc<tokio::sync::Mutex<tokio::net::tcp::OwnedWriteHalf>>,
         generation: uuid::Uuid,
-        config: &Arc<SipConfig>,
-        device_manager: &Arc<DeviceManager>,
-        session_manager: &Arc<SessionManager>,
-        invite_session_manager: &Arc<InviteSessionManager>,
-        talk_manager: &Arc<TalkManager>,
-        catalog_subscription_manager: &Arc<CatalogSubscriptionManager>,
-        zlm_client: &Option<Arc<ZlmClient>>,
-        pool: &Pool,
         conn_manager: &TcpConnectionManager,
-        pending_request_manager: &Arc<PendingRequestManager>,
-        send_rtp_manager: &Arc<SendRtpManager>,
-        sqlite_max_devices: Option<usize>,
-        media_waiter_manager: &Arc<MediaWaiterManager>,
-        socket: &Arc<UdpSocket>,
-        ws_state: &Option<Arc<WsState>>,
-        pending_invites: &Arc<DashMap<String, oneshot::Sender<SipResponse>>>,
-        cascade_registrar: &Option<Arc<CascadeRegistrar>>,
-        subscription_lifecycle: &Option<
-            Arc<crate::sip::gb28181::subscription_lifecycle::SubscriptionLifecycle>,
-        >,
-        renewal_failures: &Arc<DashMap<String, u32>>,
-        transaction_manager: &Arc<TransactionManager>,
-        catalog_sync_manager: &Arc<CatalogSyncManager>,
     ) {
         let ingress = RegistrationIngress::Tcp(generation);
+        let ctx = &ctx;
+        let device_manager = &ctx.device_manager;
         // 读循环只持有**读半**，写半在 `conn_manager` 里，两者不共用锁。
         // 此前这里 `conn.write().await` 一直持到循环结束，而回响应的
         // `send_to` 又要拿同一把写锁 —— 直接死锁：设备 REGISTER 后
@@ -2276,30 +2195,11 @@ impl SipServer {
                         // 响应路由：process_tcp_message 会登记 (对端地址 → TCP 连接)，
                         // send_response 优先经该 TCP 连接返回（RFC 3261 §18.2.2）
                         if let Err(e) = Self::process_tcp_message(
+                            ctx,
                             data_bytes,
                             addr,
                             ingress,
-                            &config,
-                            &device_manager,
-                            &session_manager,
-                            &invite_session_manager,
-                            &talk_manager,
-                            &catalog_subscription_manager,
-                            &zlm_client,
-                            &pool,
                             conn_manager.clone(),
-                            pending_request_manager,
-                            send_rtp_manager,
-                            sqlite_max_devices,
-                            media_waiter_manager,
-                            socket,
-                            ws_state,
-                            pending_invites,
-                            cascade_registrar,
-                            subscription_lifecycle,
-                            renewal_failures,
-                            transaction_manager,
-                            catalog_sync_manager,
                         )
                         .await
                         {
@@ -2338,91 +2238,22 @@ impl SipServer {
     ///   * 级联向上级注册收到的 200 OK 无法完成注册流程；
     ///   * 订阅续订状态与续订失败计数全部丢失；
     ///   * 客户端事务永不终止，事务表只增不减（RFC 3261 §17）。
-    #[allow(clippy::too_many_arguments)]
     async fn process_tcp_message(
+        ctx: &PacketContext,
         data: &[u8],
         addr: SocketAddr,
         ingress: RegistrationIngress,
-        config: &Arc<SipConfig>,
-        device_manager: &Arc<DeviceManager>,
-        session_manager: &Arc<SessionManager>,
-        invite_session_manager: &Arc<InviteSessionManager>,
-        talk_manager: &Arc<TalkManager>,
-        catalog_subscription_manager: &Arc<CatalogSubscriptionManager>,
-        zlm_client: &Option<Arc<ZlmClient>>,
-        pool: &Pool,
         conn_manager: TcpConnectionManager,
-        pending_request_manager: &Arc<PendingRequestManager>,
-        send_rtp_manager: &Arc<SendRtpManager>,
-        sqlite_max_devices: Option<usize>,
-        media_waiter_manager: &Arc<MediaWaiterManager>,
-        socket: &Arc<UdpSocket>,
-        ws_state: &Option<Arc<WsState>>,
-        pending_invites: &Arc<DashMap<String, oneshot::Sender<SipResponse>>>,
-        cascade_registrar: &Option<Arc<CascadeRegistrar>>,
-        subscription_lifecycle: &Option<
-            Arc<crate::sip::gb28181::subscription_lifecycle::SubscriptionLifecycle>,
-        >,
-        renewal_failures: &Arc<DashMap<String, u32>>,
-        transaction_manager: &Arc<TransactionManager>,
-        catalog_sync_manager: &Arc<CatalogSyncManager>,
     ) -> Result<()> {
         crate::sip::transport::tcp::tcp_response_routes().insert(addr, conn_manager);
-
-        Self::handle_packet(
-            data,
-            addr,
-            config,
-            device_manager,
-            session_manager,
-            invite_session_manager,
-            talk_manager,
-            catalog_subscription_manager,
-            zlm_client,
-            pool,
-            socket,
-            ingress,
-            ws_state,
-            pending_request_manager,
-            pending_invites,
-            cascade_registrar,
-            send_rtp_manager,
-            subscription_lifecycle,
-            renewal_failures,
-            sqlite_max_devices,
-            media_waiter_manager,
-            transaction_manager,
-            catalog_sync_manager,
-        )
-        .await
+        Self::handle_packet(ctx, data, addr, ingress).await
     }
 
     async fn handle_packet(
+        ctx: &PacketContext,
         data: &[u8],
         addr: SocketAddr,
-        config: &Arc<SipConfig>,
-        device_manager: &Arc<DeviceManager>,
-        session_manager: &Arc<SessionManager>,
-        invite_session_manager: &Arc<InviteSessionManager>,
-        talk_manager: &Arc<TalkManager>,
-        catalog_subscription_manager: &Arc<CatalogSubscriptionManager>,
-        zlm_client: &Option<Arc<ZlmClient>>,
-        pool: &Pool,
-        socket: &Arc<UdpSocket>,
         ingress: RegistrationIngress,
-        ws_state: &Option<Arc<WsState>>,
-        pending_request_manager: &Arc<PendingRequestManager>,
-        pending_invites: &Arc<DashMap<String, oneshot::Sender<SipResponse>>>,
-        cascade_registrar: &Option<Arc<CascadeRegistrar>>,
-        send_rtp_manager: &Arc<SendRtpManager>,
-        subscription_lifecycle: &Option<
-            Arc<crate::sip::gb28181::subscription_lifecycle::SubscriptionLifecycle>,
-        >,
-        renewal_failures: &Arc<DashMap<String, u32>>,
-        sqlite_max_devices: Option<usize>,
-        media_waiter_manager: &Arc<MediaWaiterManager>,
-        transaction_manager: &Arc<TransactionManager>,
-        catalog_sync_manager: &Arc<CatalogSyncManager>,
     ) -> Result<()> {
         let msg = Parser::parse(data)?;
         match msg {
@@ -2430,28 +2261,11 @@ impl SipServer {
                 if ingress == RegistrationIngress::Udp && req.method != SipMethod::Ack {
                     Self::validate_udp_response_route(&req, addr)?;
                 }
-                Self::handle_request(
-                    req,
-                    addr,
-                    ingress,
-                    config,
-                    device_manager,
-                    session_manager,
-                    invite_session_manager,
-                    talk_manager,
-                    catalog_subscription_manager,
-                    zlm_client,
-                    pool,
-                    socket,
-                    ws_state,
-                    pending_request_manager,
-                    send_rtp_manager,
-                    sqlite_max_devices,
-                    catalog_sync_manager,
-                )
-                .await
+                Self::handle_request(req, addr, ingress, ctx).await
             }
             SipMessage::Response(resp) => {
+                let catalog_sync_manager = &ctx.catalog_sync_manager;
+                let transaction_manager = &ctx.transaction_manager;
                 if let (Some(call_id), Some(cseq), Some(branch)) = (
                     resp.header("call-id"),
                     resp.header("cseq"),
@@ -2478,22 +2292,7 @@ impl SipServer {
                             .await;
                     }
                 }
-                Self::handle_response(
-                    resp,
-                    session_manager,
-                    invite_session_manager,
-                    talk_manager,
-                    pending_invites,
-                    cascade_registrar,
-                    pending_request_manager,
-                    send_rtp_manager,
-                    subscription_lifecycle,
-                    renewal_failures,
-                    media_waiter_manager,
-                    socket,
-                    config,
-                )
-                .await
+                Self::handle_response(resp, ctx).await
             }
         }
     }
@@ -2502,21 +2301,26 @@ impl SipServer {
         req: SipRequest,
         addr: SocketAddr,
         ingress: RegistrationIngress,
-        config: &Arc<SipConfig>,
-        device_manager: &Arc<DeviceManager>,
-        session_manager: &Arc<SessionManager>,
-        invite_session_manager: &Arc<InviteSessionManager>,
-        talk_manager: &Arc<TalkManager>,
-        catalog_subscription_manager: &Arc<CatalogSubscriptionManager>,
-        zlm_client: &Option<Arc<ZlmClient>>,
-        pool: &Pool,
-        socket: &Arc<UdpSocket>,
-        ws_state: &Option<Arc<WsState>>,
-        pending_request_manager: &Arc<PendingRequestManager>,
-        send_rtp_manager: &Arc<SendRtpManager>,
-        sqlite_max_devices: Option<usize>,
-        catalog_sync_manager: &Arc<CatalogSyncManager>,
+        ctx: &PacketContext,
     ) -> Result<()> {
+        // 与此前逐个传参时同名的绑定：下面的分发代码不用改。
+        let PacketContext {
+            config,
+            device_manager,
+            session_manager,
+            invite_session_manager,
+            talk_manager,
+            catalog_subscription_manager,
+            zlm_client,
+            pool,
+            socket,
+            ws_state,
+            pending_request_manager,
+            send_rtp_manager,
+            catalog_sync_manager,
+            ..
+        } = ctx;
+        let sqlite_max_devices = ctx.sqlite_max_devices;
         let method = req.method;
         match method {
             SipMethod::Register => {
@@ -5344,24 +5148,21 @@ impl SipServer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn handle_response(
-        resp: SipResponse,
-        session_manager: &Arc<SessionManager>,
-        invite_session_manager: &Arc<InviteSessionManager>,
-        talk_manager: &Arc<TalkManager>,
-        pending_invites: &Arc<DashMap<String, oneshot::Sender<SipResponse>>>,
-        cascade_registrar: &Option<Arc<CascadeRegistrar>>,
-        pending_request_manager: &Arc<PendingRequestManager>,
-        // 注：send_rtp_manager 当前未在响应路径使用，但保留参数位置以兼容调用方
-        _send_rtp_manager: &Arc<SendRtpManager>,
-        subscription_lifecycle: &Option<
-            Arc<crate::sip::gb28181::subscription_lifecycle::SubscriptionLifecycle>,
-        >,
-        renewal_failures: &Arc<DashMap<String, u32>>,
-        media_waiter_manager: &Arc<MediaWaiterManager>,
-        socket: &Arc<UdpSocket>,
-        config: &Arc<SipConfig>,
-    ) -> Result<()> {
+    async fn handle_response(resp: SipResponse, ctx: &PacketContext) -> Result<()> {
+        let PacketContext {
+            config,
+            session_manager,
+            invite_session_manager,
+            talk_manager,
+            socket,
+            pending_request_manager,
+            pending_invites,
+            cascade_registrar,
+            subscription_lifecycle,
+            renewal_failures,
+            media_waiter_manager,
+            ..
+        } = ctx;
         let call_id = resp.headers.get("call-id").cloned().unwrap_or_default();
         let cseq = resp.headers.get("cseq").cloned().unwrap_or_default();
 
@@ -12901,23 +12702,8 @@ mod dialog_tag_tests {
         response
             .headers
             .insert("to".into(), "<sip:remote>;tag=remote".into());
-        SipServer::handle_response(
-            response,
-            &server.session_manager,
-            &server.invite_session_manager,
-            &server.talk_manager,
-            &server.pending_invites,
-            &None,
-            &server.pending_request_manager,
-            &server.send_rtp_manager,
-            &None,
-            &server.renewal_failures,
-            &server.media_waiter_manager,
-            &socket,
-            &server.config,
-        )
-        .await
-        .unwrap();
+        let ctx = server.packet_context(socket.clone(), None);
+        SipServer::handle_response(response, &ctx).await.unwrap();
         let mut buf = [0u8; 4096];
         let (length, _) =
             tokio::time::timeout(Duration::from_millis(500), remote.recv_from(&mut buf))
