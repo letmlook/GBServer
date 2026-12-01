@@ -973,8 +973,9 @@ pub async fn update_auth_code(pool: &Pool, phone: &str, auth_code: &str) -> sqlx
 ///    `chrono::Local::now()`）。
 ///
 /// 1 与 3 **格式相同、基准不同**，无法从字符串区分 —— 本函数按 UTC 解释（与当前
-/// 写入一致）。那一批历史行会被读成"未来 8 小时"，因而永远判不出过期；
-/// 彻底订正需要一次数据订正（见 `docs/OPEN_ISSUES.md` 的 B21）。
+/// 写入一致）。那一批历史行会被读成"未来几小时"，在会话被摘掉的那一刻判不出过期；
+/// `jt1078::manager::Jt1078Manager::sweep_stale_online_once` 会在那几个小时过去之后
+/// 把它们收掉，所以不需要数据订正，也不需要知道部署时区。
 /// 2 则是**确定性**可还原的，这里直接兼容。
 ///
 /// 为什么要在 **Rust 里**解析、而不是在 SQL 里比字符串：
@@ -1001,6 +1002,18 @@ fn parse_update_time(raw: &str) -> Option<i64> {
     None
 }
 
+/// [`mark_terminal_offline_if_stale`] 的结果。
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct OfflineOutcome {
+    /// 被置为离线的行数。
+    pub marked_offline: u64,
+    /// `update_time` 解析不出来、没法判断过期的行：行 id 与原始值。
+    ///
+    /// 这些行保持在线。函数自己不记日志 —— 会话摘除那条路径每次遇到都该提示，
+    /// 周期性兜底扫描却不能每分钟重复提示同一行，怎么提示由调用方决定。
+    pub unjudgeable: Vec<(i32, Option<String>)>,
+}
+
 /// **条件**置离线：只有当该终端**所有**行在 `deadline` 之后**都没有**被更新过，
 /// 才置 `status = 0`。
 ///
@@ -1009,7 +1022,8 @@ fn parse_update_time(raw: &str) -> Option<i64> {
 /// `update_time` 刷新成更新的值 —— 此时**不能**再把它标成离线，否则活着的终端
 /// 在库里被显示成"离线"，而平台其实仍能给它下发命令。
 ///
-/// 返回被置为离线的行数（0 = 期间这行被更新过，没动它）。
+/// 返回 [`OfflineOutcome`]：`marked_offline` 是被置为离线的行数（0 = 期间这行被
+/// 更新过，没动它），`unjudgeable` 是时间解析不出来、保持在线的行。
 ///
 /// `deadline` 是**会话被摘掉的那一刻**（UTC 墙钟纯格式）。
 /// 比较用**严格小于**：`update_time` 是秒级精度，同一秒内到达的心跳其
@@ -1019,7 +1033,7 @@ fn parse_update_time(raw: &str) -> Option<i64> {
 /// - `update_time` 这一列**历史上被写过三种格式**（见 [`parse_update_time`]），
 ///   其中 RFC3339 的第 10 位是 `'T'`，**恒大于**纯格式的 `' '` → 用 SQL 字符串
 ///   比较，历史行会被判成"比 deadline 新"，条件恒成立 → 那些终端**永远显示在线**。
-/// - `phone_number` **没有唯一约束**，同一 phone 可能有多行；逐行判定会出现
+/// - 同一 phone 可能有多行（唯一索引建不起来时）；逐行判定会出现
 ///   "一半置离线、一半仍在线"的**半离线**状态（在线统计仍把死终端算在线）。
 ///   故这里取全部行、逐行解析，**全部都过期才置离线**（保守方向：宁可晚点离线，
 ///   也不能把活着的终端标成离线）。
@@ -1027,10 +1041,10 @@ pub async fn mark_terminal_offline_if_stale(
     pool: &Pool,
     phone_number: &str,
     deadline: &str,
-) -> sqlx::Result<u64> {
+) -> sqlx::Result<OfflineOutcome> {
     let deadline_ts = parse_update_time(deadline).unwrap_or(0);
 
-    // 取该 phone 的**所有**行（phone_number 无唯一约束，可能有重复行）
+    // 取该 phone 的**所有**行（唯一索引建不起来时可能有重复行）
     //
     // **必须走 `dialect_sql`**：裸 `?` 只在 mysql/sqlite 下合法，postgres 的
     // 预编译语句协议只认 `$1` —— 直接把 `?` 发给 pg 会得到
@@ -1053,7 +1067,7 @@ pub async fn mark_terminal_offline_if_stale(
         .fetch_all(p)
     })?;
     if rows.is_empty() {
-        return Ok(0);
+        return Ok(OfflineOutcome::default());
     }
 
     // 逐行解析：只要有**任何一行**比 deadline 新（= 这期间有活动），就整体不动。
@@ -1063,6 +1077,7 @@ pub async fn mark_terminal_offline_if_stale(
     // 代价是那种行永远不会被自动置离线（属于数据问题，需要一次性订正），
     // 所以它必须与「真的还活跃」区分开并留下告警，否则没人知道该去订正哪一行。
     let mut all_stale = true;
+    let mut unjudgeable = Vec::new();
     for (id, ts) in &rows {
         match row_staleness(ts.as_deref(), deadline_ts) {
             RowStaleness::Stale => {}
@@ -1071,20 +1086,18 @@ pub async fn mark_terminal_offline_if_stale(
                 break;
             }
             RowStaleness::Unknown => {
+                // 回报给调用方：这一行需要人工订正，否则该终端一直显示在线。
                 all_stale = false;
-                tracing::warn!(
-                    "终端 {} 的第 {} 行 update_time={:?} 解析不出来，无法判断是否过期 —— \
-                     保持在线、不置离线；这一行需要人工订正，否则该终端永远显示在线",
-                    phone_number,
-                    id,
-                    ts
-                );
+                unjudgeable.push((*id, ts.clone()));
                 break;
             }
         }
     }
     if !all_stale {
-        return Ok(0);
+        return Ok(OfflineOutcome {
+            marked_offline: 0,
+            unjudgeable,
+        });
     }
 
     // 全部过期 → 按 **id** 精确置离线（而不是按 phone 批量改）
@@ -1142,7 +1155,26 @@ pub async fn mark_terminal_offline_if_stale(
         )?;
         affected += r.rows_affected();
     }
-    Ok(affected)
+    Ok(OfflineOutcome {
+        marked_offline: affected,
+        unjudgeable,
+    })
+}
+
+/// 库里仍标在线的终端手机号（去重）。
+///
+/// 周期性兜底扫描的入口：先取这一小份名单，再由调用方逐个判断本进程有没有它的
+/// 活会话，只对没有的调 [`mark_terminal_offline_if_stale`]。
+///
+/// `status` 在 postgres / mysql 是 `bool`、在 sqlite 是 `INTEGER`，绑 Rust 的 `true`
+/// 三方言都成立（与 `count_online_terminals` 的写法一致）。
+pub async fn list_online_phones(pool: &Pool) -> sqlx::Result<Vec<String>> {
+    let sql = pool.sql("SELECT DISTINCT phone_number FROM gb_jt_terminal WHERE status = ?");
+    crate::dispatch!(pool, |p| {
+        sqlx::query_scalar::<_, String>(&sql)
+            .bind(true)
+            .fetch_all(p)
+    })
 }
 
 /// 一行的 `update_time` 相对 deadline 的新旧。
@@ -1995,7 +2027,8 @@ mod offline_tests {
 
         let n = mark_terminal_offline_if_stale(&pool, "13800000007", &deadline)
             .await
-            .unwrap();
+            .unwrap()
+            .marked_offline;
         assert_eq!(n, 1, "超时的终端应被置离线");
         assert_eq!(status_of(&pool, id).await, 0);
         assert_eq!(
@@ -2006,18 +2039,24 @@ mod offline_tests {
     }
 
     /// `update_time` 解析不出来时保持在线（既有方向），并且这种情况要能与「真的
-    /// 还活跃」区分开、单独留下告警 —— 此前两者混在一起，没有任何提示，
-    /// 这种行就永远在线而没人知道该订正哪一行。
+    /// 还活跃」区分开、**回报给调用方** —— 此前两者混在一起，没有任何提示，这种行
+    /// 就永远在线而没人知道该订正哪一行。提示由调用方打：会话摘除那条路径每次都
+    /// 提示，周期性兜底扫描每个进程只提示一次，所以函数自己不记日志。
     #[tokio::test]
-    async fn an_unparseable_update_time_is_recognised_and_keeps_the_terminal_online() {
+    async fn an_unparseable_update_time_is_recognised_reported_and_keeps_the_terminal_online() {
         let pool = make_pool().await;
         let id = insert_row(&pool, "13800000008", 1, "not-a-time").await;
         let deadline = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
 
-        let n = mark_terminal_offline_if_stale(&pool, "13800000008", &deadline)
+        let outcome = mark_terminal_offline_if_stale(&pool, "13800000008", &deadline)
             .await
             .unwrap();
-        assert_eq!(n, 0, "解析不出时间的行不置离线");
+        assert_eq!(outcome.marked_offline, 0, "解析不出时间的行不置离线");
+        assert_eq!(
+            outcome.unjudgeable,
+            vec![(id as i32, Some("not-a-time".to_string()))],
+            "判不了的行要连同原始值回报给调用方"
+        );
         assert_eq!(status_of(&pool, id).await, 1);
 
         let now = chrono::Utc::now().timestamp();
@@ -2050,7 +2089,8 @@ mod offline_tests {
 
         let n = mark_terminal_offline_if_stale(&pool, "13800000001", &deadline)
             .await
-            .unwrap();
+            .unwrap()
+            .marked_offline;
         assert_eq!(n, 1, "超时的终端应被置离线");
         assert_eq!(status_of(&pool, id).await, 0);
     }
@@ -2064,7 +2104,8 @@ mod offline_tests {
 
         let n = mark_terminal_offline_if_stale(&pool, "13800000002", &deadline)
             .await
-            .unwrap();
+            .unwrap()
+            .marked_offline;
         assert_eq!(n, 0, "刚活跃过的终端不该被置离线");
         assert_eq!(status_of(&pool, id).await, 1);
     }
@@ -2085,7 +2126,8 @@ mod offline_tests {
 
         let n = mark_terminal_offline_if_stale(&pool, "13800000003", &deadline)
             .await
-            .unwrap();
+            .unwrap()
+            .marked_offline;
         assert_eq!(n, 1, "RFC3339 格式的历史行也必须能判出过期");
         assert_eq!(status_of(&pool, id).await, 0);
     }
@@ -2105,7 +2147,8 @@ mod offline_tests {
 
         let n = mark_terminal_offline_if_stale(&pool, "13800000004", &deadline)
             .await
-            .unwrap();
+            .unwrap()
+            .marked_offline;
         assert_eq!(n, 0, "只要有一行还活跃，整个 phone 都不该被置离线");
         assert_eq!(status_of(&pool, old_id).await, 1, "旧行也不该被单独置离线");
         assert_eq!(status_of(&pool, fresh_id).await, 1);
@@ -2121,7 +2164,8 @@ mod offline_tests {
 
         let n = mark_terminal_offline_if_stale(&pool, "13800000005", &deadline)
             .await
-            .unwrap();
+            .unwrap()
+            .marked_offline;
         assert_eq!(n, 2, "全部过期的重复行都应被置离线");
         assert_eq!(status_of(&pool, a).await, 0);
         assert_eq!(status_of(&pool, b).await, 0);
@@ -2141,9 +2185,23 @@ mod offline_tests {
 
         let n = mark_terminal_offline_if_stale(&pool, "13800000006", &deadline)
             .await
-            .unwrap();
+            .unwrap()
+            .marked_offline;
         assert_eq!(n, 0, "刚活跃的 RFC3339 行不该被置离线");
         assert_eq!(status_of(&pool, id).await, 1);
+    }
+
+    /// 兜底扫描的入口查询：只列仍标在线的终端，同一手机号的多行只出现一次。
+    #[tokio::test]
+    async fn listing_online_phones_returns_each_online_terminal_once() {
+        let pool = make_pool().await;
+        let now = plain(Duration::seconds(0));
+        insert_row(&pool, "13800000010", 1, &now).await;
+        insert_row(&pool, "13800000010", 1, &now).await;
+        insert_row(&pool, "13800000011", 0, &now).await;
+
+        let phones = list_online_phones(&pool).await.unwrap();
+        assert_eq!(phones, vec!["13800000010".to_string()]);
     }
 
     /// `parse_update_time` 的三种形状：纯格式（UTC 墙钟）、RFC3339、带毫秒的纯格式。

@@ -72,7 +72,8 @@ async fn stale_terminal_is_marked_offline_on_mysql_without_touching_update_time(
     let deadline = plain(Duration::ZERO);
     let affected = gbserver::db::jt1078::mark_terminal_offline_if_stale(&db_pool, phone, &deadline)
         .await
-        .expect("mark_terminal_offline_if_stale 必须在 MySQL 上成功执行");
+        .expect("mark_terminal_offline_if_stale 必须在 MySQL 上成功执行")
+        .marked_offline;
 
     assert_eq!(affected, 1, "过期的终端应当被置离线");
     let (status, update_time) = row_of(&pool, id).await;
@@ -100,7 +101,8 @@ async fn fresh_terminal_is_not_marked_offline_on_mysql() {
     let deadline = plain(Duration::ZERO);
     let affected = gbserver::db::jt1078::mark_terminal_offline_if_stale(&db_pool, phone, &deadline)
         .await
-        .expect("mark_terminal_offline_if_stale 必须在 MySQL 上成功执行");
+        .expect("mark_terminal_offline_if_stale 必须在 MySQL 上成功执行")
+        .marked_offline;
 
     assert_eq!(affected, 0, "刚上报过的终端不该被置离线");
     let (status, update_time) = row_of(&pool, id).await;
@@ -108,4 +110,38 @@ async fn fresh_terminal_is_not_marked_offline_on_mysql() {
     assert_eq!(update_time.as_deref(), Some(fresh.as_str()));
 
     cleanup(&pool, phone).await;
+}
+
+/// 兜底扫描的入口查询在 MySQL 上也要成立（`status` 是 `tinyint(1)`，绑 Rust 的 `true`）。
+#[tokio::test]
+#[ignore = "requires TEST_MYSQL_URL and an isolated initialized MySQL database"]
+async fn listing_online_phones_works_on_mysql() {
+    let pool = test_pool().await;
+    let db_pool = Pool::MySql(pool.clone());
+    const ONLINE: &str = "13900000003";
+    const OFFLINE: &str = "13900000004";
+    cleanup(&pool, ONLINE).await;
+    cleanup(&pool, OFFLINE).await;
+
+    let ts = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    insert_terminal(&pool, ONLINE, &ts).await;
+    sqlx::query(
+        "INSERT INTO gb_jt_terminal (phone_number, status, create_time, update_time) \
+         VALUES (?, 0, ?, ?)",
+    )
+    .bind(OFFLINE)
+    .bind(ts.as_str())
+    .bind(ts.as_str())
+    .execute(&pool)
+    .await
+    .expect("insert offline fixture");
+
+    let mut phones = gbserver::db::jt1078::list_online_phones(&db_pool)
+        .await
+        .expect("list_online_phones 必须在 MySQL 上成功执行");
+    phones.retain(|p| p == ONLINE || p == OFFLINE);
+    assert_eq!(phones, vec![ONLINE.to_string()]);
+
+    cleanup(&pool, ONLINE).await;
+    cleanup(&pool, OFFLINE).await;
 }

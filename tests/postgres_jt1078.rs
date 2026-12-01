@@ -92,7 +92,8 @@ async fn stale_terminal_is_marked_offline_on_postgres() {
     let deadline = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let affected = gbserver::db::jt1078::mark_terminal_offline_if_stale(&db_pool, phone, &deadline)
         .await
-        .expect("mark_terminal_offline_if_stale 必须在 postgres 上成功执行");
+        .expect("mark_terminal_offline_if_stale 必须在 postgres 上成功执行")
+        .marked_offline;
 
     assert_eq!(affected, 1, "过期的终端应当被置离线");
     assert_eq!(
@@ -138,7 +139,8 @@ async fn fresh_terminal_is_not_marked_offline_on_postgres() {
 
     let affected = gbserver::db::jt1078::mark_terminal_offline_if_stale(&db_pool, phone, &deadline)
         .await
-        .expect("mark_terminal_offline_if_stale 必须在 postgres 上成功执行");
+        .expect("mark_terminal_offline_if_stale 必须在 postgres 上成功执行")
+        .marked_offline;
 
     assert_eq!(affected, 0, "活跃的终端不应被置离线");
     assert_eq!(
@@ -171,7 +173,8 @@ async fn duplicate_phone_rows_are_not_left_half_offline_on_postgres() {
 
     let affected = gbserver::db::jt1078::mark_terminal_offline_if_stale(&db_pool, phone, &deadline)
         .await
-        .expect("mark_terminal_offline_if_stale 必须在 postgres 上成功执行");
+        .expect("mark_terminal_offline_if_stale 必须在 postgres 上成功执行")
+        .marked_offline;
 
     assert_eq!(affected, 0, "还有一行活跃 → 整体不动");
     assert_eq!(status_of(&pool, id_old).await, Some(true));
@@ -199,11 +202,47 @@ async fn duplicate_phone_rows_all_stale_are_all_marked_offline_on_postgres() {
     let deadline = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let affected = gbserver::db::jt1078::mark_terminal_offline_if_stale(&db_pool, phone, &deadline)
         .await
-        .expect("mark_terminal_offline_if_stale 必须在 postgres 上成功执行");
+        .expect("mark_terminal_offline_if_stale 必须在 postgres 上成功执行")
+        .marked_offline;
 
     assert_eq!(affected, 2, "两行都过期 → 两行都置离线");
     assert_eq!(status_of(&pool, id_a).await, Some(false));
     assert_eq!(status_of(&pool, id_b).await, Some(false));
 
     cleanup(&pool, phone).await;
+}
+
+/// 兜底扫描的入口查询在 postgres 上也要成立：`status = $1` 绑的是布尔，列也是布尔，
+/// 结果按手机号去重，离线的行不在里面。
+#[tokio::test]
+#[ignore = "requires TEST_POSTGRES_URL and an isolated PostgreSQL database"]
+async fn listing_online_phones_works_on_postgres() {
+    let pool = test_pool().await;
+    let db_pool = gbserver::db::Pool::Postgres(pool.clone());
+    const ONLINE: &str = "13900000005";
+    const OFFLINE: &str = "13900000006";
+    cleanup(&pool, ONLINE).await;
+    cleanup(&pool, OFFLINE).await;
+
+    let ts = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    insert_terminal(&pool, ONLINE, &ts).await;
+    sqlx::query(
+        "INSERT INTO gb_jt_terminal (phone_number, status, create_time, update_time) \
+         VALUES ($1, false, $2, $2)",
+    )
+    .bind(OFFLINE)
+    .bind(&ts)
+    .bind(&ts)
+    .execute(&pool)
+    .await
+    .expect("insert offline fixture");
+
+    let mut phones = gbserver::db::jt1078::list_online_phones(&db_pool)
+        .await
+        .expect("list_online_phones 必须在 postgres 上成功执行");
+    phones.retain(|p| p == ONLINE || p == OFFLINE);
+    assert_eq!(phones, vec![ONLINE.to_string()]);
+
+    cleanup(&pool, ONLINE).await;
+    cleanup(&pool, OFFLINE).await;
 }

@@ -16,6 +16,12 @@ use crate::jt1078::session::Jt1078Session;
 /// 不能让等待方提前完成，否则真正的数据会被丢弃。
 const COMMANDS_WITH_DATA_REPLY: &[u16] = &[0x8201]; // 位置信息查询 → 0x0201
 
+/// 兜底扫描的间隔。`cleanup_loop` 的 tick 是 30 秒，所以进程启动后第一次扫描在
+/// 一分钟后 —— 给终端留出重连的时间。
+const STALE_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+/// 兜底扫描的宽限：`update_time` 要比「现在减去会话超时」还早这么多才算过期。
+const STALE_SWEEP_GRACE: Duration = Duration::from_secs(30);
+
 #[derive(Clone)]
 pub struct Jt1078Manager {
     sessions: Arc<Mutex<HashMap<SocketAddr, Jt1078Session>>>,
@@ -69,6 +75,10 @@ pub struct Jt1078Manager {
     /// 终端鉴权（JT/T 808 0x0102）是"注册之后、干活之前"的一次证明：平台在
     /// 0x8100 里下发了鉴权码，终端把它回送上来。鉴权过的终端记在这里。
     authenticated_terminals: Arc<Mutex<std::collections::HashSet<String>>>,
+    /// 兜底扫描里已经提示过「`update_time` 解析不出来」的终端（手机号）。
+    ///
+    /// 扫描每分钟跑一次，同一行不能每次都提示一遍；每个进程只提示第一次。
+    sweep_warned: Arc<Mutex<std::collections::HashSet<String>>>,
     /// 是否**强制**终端鉴权（JT/T 808 0x0102）。
     ///
     /// * 宽松（默认 `false`）：终端不鉴权也能正常用 —— 大量真实终端与本仓库的
@@ -100,6 +110,7 @@ impl Jt1078Manager {
             command_waiter: Arc::new(JtCommandWaiter::new().with_timeout(10)),
             media_session_manager: Arc::new(JtMediaSessionManager::new()),
             authenticated_terminals: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            sweep_warned: Arc::new(Mutex::new(std::collections::HashSet::new())),
             auth_required: false,
         }
     }
@@ -894,18 +905,32 @@ impl Jt1078Manager {
         // 会话被摘掉后该 phone 已不在 `terminal_addrs` 里，**下一轮清理不会再看到它**
         // ⇒ 条件不成立就是**一直不置离线**（不是"晚一轮"）。
         // 对**活着的**终端这是正确的（它会自己发心跳刷新 `update_time`，
-        // 下一轮就能判出它还活着）；但对"历史遗留格式导致条件恒不成立"的行
-        // （见 `db::jt1078::parse_update_time` 的说明）就是**永久粘住在线** ——
-        // 那需要一次数据订正，不是在这里兜底。
+        // 下一轮就能判出它还活着）。其余在这里没写成的行 —— 时间是旧版本用本地
+        // 墙钟写的（看起来还在未来）、时间解析不出来、或者这一下写库失败 —— 由
+        // `sweep_stale_online_once` 每分钟兜底再判一次，不再依赖这一次。
         if let Some(pool) = self.pool.get() {
             for phone in &stale_phones {
                 match crate::db::jt1078::mark_terminal_offline_if_stale(&pool, phone, &deadline)
                     .await
                 {
-                    Ok(0) => {
-                        tracing::debug!("JT1078 终端在会话超时后又有活动，不置离线 phone={phone}")
+                    Ok(outcome) => {
+                        if outcome.marked_offline == 0 {
+                            tracing::debug!(
+                                "JT1078 终端在会话超时后又有活动，不置离线 phone={phone}"
+                            );
+                        }
+                        // 时间解析不出来的行保持在线（方向不变），但每次都要提示：
+                        // 这种行兜底扫描也判不了，只能人工订正。
+                        for (id, raw) in &outcome.unjudgeable {
+                            tracing::warn!(
+                                "终端 {} 的第 {} 行 update_time={:?} 解析不出来，无法判断是否过期 —— \
+                                 保持在线、不置离线；这一行需要人工订正，否则该终端一直显示在线",
+                                phone,
+                                id,
+                                raw
+                            );
+                        }
                     }
-                    Ok(_) => {}
                     Err(e) => {
                         tracing::warn!("JT1078 置终端离线失败 phone={phone}（会话已超时）: {e}");
                     }
@@ -916,7 +941,88 @@ impl Jt1078Manager {
         removed_addrs.len()
     }
 
+    /// 兜底：库里仍标在线、本进程却没有活会话的终端，按 `update_time` 再判一次过期。
+    ///
+    /// [`Self::cleanup_once`] 只在会话被摘掉的那一刻判一次，那一次没写成就没有第二次：
+    /// 行的时间是旧版本用本地墙钟写的（被读成未来几小时，看起来还新）；`update_time`
+    /// 解析不出来；那一下写库失败；或者进程重启后终端没再连回来 —— 新进程里没有它的
+    /// 会话，也就没有「会话被摘掉的那一刻」。
+    ///
+    /// 这里每分钟补一次，规则与那次相同：本进程有活会话的终端不动（只推流、没发会
+    /// 写库的报文的终端也属于这种），其余的交给 `mark_terminal_offline_if_stale`。
+    /// 本地墙钟的行存的是几小时后的时刻，过了那几个小时自然过期，所以不需要数据
+    /// 订正，也不需要知道部署时区。
+    ///
+    /// 返回被置为离线的行数。
+    pub async fn sweep_stale_online_once(&self) -> usize {
+        let Some(pool) = self.pool.get().cloned() else {
+            return 0;
+        };
+        let phones = match crate::db::jt1078::list_online_phones(&pool).await {
+            Ok(phones) => phones,
+            Err(e) => {
+                tracing::warn!("JT1078 兜底扫描读不到在线终端列表: {e}");
+                return 0;
+            }
+        };
+        if phones.is_empty() {
+            return 0;
+        }
+
+        // 本进程此刻有会话的终端，一次取全，后面判断不再拿锁。
+        // 锁序与 `cleanup_once`、`remove` 一致：sessions → terminal_addrs。
+        // 已经超时、只是还没被 `cleanup_once` 摘掉的会话也算在内：摘除那条路径
+        // 自己会置离线，这里不用再判一次超时。
+        let live: std::collections::HashSet<String> = {
+            let sessions = self.sessions.lock().await;
+            self.terminal_addrs
+                .lock()
+                .await
+                .iter()
+                .filter(|(_, addr)| sessions.contains_key(addr))
+                .map(|(phone, _)| phone.clone())
+                .collect()
+        };
+
+        let margin = chrono::Duration::seconds((self.timeout + STALE_SWEEP_GRACE).as_secs() as i64);
+        let deadline = (chrono::Utc::now() - margin)
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+
+        let mut marked = 0usize;
+        for phone in &phones {
+            if live.contains(phone) {
+                continue;
+            }
+            match crate::db::jt1078::mark_terminal_offline_if_stale(&pool, phone, &deadline).await {
+                Ok(outcome) => {
+                    marked += outcome.marked_offline as usize;
+                    if !outcome.unjudgeable.is_empty() {
+                        let first_time = self.sweep_warned.lock().await.insert(phone.clone());
+                        if first_time {
+                            for (id, raw) in &outcome.unjudgeable {
+                                tracing::warn!(
+                                    "终端 {} 的第 {} 行 update_time={:?} 解析不出来，兜底扫描无法判断 \
+                                     是否过期 —— 保持在线、不置离线；这一行需要人工订正，否则该终端 \
+                                     一直显示在线（本进程只提示这一次）",
+                                    phone,
+                                    id,
+                                    raw
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("JT1078 兜底扫描置终端离线失败 phone={phone}: {e}");
+                }
+            }
+        }
+        marked
+    }
+
     pub async fn cleanup_loop(&self, tick: Duration) {
+        let mut last_sweep = Instant::now();
         loop {
             tokio::time::sleep(tick).await;
             let removed = self.cleanup_once().await;
@@ -925,6 +1031,13 @@ impl Jt1078Manager {
                     "JT1078 manager cleanup removed {} timed-out sessions",
                     removed
                 );
+            }
+            if last_sweep.elapsed() >= STALE_SWEEP_INTERVAL {
+                last_sweep = Instant::now();
+                let swept = self.sweep_stale_online_once().await;
+                if swept > 0 {
+                    tracing::info!("JT1078 兜底扫描把 {} 个没有活会话的在线行置为离线", swept);
+                }
             }
 
             let mut map = self.sessions.lock().await;
@@ -1499,6 +1612,176 @@ mod tests {
         assert_eq!(status, 0, "会话超时时必须把终端置为离线");
     }
 
+    /// 造一行终端，`update_time` 是相对现在偏移 `offset` 之后的 UTC 墙钟。
+    async fn insert_terminal_row(pool: &crate::db::Pool, phone: &str, status: i64, ts: &str) {
+        let sql = pool.sql(
+            "INSERT INTO gb_jt_terminal (phone_number, status, create_time, update_time) \
+             VALUES (?, ?, ?, ?)",
+        );
+        crate::dispatch_exec!(pool, |p| {
+            sqlx::query(&sql)
+                .bind(phone)
+                .bind(status)
+                .bind(ts)
+                .bind(ts)
+                .execute(p)
+        })
+        .unwrap();
+    }
+
+    fn utc_text(offset: chrono::Duration) -> String {
+        (chrono::Utc::now() + offset)
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string()
+    }
+
+    async fn status_of(pool: &crate::db::Pool, phone: &str) -> i64 {
+        let sql = pool.sql("SELECT status FROM gb_jt_terminal WHERE phone_number = ?");
+        crate::dispatch!(pool, |p| {
+            sqlx::query_scalar::<_, i64>(&sql).bind(phone).fetch_one(p)
+        })
+        .unwrap()
+    }
+
+    fn manager_with_pool(pool: &crate::db::Pool) -> Jt1078Manager {
+        let manager = Jt1078Manager::new(
+            Duration::from_millis(100),
+            Duration::from_millis(200),
+            None,
+            false,
+        );
+        manager.set_pool(pool.clone());
+        manager
+    }
+
+    /// 回归：兜底扫描收掉「会话被摘掉那一刻没判成、之后再没人查」的在线行。
+    ///
+    /// `cleanup_once` 只在会话超时被摘掉时判一次。进程重启后没再连回来的终端，新
+    /// 进程里没有它的会话，库里却一直是在线；旧版本用本地墙钟写的行在那一刻看起来
+    /// 还在未来，同样判不成。扫描按 `update_time` 再判一次：本地墙钟的行存的是几小时
+    /// 后的时刻，过了那几个小时就过期，不需要知道部署时区，也不需要数据订正。
+    #[tokio::test]
+    async fn sweep_marks_online_rows_without_a_live_session_offline_once_they_are_old() {
+        let pool = crate::test_support::sqlite_pool_with_schema().await;
+        // 重启后没再连回来的终端：最后上报是两小时前
+        insert_terminal_row(
+            &pool,
+            "13800000021",
+            1,
+            &utc_text(chrono::Duration::hours(-2)),
+        )
+        .await;
+        // 旧版本按 UTC+8 本地墙钟写下去 9 小时的行：存的是 9 小时前 + 8 小时 = 1 小时前
+        insert_terminal_row(
+            &pool,
+            "13800000022",
+            1,
+            &utc_text(chrono::Duration::hours(-1)),
+        )
+        .await;
+        // 同样是本地墙钟的行，写下去才 7 小时：存的是 1 小时后，还没过期
+        insert_terminal_row(
+            &pool,
+            "13800000023",
+            1,
+            &utc_text(chrono::Duration::hours(1)),
+        )
+        .await;
+        // 已经离线的行不在名单里
+        insert_terminal_row(
+            &pool,
+            "13800000024",
+            0,
+            &utc_text(chrono::Duration::hours(-3)),
+        )
+        .await;
+        let manager = manager_with_pool(&pool);
+
+        let swept = manager.sweep_stale_online_once().await;
+        assert_eq!(swept, 2, "两小时前上报的行与已过期的本地墙钟行应被置离线");
+        assert_eq!(status_of(&pool, "13800000021").await, 0);
+        assert_eq!(
+            status_of(&pool, "13800000022").await,
+            0,
+            "本地墙钟的行过了那几个小时就该过期"
+        );
+        assert_eq!(
+            status_of(&pool, "13800000023").await,
+            1,
+            "还没过期的本地墙钟行先不动"
+        );
+        assert_eq!(status_of(&pool, "13800000024").await, 0);
+    }
+
+    /// 本进程有活会话的终端不动：它可能只在推流、没发会写库的报文，`update_time`
+    /// 很旧，但平台此刻就能给它下发命令。
+    #[tokio::test]
+    async fn sweep_leaves_a_terminal_with_a_live_session_alone() {
+        let pool = crate::test_support::sqlite_pool_with_schema().await;
+        insert_terminal_row(
+            &pool,
+            "13800000025",
+            1,
+            &utc_text(chrono::Duration::hours(-2)),
+        )
+        .await;
+        let manager = manager_with_pool(&pool);
+        let addr = make_addr(60101);
+        manager.register_terminal("13800000025", addr).await;
+        manager
+            .sessions
+            .lock()
+            .await
+            .insert(addr, crate::jt1078::session::Jt1078Session::new(addr));
+
+        let swept = manager.sweep_stale_online_once().await;
+        assert_eq!(swept, 0, "有活会话的终端不置离线");
+        assert_eq!(status_of(&pool, "13800000025").await, 1);
+    }
+
+    /// 刚上报过、但本进程还没有它的会话的终端（重启后正在重连）：宽限期内先不动。
+    /// 10 秒前上报已经早于会话超时（100 毫秒），靠宽限才不被扫掉。
+    #[tokio::test]
+    async fn sweep_gives_a_recently_seen_terminal_without_a_session_a_grace_period() {
+        let pool = crate::test_support::sqlite_pool_with_schema().await;
+        insert_terminal_row(
+            &pool,
+            "13800000026",
+            1,
+            &utc_text(chrono::Duration::seconds(-10)),
+        )
+        .await;
+        let manager = manager_with_pool(&pool);
+
+        let swept = manager.sweep_stale_online_once().await;
+        assert_eq!(swept, 0, "宽限期内不置离线");
+        assert_eq!(status_of(&pool, "13800000026").await, 1);
+    }
+
+    /// 时间解析不出来的行：扫描也判不了，保持在线（与 `cleanup_once` 同一方向）。
+    #[tokio::test]
+    async fn sweep_leaves_rows_it_cannot_judge_online() {
+        let pool = crate::test_support::sqlite_pool_with_schema().await;
+        insert_terminal_row(&pool, "13800000027", 1, "not-a-time").await;
+        let manager = manager_with_pool(&pool);
+
+        let swept = manager.sweep_stale_online_once().await;
+        assert_eq!(swept, 0);
+        assert_eq!(status_of(&pool, "13800000027").await, 1);
+    }
+
+    /// 没绑定连接池的 manager（只做内存转发时）扫描什么都不做。
+    #[tokio::test]
+    async fn sweep_without_a_pool_is_a_no_op() {
+        let manager = Jt1078Manager::new(
+            Duration::from_millis(100),
+            Duration::from_millis(200),
+            None,
+            false,
+        );
+        assert_eq!(manager.sweep_stale_online_once().await, 0);
+    }
+
     /// 回归：**同一秒**内到达的心跳也不能被误置离线。
     ///
     /// `update_time` 与 `deadline` 都是**秒级**精度，所以"摘掉会话那一刻"与
@@ -1525,10 +1808,10 @@ mod tests {
 
         // `deadline` 与 `update_time` 落在同一秒 → 严格小于不成立 → 不置离线
         let deadline = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
-        let n = crate::db::jt1078::mark_terminal_offline_if_stale(&pool, PHONE, &deadline)
+        let outcome = crate::db::jt1078::mark_terminal_offline_if_stale(&pool, PHONE, &deadline)
             .await
             .unwrap();
-        assert_eq!(n, 0, "同一秒内的心跳不应被置离线");
+        assert_eq!(outcome.marked_offline, 0, "同一秒内的心跳不应被置离线");
 
         let sel_sql = pool.sql("SELECT status FROM gb_jt_terminal WHERE phone_number = ?");
         let status: i64 = crate::dispatch!(pool, |p| {
@@ -1576,10 +1859,10 @@ mod tests {
 
         // 用一个"截止时刻"早于该心跳的时刻去条件置离线 → 不应命中
         let deadline = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
-        let n = crate::db::jt1078::mark_terminal_offline_if_stale(&pool, PHONE, &deadline)
+        let outcome = crate::db::jt1078::mark_terminal_offline_if_stale(&pool, PHONE, &deadline)
             .await
             .unwrap();
-        assert_eq!(n, 0, "期间有更新的行不应被置离线");
+        assert_eq!(outcome.marked_offline, 0, "期间有更新的行不应被置离线");
 
         let sel_sql = pool.sql("SELECT status FROM gb_jt_terminal WHERE phone_number = ?");
         let status: i64 = crate::dispatch!(pool, |p| {
