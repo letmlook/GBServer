@@ -1197,8 +1197,8 @@ pub async fn record_collect_delete_method(
     summary = "中亿视图：录像列表（仅 URL 形态，转调 cloud/record/list-url）",
     params(crate::handlers::cloud_record_extra::ListUrlQuery),
     responses(
-        (status = 200, description = "录像列表",
-         body = ApiResult<serde_json::Value>,
+        (status = 200, description = "录像列表。`list[].url` 是下载地址（`/api/cloud/record/download/{id}`，记录没有文件时为空串）；响应里没有服务器文件路径字段",
+         body = ApiResult<crate::handlers::cloud_record_extra::ListUrlResp>,
          example = json!({"code":0,"msg":"成功","data":{"total":1,"list":[]}})),
         (status = 401, description = "未鉴权"),
     ),
@@ -1222,8 +1222,8 @@ pub async fn record_list_url(
     summary = "中亿视图：录像打包下载（转调 cloud/record/zip）",
     params(crate::handlers::cloud_record_extra::ZipQuery),
     responses(
-        (status = 200, description = "ZIP 下载",
-         body = ApiResult<serde_json::Value>),
+        (status = 200, description = "ZIP 打包结果。`url` 是下载地址（`/downloads/<fileName>`）；`filePath` 是 ZIP 在服务器文件系统上的绝对路径，只供运维或挂了同一共享卷的调用方定位文件，不是 HTTP 地址",
+         body = ApiResult<crate::handlers::cloud_record_extra::ZipTaskResp>),
         (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),

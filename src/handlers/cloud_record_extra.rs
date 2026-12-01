@@ -50,23 +50,60 @@ pub struct CollectDeleteResp {
     pub collect: bool,
 }
 
-/// `list_url` 响应：单条录像的 URL 集合（`{record_id, http_path, https_path, file_path}`）
+/// `download_zip` / `zip` 响应里的一个条目
 #[derive(Serialize, ToSchema)]
-pub struct RecordUrl {
-    pub record_id: String,
-    pub http_path: String,
-    pub https_path: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub file_path: Option<String>,
+#[serde(rename_all = "camelCase")]
+pub struct ZipEntryResp {
+    /// 归档内路径（如 `record/xxx.mp4`）
+    pub name: String,
+    /// 原始字节数（打包用 stored 方式，不再压缩）
+    pub size: u64,
+    /// 原始文件的 CRC-32（8 位十六进制）
+    pub crc32: String,
 }
 
-/// `download_zip` / `zip` 响应：打包任务的执行结果
+/// 没能打进 ZIP 的一条录像
 #[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SkippedRecord {
+    pub id: i64,
+    /// 文件名（仅 `file_missing` 时给出）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_name: Option<String>,
+    /// `file_missing` / `record_not_found` / `db_error`
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// `download_zip` / `zip` 响应：打包是同步完成的，返回时文件已经生成。
+///
+/// `url` 与 `filePath` 的分工：`url` 是下载地址，调用方取文件用它；`filePath` 是 ZIP 在
+/// **服务器文件系统上的绝对路径**，只给运维或挂了同一共享卷的调用方定位文件用，不是
+/// HTTP 地址（平台既有字段，形状保持不变）。
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct ZipTaskResp {
-    /// 实际打包的记录数
-    pub count: u32,
-    /// ZIP 文件的相对路径，前端用 `/downloads/<path>` 取
-    pub path: String,
+    /// 本次打包的令牌（文件名里的随机段）
+    pub task_id: String,
+    /// 请求打包的录像 id
+    pub ids: Vec<i64>,
+    /// 恒为 `done`
+    pub status: String,
+    /// ZIP 文件名
+    pub file_name: String,
+    /// 下载地址：`/downloads/<fileName>`（相对后端根路径）
+    pub url: String,
+    /// ZIP 在服务器文件系统上的绝对路径，不是 HTTP 地址
+    pub file_path: String,
+    /// 实际打进 ZIP 的文件数
+    pub file_count: usize,
+    /// 打进 ZIP 的文件总字节数
+    pub total_bytes: u64,
+    pub list: Vec<ZipEntryResp>,
+    /// 没能打包的录像
+    pub skipped: Vec<SkippedRecord>,
+    pub msg: String,
 }
 
 /// GET /api/cloud/record/collect/delete?id=<i64>
@@ -208,6 +245,31 @@ pub struct ListUrlResp {
     pub count: u32,
 }
 
+/// `list_url` 响应里的单条录像。这里**没有**服务器文件路径字段：取文件用 `url`。
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordUrl {
+    /// 录像 id
+    pub id: i64,
+    /// ZLM 应用名（如 `record`）
+    pub app: String,
+    /// 流名
+    pub stream: String,
+    /// 文件名；记录没有文件时为 `null`
+    pub file_name: Option<String>,
+    /// 下载地址：`/api/cloud/record/download/{id}`（相对后端根路径，支持 HTTP Range）；
+    /// 记录没有文件时为空串
+    pub url: String,
+    /// 开始时间（毫秒时间戳）
+    pub start_time: Option<i64>,
+    /// 结束时间（毫秒时间戳）
+    pub end_time: Option<i64>,
+    /// 时长（秒）
+    pub duration: Option<f64>,
+    /// 文件大小（字节）
+    pub file_size: Option<i64>,
+}
+
 /// GET /api/cloud/record/list-url?device_id=&channel_id=
 #[utoipa::path(
     get,
@@ -216,9 +278,9 @@ pub struct ListUrlResp {
     operation_id = "cloud_record_list_url",
     params(ListUrlQuery),
     responses(
-        (status = 200, description = "分页录像 URL 列表",
+        (status = 200, description = "分页录像列表。`list[].url` 是下载地址（`/api/cloud/record/download/{id}`，支持 Range；记录没有文件时为空串）；响应里没有服务器文件路径字段",
          body = ApiResult<ListUrlResp>,
-         example = json!({"code":0,"msg":"成功","data":{"list":[],"total":0,"page":1,"count":15}})),
+         example = json!({"code":0,"msg":"成功","data":{"list":[{"id":1,"app":"record","stream":"34020000001320000001_34020000001310000001","fileName":"20260610100000.mp4","url":"/api/cloud/record/download/1","startTime":1781008800000i64,"endTime":1781010600000i64,"duration":1800.0,"fileSize":1024000}],"total":1,"page":1,"count":15}})),
         (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
@@ -514,9 +576,9 @@ pub(crate) async fn build_cloud_record_zip(
     operation_id = "cloud_record_download_zip",
     params(ZipQuery),
     responses(
-        (status = 200, description = "打包结果 `{count, path}`",
+        (status = 200, description = "打包结果。`url` 是下载地址（`/downloads/<fileName>`）；`filePath` 是 ZIP 在服务器文件系统上的绝对路径，只供运维或挂了同一共享卷的调用方定位文件，不是 HTTP 地址",
          body = ApiResult<ZipTaskResp>,
-         example = json!({"code":0,"msg":"成功","data":{"count":0,"path":""}})),
+         example = json!({"code":0,"msg":"成功","data":{"taskId":"1a2b3c4d5e6f7a80","ids":[1],"status":"done","fileName":"cloud-record-1a2b3c4d5e6f7a80.zip","url":"/downloads/cloud-record-1a2b3c4d5e6f7a80.zip","filePath":"/opt/gbserver/data/downloads/cloud-record-1a2b3c4d5e6f7a80.zip","fileCount":1,"totalBytes":8,"list":[{"name":"record/cam1.mp4","size":8,"crc32":"6f1a3c2e"}],"skipped":[],"msg":"已打包 1 个文件"}})),
         (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
@@ -579,7 +641,7 @@ pub async fn download_zip(
     operation_id = "cloud_record_zip",
     params(ZipQuery),
     responses(
-        (status = 200, description = "打包结果（与 download/zip 同形）", body = ApiResult<ZipTaskResp>),
+        (status = 200, description = "打包结果（与 download/zip 同形）：`url` 是下载地址；`filePath` 是 ZIP 在服务器文件系统上的绝对路径，不是 HTTP 地址", body = ApiResult<ZipTaskResp>),
         (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
@@ -966,6 +1028,107 @@ mod tests {
             file_size: None,
             time_len: Some(1.0),
         }
+    }
+
+    /// OpenAPI 里登记的响应形状必须与接口真实返回的 JSON 一致。
+    ///
+    /// 此前 `list_url` 登记的类型里有 `filePath` / `httpPath`，真实响应里没有这两个字段、
+    /// 却少登记了六个；`zip` 登记的类型只有两个字段，真实响应有十一个。对接方按文档写
+    /// 客户端，拿到的不是文档承诺的东西。
+    #[tokio::test]
+    async fn documented_response_shapes_match_the_real_json() {
+        fn documented_keys(schema: &str) -> Vec<String> {
+            let doc = crate::openapi::build_openapi();
+            let schemas = doc.components.expect("components").schemas;
+            let Some(utoipa::openapi::RefOr::T(utoipa::openapi::Schema::Object(object))) =
+                schemas.get(schema)
+            else {
+                panic!("schema {schema} is not registered as an object");
+            };
+            let mut keys: Vec<String> = object.properties.keys().cloned().collect();
+            keys.sort();
+            keys
+        }
+        fn sorted_keys(value: &serde_json::Value) -> Vec<String> {
+            let mut keys: Vec<String> = value
+                .as_object()
+                .unwrap_or_else(|| panic!("not an object: {value}"))
+                .keys()
+                .cloned()
+                .collect();
+            keys.sort();
+            keys
+        }
+
+        let mut state = crate::test_support::app_state().await;
+        state.pool = sqlite_pool_with_schema().await;
+        let work = std::env::temp_dir().join(format!("gbzip-shape-{}", uuid::Uuid::new_v4()));
+        let rec_dir = work.join("record");
+        let out_dir = work.join("out");
+        std::fs::create_dir_all(&rec_dir).unwrap();
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let mut config = (*state.config).clone();
+        config.server.download_dir = Some(out_dir.to_string_lossy().into());
+        state.config = std::sync::Arc::new(config);
+        let file = rec_dir.join("cam1.mp4");
+        std::fs::write(&file, b"RAWDATA").unwrap();
+        let id = db::cloud_record::insert(
+            &state.pool,
+            &insert_cfg(
+                "cam1.mp4",
+                &rec_dir.to_string_lossy(),
+                &file.to_string_lossy(),
+            ),
+        )
+        .await
+        .unwrap();
+
+        let listed = list_url(State(state.clone()), Query(ListUrlQuery::default()))
+            .await
+            .0
+            .data
+            .unwrap();
+        assert_eq!(
+            sorted_keys(&listed),
+            documented_keys("ListUrlResp"),
+            "{listed}"
+        );
+        assert_eq!(
+            sorted_keys(&listed["list"][0]),
+            documented_keys("RecordUrl"),
+            "{listed}"
+        );
+
+        // 一条能打包、一条不存在：`list` 与 `skipped` 都有内容。
+        let zipped = download_zip(
+            State(state.clone()),
+            Query(ZipQuery {
+                ids: Some(format!("{id},999999999")),
+            }),
+        )
+        .await
+        .0
+        .data
+        .unwrap();
+        assert_eq!(
+            sorted_keys(&zipped),
+            documented_keys("ZipTaskResp"),
+            "{zipped}"
+        );
+        let entries = zipped["list"].as_array().unwrap();
+        let skipped = zipped["skipped"].as_array().unwrap();
+        assert_eq!((entries.len(), skipped.len()), (1, 1), "{zipped}");
+        for entry in entries {
+            for key in sorted_keys(entry) {
+                assert!(documented_keys("ZipEntryResp").contains(&key), "{entry}");
+            }
+        }
+        for skipped in skipped {
+            for key in sorted_keys(skipped) {
+                assert!(documented_keys("SkippedRecord").contains(&key), "{skipped}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&work);
     }
 
     #[tokio::test]
