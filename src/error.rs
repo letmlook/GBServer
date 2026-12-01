@@ -63,16 +63,16 @@ impl AppError {
 /// `text/plain` 的 400/415/422（例：`Failed to deserialize query string: ...`），
 /// 绕过了 handler —— 所以 handler 里怎么写都救不回来。
 ///
-/// 对**第三方对接面**（`/api/sy/*`）这是硬伤：对接方按 `{code,msg,data}` 解析，
+/// 调用方按 `{code,msg,data}` 解析响应（第三方对接面 `/api/sy/*` 尤其如此），
 /// 拿到裸文本会直接让它的解析器炸。本中间件把这类响应包回信封，
 /// **只改写「纯文本的错误响应」**，其它响应（JSON 信封、404 路由未命中等）一律放行。
 ///
 /// 用法：`router.layer(middleware::from_fn(envelope_rejection_errors))`。
 ///
-/// 只挂在第三方对接面上：它还要兜住 `Query` / `Path` 的拒绝。平台端点的**请求体**
-/// 由 `crate::extract::JsonOrEnvelope<T>` 提取器自己回信封（2026-12-01 起 60 处
-/// `Json<T>` 已全部换掉），`Query` / `Path` 的拒绝在平台端点上仍是裸文本 —— 调用方是
-/// 本仓库的前端（axios 对非 2xx 有统一处理）。
+/// 挂在整棵受保护路由树的最里层（`router::app`，2026-12-01 起）：查询串、路径参数与
+/// 请求体的提取器拒绝都由它回信封。平台端点的请求体另由
+/// `crate::extract::JsonOrEnvelope<T>` 提取器自己回信封（它还管 413：请求体超过 axum
+/// 的 2 MB 上限，不在上面三个状态码之列），这里是它的兜底。
 pub async fn envelope_rejection_errors(
     req: axum::extract::Request,
     next: axum::middleware::Next,

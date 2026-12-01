@@ -12,8 +12,9 @@ use serde::de::DeserializeOwned;
 /// 绕过 handler —— 调用方拿到的不是本平台的契约信封 `{code,msg,data}`。这里把它包回信封：
 /// HTTP 状态码不变，`code` 就是状态码，`msg` 保留 axum 的说明（截到 200 字）。
 ///
-/// 第三方对接面（`/api/sy/*`）另有 [`crate::error::envelope_rejection_errors`] 中间件兜住
-/// `Query` / `Path` 的拒绝；平台端点的请求体用这个提取器。
+/// 查询串与路径参数的拒绝没有对应的提取器，由 [`crate::error::envelope_rejection_errors`]
+/// 中间件兜住（挂在整棵受保护路由树上）。那个中间件不管 413，所以请求体仍然走这个
+/// 提取器：超过 axum 默认 2 MB 上限的请求体靠它回信封。
 pub struct JsonOrEnvelope<T>(pub T);
 
 impl<S, T> FromRequest<S> for JsonOrEnvelope<T>

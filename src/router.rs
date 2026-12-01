@@ -74,6 +74,12 @@ pub fn app(state: AppState) -> Router<AppState> {
     // 在结构上不可能发生。聚合文件见 `src/openapi/registry_protected_routes.rs`。
     let (_, _, api_protected) = crate::openapi::registry_protected_routes::protected_routes();
     let api_protected = api_protected
+        // 提取器拒绝（查询串 / 路径参数 / 请求体解析失败）默认是 axum 的裸文本，
+        // 这里包回契约信封 `{code,msg,data}`，HTTP 状态码不变。挂在最里层：
+        // 先应用的最靠近 handler，audit 与 auth 看到的就是最终响应。只改写
+        // 纯文本的 400/415/422，仓库里没有 handler 主动回这种响应（唯一的
+        // text/plain 是 metrics 的 200），所以不会误改。
+        .route_layer(middleware::from_fn(crate::error::envelope_rejection_errors))
         // axum 的 route_layer 是「后应用的在外层」：audit 必须放在 auth **之后**
         // 应用才是最外层。此前顺序反了 —— auth 的 401 短路后请求根本到不了
         // audit，未授权访问在审计里不留任何痕迹（本阶段的加固用例抓出）。
@@ -578,6 +584,54 @@ mod tests {
         let body: serde_json::Value = resp.json().await.unwrap();
         assert_eq!(body["code"], 400, "{body:?}");
         assert!(body["msg"].is_string(), "{body:?}");
+    }
+
+    /// 回归：**平台端点**的查询串 / 路径参数被提取器拒绝时，也必须回契约信封。
+    ///
+    /// 此前只有 `/api/sy/*` 子树挂了中间件；平台端点的请求体解析失败回信封
+    /// （`JsonOrEnvelope`），同一个端点查询串或路径参数解析失败却回 axum 的
+    /// `text/plain` 400 —— 同一端点两种错误形状。2026-12-01 起中间件挂在整棵
+    /// 受保护路由树上，SY 子树不再单独挂。
+    #[tokio::test]
+    async fn platform_endpoints_answer_rejected_query_and_path_with_the_envelope() {
+        let state = app_state().await;
+        let jwt = crate::auth::JwtKeys::new(state.config.jwt.secret.as_bytes());
+        let token = jwt.create_token("admin", 60).unwrap();
+        let base = spawn(state).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        for (label, path) in [
+            ("查询串解析失败", "/api/common/channel/one?id=abc"),
+            ("路径参数解析失败", "/api/cloud/record/download/abc"),
+        ] {
+            let resp = client
+                .get(format!("{base}{path}"))
+                .header("access-token", &token)
+                .send()
+                .await
+                .unwrap();
+            let status = resp.status().as_u16();
+            let content_type = resp
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let text = resp.text().await.unwrap();
+            assert_eq!(status, 400, "{label}: {text}");
+            assert!(
+                content_type.starts_with("application/json"),
+                "{label}: 必须是 JSON 信封，实际 content-type={content_type}: {text}"
+            );
+            let envelope: serde_json::Value = serde_json::from_str(&text)
+                .unwrap_or_else(|error| panic!("{label}: 不是 JSON（{error}）: {text}"));
+            assert_eq!(envelope["code"], 400, "{label}: {text}");
+            assert!(
+                !envelope["msg"].as_str().unwrap_or("").is_empty(),
+                "{label}: {text}"
+            );
+            assert!(envelope["data"].is_null(), "{label}: {text}");
+        }
     }
 
     /// 回归：SY 相机列表的 `online` 要同时接受 `true/false` 与 `1/0`。
