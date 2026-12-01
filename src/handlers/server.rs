@@ -17,6 +17,7 @@ use crate::db::{
     MediaServer,
 };
 use crate::error::{AppError, ErrorCode};
+use crate::extract::JsonOrEnvelope;
 use crate::response::ApiResult;
 use crate::state::StreamState;
 
@@ -1789,7 +1790,7 @@ pub struct MediaServerSaveBody {
 )]
 pub async fn media_server_save(
     State(state): State<AppState>,
-    Json(body): Json<MediaServerSaveBody>,
+    JsonOrEnvelope(body): JsonOrEnvelope<MediaServerSaveBody>,
 ) -> Result<Json<ApiResult<serde_json::Value>>, AppError> {
     let id = body
         .id
@@ -2543,7 +2544,7 @@ mod media_server_contract_tests {
             "enabled": false, "autoConfig": false
         }))
         .unwrap();
-        let _ = media_server_save(State(state.clone()), Json(body))
+        let _ = media_server_save(State(state.clone()), JsonOrEnvelope(body))
             .await
             .unwrap();
 
@@ -2827,7 +2828,7 @@ pub async fn server_shutdown() -> Json<ApiResult<serde_json::Value>> {
 #[cfg(test)]
 mod affected_rows_guard_tests {
     use super::*;
-    use axum::extract::{Json, State};
+    use axum::extract::State;
     use axum::response::IntoResponse;
 
     /// 删一个不存在的媒体节点必须回 404，不能回「删除成功」。
@@ -2877,7 +2878,7 @@ mod affected_rows_guard_tests {
             "httpPort": 8081
         }))
         .unwrap();
-        let err = media_server_save(State(state), Json(body))
+        let err = media_server_save(State(state), JsonOrEnvelope(body))
             .await
             .unwrap_err();
         assert!(

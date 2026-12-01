@@ -27,6 +27,7 @@ use crate::db::{
     update_device_mobile_position_subscription, update_device_stream_mode, DeviceChannel,
 };
 use crate::error::{AppError, ErrorCode};
+use crate::extract::JsonOrEnvelope;
 use crate::response::ApiResult;
 use crate::state::StreamStateRepository;
 use crate::AppState;
@@ -1534,7 +1535,7 @@ pub struct DeviceUpdateBody {
 )]
 pub async fn device_add(
     State(state): State<AppState>,
-    Json(body): Json<DeviceAddBody>,
+    JsonOrEnvelope(body): JsonOrEnvelope<DeviceAddBody>,
 ) -> Result<Json<ApiResult<()>>, AppError> {
     let device_id = body.device_id.as_deref().unwrap_or("").trim();
     if device_id.is_empty() {
@@ -1582,7 +1583,7 @@ pub async fn device_add(
 )]
 pub async fn device_update(
     State(state): State<AppState>,
-    Json(body): Json<DeviceUpdateBody>,
+    JsonOrEnvelope(body): JsonOrEnvelope<DeviceUpdateBody>,
 ) -> Result<Json<ApiResult<()>>, AppError> {
     let device_id = body.device_id.as_deref().unwrap_or("").trim();
     if device_id.is_empty() {
@@ -1885,7 +1886,7 @@ mod device_write_tests {
         }))
         .expect("camelCase 必须能反序列化");
 
-        let _ = device_add(State(state.clone()), Json(add))
+        let _ = device_add(State(state.clone()), JsonOrEnvelope(add))
             .await
             .expect("新增应成功");
 
@@ -1910,7 +1911,7 @@ mod device_write_tests {
             "password": ""
         }))
         .unwrap();
-        let _ = device_update(State(state.clone()), Json(upd))
+        let _ = device_update(State(state.clone()), JsonOrEnvelope(upd))
             .await
             .expect("更新应成功");
 
@@ -1936,7 +1937,9 @@ mod device_write_tests {
             "expires": 1800
         }))
         .unwrap();
-        let _ = device_add(State(state.clone()), Json(add)).await.unwrap();
+        let _ = device_add(State(state.clone()), JsonOrEnvelope(add))
+            .await
+            .unwrap();
 
         let resp = device_one(
             State(state.clone()),

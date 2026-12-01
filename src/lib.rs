@@ -10,6 +10,7 @@ pub mod db;
 mod dialect_guard;
 pub mod dyn_where;
 pub mod error;
+pub mod extract;
 pub mod handlers;
 pub mod jt1078;
 pub mod logging;

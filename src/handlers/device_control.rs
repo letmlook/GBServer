@@ -5,6 +5,7 @@ use axum::{
 use serde::Deserialize;
 
 use crate::db::update_device_catalog_subscription;
+use crate::extract::JsonOrEnvelope;
 use crate::response::ApiResult;
 use crate::AppState;
 
@@ -809,7 +810,7 @@ mod config_update_xml_tests {
 )]
 pub async fn device_config_update(
     State(state): State<AppState>,
-    Json(body): Json<ConfigUpdate>,
+    JsonOrEnvelope(body): JsonOrEnvelope<ConfigUpdate>,
 ) -> Json<ApiResult<serde_json::Value>> {
     let device_id = body.device_id.clone().unwrap_or_default();
     let config_type = body

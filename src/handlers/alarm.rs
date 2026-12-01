@@ -7,6 +7,7 @@ use utoipa::{IntoParams, ToSchema};
 
 use crate::dyn_where::{BindValue, DynWhere};
 use crate::error::{AppError, ErrorCode};
+use crate::extract::JsonOrEnvelope;
 use crate::response::ApiResult;
 use crate::AppState;
 
@@ -350,7 +351,7 @@ pub struct AlarmHandleBody {
 )]
 pub async fn alarm_handle(
     State(state): State<AppState>,
-    Json(body): Json<AlarmHandleBody>,
+    JsonOrEnvelope(body): JsonOrEnvelope<AlarmHandleBody>,
 ) -> Result<Json<ApiResult<serde_json::Value>>, AppError> {
     let id = body.id.unwrap_or(0);
     if id <= 0 {
@@ -472,7 +473,7 @@ pub struct AlarmBatchDelete {
 )]
 pub async fn alarm_batch_delete(
     State(state): State<AppState>,
-    Json(body): Json<AlarmBatchDelete>,
+    JsonOrEnvelope(body): JsonOrEnvelope<AlarmBatchDelete>,
 ) -> Result<Json<ApiResult<serde_json::Value>>, AppError> {
     delete_alarm_ids(&state.pool, &body.ids).await
 }
@@ -497,7 +498,7 @@ pub async fn alarm_batch_delete(
 )]
 pub async fn alarm_delete_batch(
     State(state): State<AppState>,
-    Json(ids): Json<Vec<i64>>,
+    JsonOrEnvelope(ids): JsonOrEnvelope<Vec<i64>>,
 ) -> Result<Json<ApiResult<serde_json::Value>>, AppError> {
     delete_alarm_ids(&state.pool, &ids).await
 }
@@ -880,7 +881,7 @@ mod alarm_contract_tests {
         }))
         .expect("前端载荷必须能反序列化");
         assert_eq!(body.handle_result.as_deref(), Some("已电话确认"));
-        let res = alarm_handle(State(state.clone()), Json(body))
+        let res = alarm_handle(State(state.clone()), JsonOrEnvelope(body))
             .await
             .unwrap();
         assert_eq!(res.0.data.unwrap()["handled"], true);
@@ -919,7 +920,7 @@ mod alarm_contract_tests {
         seed(&state, "d3", "1", "2026-09-03 08:00:00", "1").await;
 
         let body: Vec<i64> = serde_json::from_value(serde_json::json!([1, 3])).unwrap();
-        let res = alarm_delete_batch(State(state.clone()), Json(body))
+        let res = alarm_delete_batch(State(state.clone()), JsonOrEnvelope(body))
             .await
             .unwrap();
         assert_eq!(res.0.data.unwrap()["deleted"], 2);

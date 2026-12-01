@@ -11,6 +11,7 @@ use crate::db::platform as platform_db;
 use crate::db::platform_channel;
 use crate::db::{device as db_device, Platform};
 use crate::error::{AppError, ErrorCode};
+use crate::extract::JsonOrEnvelope;
 /// 校验级联平台的信令端口。
 ///
 /// 上限 65535 是硬约束。此前**入库不校验、发包处用 `as u16` 静默回绕**
@@ -1000,7 +1001,7 @@ pub struct PlatformAddBody {
 )]
 pub async fn platform_add(
     State(state): State<AppState>,
-    Json(body): Json<PlatformAddBody>,
+    JsonOrEnvelope(body): JsonOrEnvelope<PlatformAddBody>,
 ) -> Result<Json<ApiResult<serde_json::Value>>, AppError> {
     // 必填校验：此前 `server_gb_id` 绑不上（键名 serverGbId 被忽略）时会写空串，
     // 接口照样回「平台添加成功」，但库里 `server_gb_id` 为空 ⇒ 级联注册、
@@ -1251,7 +1252,7 @@ pub async fn platform_add(
 )]
 pub async fn platform_update(
     State(state): State<AppState>,
-    Json(body): Json<PlatformAddBody>,
+    JsonOrEnvelope(body): JsonOrEnvelope<PlatformAddBody>,
 ) -> Result<Json<ApiResult<serde_json::Value>>, AppError> {
     let id = body.id.unwrap_or(0);
     if id <= 0 {
@@ -1656,7 +1657,7 @@ pub struct PlatformChannelAddBody {
 )]
 pub async fn platform_channel_add(
     State(state): State<AppState>,
-    Json(body): Json<PlatformChannelAddBody>,
+    JsonOrEnvelope(body): JsonOrEnvelope<PlatformChannelAddBody>,
 ) -> Result<Json<ApiResult<serde_json::Value>>, AppError> {
     let platform_id = body.platform_id.unwrap_or(0);
     if platform_id <= 0 {
@@ -1776,7 +1777,7 @@ pub struct PlatformChannelDeviceBody {
 )]
 pub async fn platform_channel_device_add(
     State(state): State<AppState>,
-    Json(body): Json<PlatformChannelDeviceBody>,
+    JsonOrEnvelope(body): JsonOrEnvelope<PlatformChannelDeviceBody>,
 ) -> Result<Json<ApiResult<serde_json::Value>>, AppError> {
     let platform_id = body.platform_id.unwrap_or(0);
     if platform_id <= 0 {
@@ -1848,7 +1849,7 @@ pub async fn platform_channel_device_add(
 )]
 pub async fn platform_channel_device_remove(
     State(state): State<AppState>,
-    Json(body): Json<PlatformChannelDeviceBody>,
+    JsonOrEnvelope(body): JsonOrEnvelope<PlatformChannelDeviceBody>,
 ) -> Result<Json<ApiResult<serde_json::Value>>, AppError> {
     let platform_id = body.platform_id.unwrap_or(0);
     if platform_id <= 0 {
@@ -1908,7 +1909,7 @@ pub async fn platform_channel_device_remove(
 )]
 pub async fn platform_channel_remove(
     State(state): State<AppState>,
-    Json(body): Json<PlatformChannelAddBody>,
+    JsonOrEnvelope(body): JsonOrEnvelope<PlatformChannelAddBody>,
 ) -> Result<Json<ApiResult<serde_json::Value>>, AppError> {
     let platform_id = body.platform_id.unwrap_or(0);
     if platform_id <= 0 {
@@ -2007,7 +2008,7 @@ pub struct PlatformChannelCustomUpdate {
 )]
 pub async fn platform_channel_custom_update(
     State(state): State<AppState>,
-    Json(body): Json<PlatformChannelCustomUpdate>,
+    JsonOrEnvelope(body): JsonOrEnvelope<PlatformChannelCustomUpdate>,
 ) -> Result<Json<ApiResult<serde_json::Value>>, AppError> {
     let id = body.id.unwrap_or(0);
     if id <= 0 {
@@ -2116,7 +2117,7 @@ pub struct CatalogAddBody {
 )]
 pub async fn catalog_add(
     State(state): State<AppState>,
-    Json(body): Json<CatalogAddBody>,
+    JsonOrEnvelope(body): JsonOrEnvelope<CatalogAddBody>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let name = body.name.clone().unwrap_or_default();
     let parent = body.parent_id.clone().unwrap_or_default();
@@ -2200,7 +2201,7 @@ pub struct CatalogAddBodyEdit {
 )]
 pub async fn catalog_edit(
     State(state): State<AppState>,
-    Json(body): Json<CatalogAddBodyEdit>,
+    JsonOrEnvelope(body): JsonOrEnvelope<CatalogAddBodyEdit>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let id = body.id.unwrap_or(0);
     if id <= 0 {
@@ -2213,7 +2214,7 @@ pub async fn catalog_edit(
             business_group: body.business_group.clone(),
             platform_id: body.platform_id,
         };
-        let Json(_) = catalog_add(State(state.clone()), Json(add_body)).await?;
+        let Json(_) = catalog_add(State(state.clone()), JsonOrEnvelope(add_body)).await?;
         return Ok(Json(
             serde_json::json!({ "code": 0, "msg": "目录编辑成功" }),
         ));
@@ -2559,7 +2560,7 @@ mod platform_contract_tests {
         for bad in [70000, 65536, 0, -1] {
             let err = platform_add(
                 State(state.clone()),
-                Json(add_body(serde_json::json!({
+                JsonOrEnvelope(add_body(serde_json::json!({
                     "name": "越界端口", "serverGBId": "34020000002000000123",
                     "serverIp": "10.0.0.9", "serverPort": bad,
                 }))),
@@ -2581,7 +2582,7 @@ mod platform_contract_tests {
         // 合法端口仍然可以正常新增（不能把功能改没了）
         let ok = platform_add(
             State(state.clone()),
-            Json(add_body(serde_json::json!({
+            JsonOrEnvelope(add_body(serde_json::json!({
                 "name": "合法端口", "serverGBId": "34020000002000000124",
                 "serverIp": "10.0.0.9", "serverPort": 5060,
             }))),
@@ -2675,7 +2676,7 @@ mod platform_contract_tests {
 
         let missing_gb = platform_add(
             State(state.clone()),
-            Json(add_body(
+            JsonOrEnvelope(add_body(
                 serde_json::json!({"name": "没有国标ID", "serverIp": "10.0.0.1"}),
             )),
         )
@@ -2685,7 +2686,7 @@ mod platform_contract_tests {
 
         let missing_ip = platform_add(
             State(state.clone()),
-            Json(add_body(serde_json::json!({
+            JsonOrEnvelope(add_body(serde_json::json!({
                 "name": "x", "serverGBId": "34020000002000000009"
             }))),
         )
@@ -2695,7 +2696,7 @@ mod platform_contract_tests {
 
         let created = platform_add(
             State(state.clone()),
-            Json(add_body(serde_json::json!({
+            JsonOrEnvelope(add_body(serde_json::json!({
                 "name": "上级平台", "serverGBId": "34020000002000000009",
                 "serverGBDomain": "3402000000", "serverIp": "10.0.0.9", "serverPort": 5060,
                 "deviceGBId": "34020000001320000001", "username": "u", "password": "p",
@@ -2722,7 +2723,7 @@ mod platform_contract_tests {
 
         let dup = platform_add(
             State(state.clone()),
-            Json(add_body(serde_json::json!({
+            JsonOrEnvelope(add_body(serde_json::json!({
                 "name": "重复", "serverGBId": "34020000002000000009", "serverIp": "10.0.0.2"
             }))),
         )
@@ -2737,7 +2738,7 @@ mod platform_contract_tests {
         let state = app_state().await;
         let _ = platform_add(
             State(state.clone()),
-            Json(add_body(serde_json::json!({
+            JsonOrEnvelope(add_body(serde_json::json!({
                 "name": "p1", "serverGBId": "34020000002000000007",
                 "serverGBDomain": "3402000000", "serverIp": "10.0.0.7",
                 "expires": 900, "keepTimeout": 30
@@ -2799,7 +2800,7 @@ mod platform_contract_tests {
         let state = app_state().await;
         let _ = platform_add(
             State(state.clone()),
-            Json(add_body(serde_json::json!({
+            JsonOrEnvelope(add_body(serde_json::json!({
                 "name": "p2", "serverGBId": "34020000002000000006",
                 "serverIp": "10.0.0.6", "enable": true
             }))),
@@ -2852,7 +2853,9 @@ mod platform_contract_tests {
         assert_eq!(add.civil_code.as_deref(), Some("340200"));
         assert_eq!(add.business_group.as_deref(), Some("1"));
 
-        let _ = catalog_add(State(state.clone()), Json(add)).await.unwrap();
+        let _ = catalog_add(State(state.clone()), JsonOrEnvelope(add))
+            .await
+            .unwrap();
         let catalog_id: i64 = crate::dispatch!(&state.pool, |p| {
             sqlx::query_scalar::<_, i64>("SELECT id FROM gb_platform_catalog LIMIT 1").fetch_one(p)
         })
@@ -2864,7 +2867,7 @@ mod platform_contract_tests {
         }))
         .unwrap();
         assert_eq!(edit.parent_id, None);
-        let _ = catalog_edit(State(state.clone()), Json(edit))
+        let _ = catalog_edit(State(state.clone()), JsonOrEnvelope(edit))
             .await
             .unwrap();
 
@@ -2896,7 +2899,7 @@ mod platform_contract_tests {
             "serverIp": "127.0.0.1",
             "serverPort": 5060
         }));
-        let _ = platform_add(State(state.clone()), Json(body))
+        let _ = platform_add(State(state.clone()), JsonOrEnvelope(body))
             .await
             .unwrap();
         let created = platform_db::get_by_server_gb_id(&state.pool, "34020000002000000777")
@@ -2961,7 +2964,7 @@ mod affected_rows_guard_tests {
 
         let none = platform_channel_remove(
             State(state.clone()),
-            Json(body(vec!["34020000001320009999".into()])),
+            JsonOrEnvelope(body(vec!["34020000001320009999".into()])),
         )
         .await
         .unwrap();
@@ -2983,7 +2986,7 @@ mod affected_rows_guard_tests {
 
         let some = platform_channel_remove(
             State(state),
-            Json(body(vec!["34020000001320000077".into()])),
+            JsonOrEnvelope(body(vec!["34020000001320000077".into()])),
         )
         .await
         .unwrap();
@@ -3003,7 +3006,7 @@ mod affected_rows_guard_tests {
         let state = app_state().await;
         let _ = platform_add(
             State(state.clone()),
-            Json(add_body(serde_json::json!({
+            JsonOrEnvelope(add_body(serde_json::json!({
                 "name": "守护平台",
                 "serverGBId": "34020000002000000901",
                 "serverIp": "127.0.0.1",

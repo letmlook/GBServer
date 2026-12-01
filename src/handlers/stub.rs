@@ -24,6 +24,7 @@ use crate::db::{
 };
 use crate::dyn_where::{BindValue, DynWhere};
 use crate::error::{AppError, ErrorCode};
+use crate::extract::JsonOrEnvelope;
 use crate::response::ApiResult;
 use crate::AppState;
 use std::collections::HashSet;
@@ -615,7 +616,7 @@ pub async fn region_base_child_list(
 )]
 pub async fn region_update(
     State(state): State<AppState>,
-    Json(body): Json<region::RegionUpdate>,
+    JsonOrEnvelope(body): JsonOrEnvelope<region::RegionUpdate>,
 ) -> Result<Json<ApiResult<()>>, AppError> {
     let id = body
         .id
@@ -653,7 +654,7 @@ pub async fn region_update(
 )]
 pub async fn region_add(
     State(state): State<AppState>,
-    Json(body): Json<region::RegionAdd>,
+    JsonOrEnvelope(body): JsonOrEnvelope<region::RegionAdd>,
 ) -> Result<Json<ApiResult<()>>, AppError> {
     let device_id = body.device_id.as_deref().unwrap_or("").trim();
     let name = body.name.as_deref().unwrap_or("").trim();
@@ -897,7 +898,7 @@ pub async fn group_tree_list(
 )]
 pub async fn group_add(
     State(state): State<AppState>,
-    Json(body): Json<group::GroupAdd>,
+    JsonOrEnvelope(body): JsonOrEnvelope<group::GroupAdd>,
 ) -> Result<Json<ApiResult<()>>, AppError> {
     let device_id = body.device_id.as_deref().unwrap_or("").trim();
     let name = body.name.as_deref().unwrap_or("").trim();
@@ -949,7 +950,7 @@ pub async fn group_add(
 )]
 pub async fn group_update(
     State(state): State<AppState>,
-    Json(body): Json<group::GroupUpdate>,
+    JsonOrEnvelope(body): JsonOrEnvelope<group::GroupUpdate>,
 ) -> Result<Json<ApiResult<()>>, AppError> {
     let id = body
         .id
@@ -3176,7 +3177,7 @@ pub async fn cloud_record_collect_add(
 )]
 pub async fn cloud_record_collect_delete(
     State(state): State<AppState>,
-    Json(body): Json<CloudRecordCollectQuery>,
+    JsonOrEnvelope(body): JsonOrEnvelope<CloudRecordCollectQuery>,
 ) -> Result<Json<ApiResult<serde_json::Value>>, AppError> {
     let raw_id = body
         .id
@@ -3383,7 +3384,7 @@ pub async fn record_plan_get(
 )]
 pub async fn record_plan_add(
     State(state): State<AppState>,
-    Json(body): Json<record_plan::RecordPlanAdd>,
+    JsonOrEnvelope(body): JsonOrEnvelope<record_plan::RecordPlanAdd>,
 ) -> Result<Json<ApiResult<()>>, AppError> {
     let name = body
         .name
@@ -3426,7 +3427,7 @@ pub async fn record_plan_add(
 )]
 pub async fn record_plan_update(
     State(state): State<AppState>,
-    Json(body): Json<record_plan::RecordPlanUpdate>,
+    JsonOrEnvelope(body): JsonOrEnvelope<record_plan::RecordPlanUpdate>,
 ) -> Result<Json<ApiResult<()>>, AppError> {
     let id = body
         .id
@@ -3799,7 +3800,7 @@ async fn resolve_channel_id(
 )]
 pub async fn record_plan_link(
     State(state): State<AppState>,
-    Json(body): Json<RecordPlanLink>,
+    JsonOrEnvelope(body): JsonOrEnvelope<RecordPlanLink>,
 ) -> Result<Json<ApiResult<()>>, AppError> {
     // channelIds 为空直接报错
     if body.channel_ids.as_ref().is_some_and(|v| v.is_empty())
@@ -4204,9 +4205,12 @@ mod record_plan_handler_tests {
     #[tokio::test]
     async fn test_add_rejects_empty_plan_item_list() {
         let state = app_state().await;
-        let err = record_plan_add(State(state.clone()), Json(add_body(Some("p"), None)))
-            .await
-            .expect_err("空时段必须被拒绝");
+        let err = record_plan_add(
+            State(state.clone()),
+            JsonOrEnvelope(add_body(Some("p"), None)),
+        )
+        .await
+        .expect_err("空时段必须被拒绝");
         match err {
             AppError::Business(ErrorCode::Error400, msg) => {
                 assert!(msg.contains("不可为空"), "{msg}")
@@ -4216,7 +4220,7 @@ mod record_plan_handler_tests {
 
         let err = record_plan_add(
             State(state.clone()),
-            Json(add_body(Some("p"), Some(vec![]))),
+            JsonOrEnvelope(add_body(Some("p"), Some(vec![]))),
         )
         .await
         .expect_err("空数组同样必须被拒绝");
@@ -4234,7 +4238,7 @@ mod record_plan_handler_tests {
         let state = app_state().await;
         let err = record_plan_add(
             State(state.clone()),
-            Json(add_body(Some("p"), Some(vec![item(660, 600, 1)]))),
+            JsonOrEnvelope(add_body(Some("p"), Some(vec![item(660, 600, 1)]))),
         )
         .await
         .expect_err("start > stop 必须被拒绝");
@@ -4248,7 +4252,7 @@ mod record_plan_handler_tests {
         let ch = seed_channel(&state, "34020000001310000001").await;
         let _ = record_plan_add(
             State(state.clone()),
-            Json(add_body(
+            JsonOrEnvelope(add_body(
                 Some("机房"),
                 Some(vec![item(600, 660, 1), item(1200, 1260, 7)]),
             )),
@@ -4271,7 +4275,7 @@ mod record_plan_handler_tests {
         // 关联一个通道后 channelCount 应变成 1
         let _ = record_plan_link(
             State(state.clone()),
-            Json(RecordPlanLink {
+            JsonOrEnvelope(RecordPlanLink {
                 channel_id: None,
                 plan_id: Some(1),
                 channel_ids: Some(vec![serde_json::json!(ch)]),
@@ -4293,7 +4297,7 @@ mod record_plan_handler_tests {
         let state = app_state().await;
         let err = record_plan_update(
             State(state.clone()),
-            Json(RecordPlanUpdate {
+            JsonOrEnvelope(RecordPlanUpdate {
                 id: Some(999),
                 name: Some("x".into()),
                 snap: None,
@@ -4315,7 +4319,7 @@ mod record_plan_handler_tests {
         let state = app_state().await;
         let _ = record_plan_add(
             State(state.clone()),
-            Json(add_body(Some("待删"), Some(vec![item(0, 1439, 1)]))),
+            JsonOrEnvelope(add_body(Some("待删"), Some(vec![item(0, 1439, 1)]))),
         )
         .await
         .unwrap();
@@ -4359,7 +4363,7 @@ mod record_plan_handler_tests {
         let state = app_state().await;
         let _ = record_plan_add(
             State(state.clone()),
-            Json(add_body(Some("p"), Some(vec![item(0, 1439, 1)]))),
+            JsonOrEnvelope(add_body(Some("p"), Some(vec![item(0, 1439, 1)]))),
         )
         .await
         .unwrap();
@@ -4367,7 +4371,7 @@ mod record_plan_handler_tests {
 
         let _ = record_plan_link(
             State(state.clone()),
-            Json(RecordPlanLink {
+            JsonOrEnvelope(RecordPlanLink {
                 channel_id: None,
                 plan_id: Some(1),
                 channel_ids: Some(vec![serde_json::json!(ch)]),
@@ -4392,7 +4396,7 @@ mod record_plan_handler_tests {
         let state = app_state().await;
         let _ = record_plan_add(
             State(state.clone()),
-            Json(add_body(Some("p"), Some(vec![item(0, 1439, 1)]))),
+            JsonOrEnvelope(add_body(Some("p"), Some(vec![item(0, 1439, 1)]))),
         )
         .await
         .unwrap();
@@ -4400,7 +4404,7 @@ mod record_plan_handler_tests {
         // 不存在的通道 → 报错（不能静默成功）
         let err = record_plan_link(
             State(state.clone()),
-            Json(RecordPlanLink {
+            JsonOrEnvelope(RecordPlanLink {
                 channel_id: None,
                 plan_id: Some(1),
                 channel_ids: Some(vec![serde_json::json!(4242)]),
@@ -4418,7 +4422,7 @@ mod record_plan_handler_tests {
         // 不存在的计划 → 报错
         let err = record_plan_link(
             State(state.clone()),
-            Json(RecordPlanLink {
+            JsonOrEnvelope(RecordPlanLink {
                 channel_id: None,
                 plan_id: Some(999),
                 channel_ids: None,
@@ -4438,7 +4442,7 @@ mod record_plan_handler_tests {
         let state = app_state().await;
         let _ = record_plan_add(
             State(state.clone()),
-            Json(add_body(Some("p"), Some(vec![item(0, 1439, 1)]))),
+            JsonOrEnvelope(add_body(Some("p"), Some(vec![item(0, 1439, 1)]))),
         )
         .await
         .unwrap();
@@ -4458,7 +4462,7 @@ mod record_plan_handler_tests {
         // 关联后：未关联列表为空，已关联列表有 1 条
         let _ = record_plan_link(
             State(state.clone()),
-            Json(RecordPlanLink {
+            JsonOrEnvelope(RecordPlanLink {
                 channel_id: Some(ch),
                 plan_id: Some(1),
                 channel_ids: None,
@@ -4497,7 +4501,7 @@ mod record_plan_handler_tests {
         let state = app_state().await;
         let _ = record_plan_add(
             State(state.clone()),
-            Json(add_body(Some("p"), Some(vec![item(0, 1439, 1)]))),
+            JsonOrEnvelope(add_body(Some("p"), Some(vec![item(0, 1439, 1)]))),
         )
         .await
         .unwrap();
@@ -4506,7 +4510,7 @@ mod record_plan_handler_tests {
 
         let _ = record_plan_link(
             State(state.clone()),
-            Json(RecordPlanLink {
+            JsonOrEnvelope(RecordPlanLink {
                 channel_id: None,
                 plan_id: Some(1),
                 channel_ids: None,
@@ -4525,7 +4529,7 @@ mod record_plan_handler_tests {
 
         let _ = record_plan_link(
             State(state.clone()),
-            Json(RecordPlanLink {
+            JsonOrEnvelope(RecordPlanLink {
                 channel_id: None,
                 plan_id: Some(1),
                 channel_ids: None,
@@ -4548,20 +4552,20 @@ mod record_plan_handler_tests {
         let state = app_state().await;
         let _ = record_plan_add(
             State(state.clone()),
-            Json(add_body(Some("机房全天"), Some(vec![item(0, 1439, 1)]))),
+            JsonOrEnvelope(add_body(Some("机房全天"), Some(vec![item(0, 1439, 1)]))),
         )
         .await
         .unwrap();
         let _ = record_plan_add(
             State(state.clone()),
-            Json(add_body(Some("大厅夜间"), Some(vec![item(1320, 1439, 3)]))),
+            JsonOrEnvelope(add_body(Some("大厅夜间"), Some(vec![item(1320, 1439, 3)]))),
         )
         .await
         .unwrap();
         let ch = seed_channel(&state, "34020000001310000001").await;
         let _ = record_plan_link(
             State(state.clone()),
-            Json(RecordPlanLink {
+            JsonOrEnvelope(RecordPlanLink {
                 channel_id: Some(ch),
                 plan_id: Some(1),
                 channel_ids: None,
@@ -4830,7 +4834,7 @@ mod record_collect_tests {
             .to_string();
         let deleted = cloud_record_collect_delete(
             State(state.clone()),
-            Json(CloudRecordCollectQuery {
+            JsonOrEnvelope(CloudRecordCollectQuery {
                 id: Some(record_id),
                 ..Default::default()
             }),
@@ -4946,7 +4950,7 @@ mod region_group_contract_tests {
 
         let body: region::RegionUpdate =
             serde_json::from_value(serde_json::json!({"id": child_id, "name": "改名了"})).unwrap();
-        let _ = region_update(State(state.clone()), Json(body))
+        let _ = region_update(State(state.clone()), JsonOrEnvelope(body))
             .await
             .unwrap();
 
@@ -4960,7 +4964,7 @@ mod region_group_contract_tests {
         // 显式移到顶级：前端用 -1 哨兵
         let body: region::RegionUpdate =
             serde_json::from_value(serde_json::json!({"id": child_id, "parentId": -1})).unwrap();
-        let _ = region_update(State(state.clone()), Json(body))
+        let _ = region_update(State(state.clone()), JsonOrEnvelope(body))
             .await
             .unwrap();
         let child = region::get_by_id(&state.pool, child_id)
@@ -4979,7 +4983,7 @@ mod region_group_contract_tests {
             serde_json::json!({"id": child_id, "name": "改名了", "businessGroup": "9"}),
         )
         .unwrap();
-        let _ = group_update(State(state.clone()), Json(body))
+        let _ = group_update(State(state.clone()), JsonOrEnvelope(body))
             .await
             .unwrap();
 
@@ -5125,7 +5129,7 @@ mod region_group_contract_tests {
 #[cfg(test)]
 mod affected_rows_guard_tests {
     use super::*;
-    use axum::extract::{Json, State};
+    use axum::extract::State;
     use axum::response::IntoResponse;
 
     /// 按 id 删一个不存在的行政区分组必须回 404；按设备清空是批量语义，
@@ -5169,7 +5173,7 @@ mod affected_rows_guard_tests {
         let state = crate::test_support::app_state().await;
         let error = cloud_record_collect_delete(
             State(state),
-            Json(CloudRecordCollectQuery {
+            JsonOrEnvelope(CloudRecordCollectQuery {
                 id: Some("999999999".into()),
                 ..Default::default()
             }),
@@ -5200,7 +5204,7 @@ mod affected_rows_guard_tests {
             snap: None,
             plan_item_list: None,
         };
-        let err = record_plan_update(State(state), Json(body))
+        let err = record_plan_update(State(state), JsonOrEnvelope(body))
             .await
             .unwrap_err();
         assert!(

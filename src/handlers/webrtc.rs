@@ -2,6 +2,7 @@ use axum::{extract::State, Json};
 use serde::Deserialize;
 use utoipa::ToSchema;
 
+use crate::extract::JsonOrEnvelope;
 use crate::response::ApiResult;
 use crate::AppState;
 
@@ -41,7 +42,7 @@ pub struct WebRtcOfferRequest {
 )]
 pub async fn webrtc_play(
     State(state): State<AppState>,
-    Json(req): Json<WebRtcOfferRequest>,
+    JsonOrEnvelope(req): JsonOrEnvelope<WebRtcOfferRequest>,
 ) -> Json<ApiResult<serde_json::Value>> {
     let app = req.app.as_deref().unwrap_or("rtp");
     let stream = req

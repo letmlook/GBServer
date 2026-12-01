@@ -3,6 +3,7 @@ use futures_util::{stream, StreamExt};
 use serde::Deserialize;
 use utoipa::ToSchema;
 
+use crate::extract::JsonOrEnvelope;
 use crate::response::ApiResult;
 use crate::AppState;
 
@@ -167,7 +168,7 @@ async fn send_control(
 )]
 pub async fn batch_control(
     State(state): State<AppState>,
-    Json(req): Json<BatchControlRequest>,
+    JsonOrEnvelope(req): JsonOrEnvelope<BatchControlRequest>,
 ) -> Json<ApiResult<BatchControlResult>> {
     if req.wait_result && !matches!(req.command, BatchCommand::PtzStop | BatchCommand::Reboot) {
         return Json(ApiResult::error(

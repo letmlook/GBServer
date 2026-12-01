@@ -9,6 +9,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 
 use crate::error::{AppError, ErrorCode};
+use crate::extract::JsonOrEnvelope;
 use crate::response::ApiResult;
 use crate::AppState;
 
@@ -329,7 +330,7 @@ pub async fn talk_ack(
 )]
 pub async fn talk_bye(
     State(state): State<AppState>,
-    Json(body): Json<TalkAckQuery>,
+    JsonOrEnvelope(body): JsonOrEnvelope<TalkAckQuery>,
 ) -> Result<Json<ApiResult<()>>, AppError> {
     let device_id = body
         .device_id

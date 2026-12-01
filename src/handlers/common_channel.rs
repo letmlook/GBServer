@@ -11,6 +11,7 @@ use crate::db::{
     count_common_channels, delete_channel_by_id, list_common_channels_paged, DeviceChannel,
 };
 use crate::error::{AppError, ErrorCode};
+use crate::extract::JsonOrEnvelope;
 use crate::response::ApiResult;
 use crate::AppState;
 
@@ -453,7 +454,7 @@ pub struct ChannelUpdateBody {
 )]
 pub async fn channel_update(
     State(state): State<AppState>,
-    Json(body): Json<ChannelUpdateBody>,
+    JsonOrEnvelope(body): JsonOrEnvelope<ChannelUpdateBody>,
 ) -> Result<Json<ApiResult<()>>, AppError> {
     let id = body
         .id
@@ -509,7 +510,7 @@ pub struct ChannelResetBody {
 )]
 pub async fn channel_reset(
     State(state): State<AppState>,
-    Json(body): Json<ChannelResetBody>,
+    JsonOrEnvelope(body): JsonOrEnvelope<ChannelResetBody>,
 ) -> Result<Json<ApiResult<()>>, AppError> {
     let id = body
         .id
@@ -577,7 +578,7 @@ pub struct ChannelAddBody {
 )]
 pub async fn channel_add(
     State(state): State<AppState>,
-    Json(body): Json<ChannelAddBody>,
+    JsonOrEnvelope(body): JsonOrEnvelope<ChannelAddBody>,
 ) -> Result<Json<ApiResult<serde_json::Value>>, AppError> {
     let device_id = body.device_id.as_deref().unwrap_or("").trim();
     let channel_id = body.channel_id.as_deref().unwrap_or("").trim();
@@ -766,7 +767,7 @@ pub async fn unusual_parent_list(
 )]
 pub async fn clear_unusual_civilcode(
     State(state): State<AppState>,
-    Json(body): Json<ClearChannelBody>,
+    JsonOrEnvelope(body): JsonOrEnvelope<ClearChannelBody>,
 ) -> Result<Json<ApiResult<()>>, AppError> {
     let channel_ids = body.channel_ids.unwrap_or_default();
     for id in channel_ids {
@@ -791,7 +792,7 @@ pub async fn clear_unusual_civilcode(
 )]
 pub async fn clear_unusual_parent(
     State(state): State<AppState>,
-    Json(body): Json<ClearChannelBody>,
+    JsonOrEnvelope(body): JsonOrEnvelope<ClearChannelBody>,
 ) -> Result<Json<ApiResult<()>>, AppError> {
     let channel_ids = body.channel_ids.unwrap_or_default();
     for id in channel_ids {
@@ -882,7 +883,7 @@ pub struct ChannelRegionBody {
 )]
 pub async fn channel_region_add(
     State(state): State<AppState>,
-    Json(body): Json<ChannelRegionBody>,
+    JsonOrEnvelope(body): JsonOrEnvelope<ChannelRegionBody>,
 ) -> Result<Json<ApiResult<serde_json::Value>>, AppError> {
     let civil_code = body.civil_code.as_deref().unwrap_or("").trim();
     if civil_code.is_empty() {
@@ -923,7 +924,7 @@ pub struct ChannelRegionDeleteBody {
 )]
 pub async fn channel_region_delete(
     State(state): State<AppState>,
-    Json(body): Json<ChannelRegionDeleteBody>,
+    JsonOrEnvelope(body): JsonOrEnvelope<ChannelRegionDeleteBody>,
 ) -> Result<Json<ApiResult<serde_json::Value>>, AppError> {
     let channel_ids = body.channel_ids.unwrap_or_default();
     let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
@@ -962,7 +963,7 @@ pub struct DeviceRegionBody {
 )]
 pub async fn device_region_add(
     State(state): State<AppState>,
-    Json(body): Json<DeviceRegionBody>,
+    JsonOrEnvelope(body): JsonOrEnvelope<DeviceRegionBody>,
 ) -> Result<Json<ApiResult<serde_json::Value>>, AppError> {
     let civil_code = body.civil_code.as_deref().unwrap_or("").trim();
     if civil_code.is_empty() {
@@ -1005,7 +1006,7 @@ pub struct DeviceRegionDeleteBody {
 )]
 pub async fn device_region_delete(
     State(state): State<AppState>,
-    Json(body): Json<DeviceRegionDeleteBody>,
+    JsonOrEnvelope(body): JsonOrEnvelope<DeviceRegionDeleteBody>,
 ) -> Result<Json<ApiResult<serde_json::Value>>, AppError> {
     let device_ids = body.device_ids.unwrap_or_default();
     let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
@@ -1044,7 +1045,7 @@ pub struct ChannelGroupBody {
 )]
 pub async fn channel_group_add(
     State(state): State<AppState>,
-    Json(body): Json<ChannelGroupBody>,
+    JsonOrEnvelope(body): JsonOrEnvelope<ChannelGroupBody>,
 ) -> Result<Json<ApiResult<serde_json::Value>>, AppError> {
     let parent_id = body.parent_id.unwrap_or(0);
     let business_group = body.business_group.as_deref().unwrap_or("0");
@@ -1084,7 +1085,7 @@ pub struct ChannelGroupDeleteBody {
 )]
 pub async fn channel_group_delete(
     State(state): State<AppState>,
-    Json(body): Json<ChannelGroupDeleteBody>,
+    JsonOrEnvelope(body): JsonOrEnvelope<ChannelGroupDeleteBody>,
 ) -> Result<Json<ApiResult<serde_json::Value>>, AppError> {
     let channel_ids = body.channel_ids.unwrap_or_default();
     let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
@@ -1123,7 +1124,7 @@ pub struct DeviceGroupBody {
 )]
 pub async fn device_group_add(
     State(state): State<AppState>,
-    Json(body): Json<DeviceGroupBody>,
+    JsonOrEnvelope(body): JsonOrEnvelope<DeviceGroupBody>,
 ) -> Result<Json<ApiResult<serde_json::Value>>, AppError> {
     let parent_id = body.parent_id.unwrap_or(0);
     let business_group = body.business_group.as_deref().unwrap_or("0");
@@ -1169,7 +1170,7 @@ pub struct DeviceGroupDeleteBody {
 )]
 pub async fn device_group_delete(
     State(state): State<AppState>,
-    Json(body): Json<DeviceGroupDeleteBody>,
+    JsonOrEnvelope(body): JsonOrEnvelope<DeviceGroupDeleteBody>,
 ) -> Result<Json<ApiResult<serde_json::Value>>, AppError> {
     let device_ids = body.device_ids.unwrap_or_default();
     let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
@@ -1427,7 +1428,7 @@ pub struct MapLevelBody {
 )]
 pub async fn map_save_level(
     State(state): State<AppState>,
-    Json(body): Json<MapLevelBody>,
+    JsonOrEnvelope(body): JsonOrEnvelope<MapLevelBody>,
 ) -> Result<Json<ApiResult<()>>, AppError> {
     let level = body.level.unwrap_or(0);
     let channels = body.channels.unwrap_or_default();
@@ -1750,7 +1751,7 @@ pub struct MapThinDrawBody {
 )]
 pub async fn map_thin_draw(
     State(state): State<AppState>,
-    Json(body): Json<MapThinDrawBody>,
+    JsonOrEnvelope(body): JsonOrEnvelope<MapThinDrawBody>,
 ) -> Result<Json<ApiResult<serde_json::Value>>, AppError> {
     let channel_id = body.id.unwrap_or(0);
     if channel_id <= 0 {
@@ -3860,7 +3861,7 @@ mod channel_crud_contract_tests {
         }))
         .expect("camelCase 必须能反序列化");
 
-        let _ = channel_add(State(state.clone()), Json(body))
+        let _ = channel_add(State(state.clone()), JsonOrEnvelope(body))
             .await
             .expect("新增应成功");
 
@@ -3908,7 +3909,9 @@ mod channel_crud_contract_tests {
             "address": "1 号楼"
         }))
         .unwrap();
-        let _ = channel_add(State(state.clone()), Json(add)).await.unwrap();
+        let _ = channel_add(State(state.clone()), JsonOrEnvelope(add))
+            .await
+            .unwrap();
 
         let upd: ChannelUpdateBody = serde_json::from_value(serde_json::json!({
             "id": 1,
@@ -3916,7 +3919,7 @@ mod channel_crud_contract_tests {
             "channelType": 4
         }))
         .unwrap();
-        let _ = channel_update(State(state.clone()), Json(upd))
+        let _ = channel_update(State(state.clone()), JsonOrEnvelope(upd))
             .await
             .expect("更新应成功");
 
@@ -4427,7 +4430,7 @@ mod batch_relation_tests {
         let ids = seed(&state.pool, false).await;
         let response = channel_region_add(
             State(state.clone()),
-            Json(ChannelRegionBody {
+            JsonOrEnvelope(ChannelRegionBody {
                 civil_code: Some("110101".into()),
                 channel_ids: Some(ids),
             }),
@@ -4444,7 +4447,7 @@ mod batch_relation_tests {
         seed(&state.pool, false).await;
         let response = channel_region_add(
             State(state),
-            Json(ChannelRegionBody {
+            JsonOrEnvelope(ChannelRegionBody {
                 civil_code: Some("110101".into()),
                 channel_ids: Some(vec![999_999_001, 999_999_002]),
             }),
@@ -4465,7 +4468,7 @@ mod batch_relation_tests {
         ids.push(999_999_009);
         let response = channel_region_delete(
             State(state.clone()),
-            Json(ChannelRegionDeleteBody {
+            JsonOrEnvelope(ChannelRegionDeleteBody {
                 channel_ids: Some(ids),
             }),
         )
@@ -4488,7 +4491,7 @@ mod batch_relation_tests {
         let ids = seed(&state.pool, false).await;
         let response = channel_group_add(
             State(state.clone()),
-            Json(ChannelGroupBody {
+            JsonOrEnvelope(ChannelGroupBody {
                 parent_id: Some(1),
                 business_group: Some("B".into()),
                 channel_ids: Some(vec![ids[0], ids[1], 999_999_003]),
@@ -4526,7 +4529,7 @@ mod batch_relation_tests {
         ids.push(999_999_009);
         let response = channel_group_delete(
             State(state.clone()),
-            Json(ChannelGroupDeleteBody {
+            JsonOrEnvelope(ChannelGroupDeleteBody {
                 channel_ids: Some(ids),
             }),
         )

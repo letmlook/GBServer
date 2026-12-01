@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::db;
 use crate::error::AppError;
+use crate::extract::JsonOrEnvelope;
 use crate::handlers::common_channel::{ChannelIdQuery, ChannelUpdateBody};
 use crate::handlers::stub::CloudRecordCollectQuery;
 use crate::response::ApiResult;
@@ -253,7 +254,7 @@ pub async fn camera_update(
         stream_identification: q.stream_identification,
         channel_type: q.channel_type,
     };
-    crate::handlers::common_channel::channel_update(State(state), Json(body)).await
+    crate::handlers::common_channel::channel_update(State(state), JsonOrEnvelope(body)).await
 }
 
 /// SY 更新通道的查询参数。

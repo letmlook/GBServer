@@ -8,6 +8,7 @@ use axum::{
 };
 use serde::Deserialize;
 
+use crate::extract::JsonOrEnvelope;
 use crate::response::ApiResult;
 use crate::zlm::OpenRtpServerRequest;
 use crate::AppState;
@@ -37,7 +38,7 @@ pub struct OpenRtpQuery {
 )]
 pub async fn rtp_receive_open(
     State(state): State<AppState>,
-    Json(q): Json<OpenRtpQuery>,
+    JsonOrEnvelope(q): JsonOrEnvelope<OpenRtpQuery>,
 ) -> Json<ApiResult<serde_json::Value>> {
     let Some(zlm) = state.zlm_clients.values().next() else {
         return Json(ApiResult::error("no ZLM available"));
@@ -123,7 +124,7 @@ pub struct SendRtpBody {
 )]
 pub async fn rtp_send_start(
     State(state): State<AppState>,
-    Json(b): Json<SendRtpBody>,
+    JsonOrEnvelope(b): JsonOrEnvelope<SendRtpBody>,
 ) -> Json<ApiResult<serde_json::Value>> {
     let Some(zlm) = state.zlm_clients.values().next() else {
         return Json(ApiResult::error("no ZLM available"));
@@ -266,9 +267,9 @@ pub async fn rtp_send_stop(
 )]
 pub async fn ps_receive_open(
     State(state): State<AppState>,
-    Json(q): Json<OpenRtpQuery>,
+    JsonOrEnvelope(q): JsonOrEnvelope<OpenRtpQuery>,
 ) -> Json<ApiResult<serde_json::Value>> {
-    rtp_receive_open(State(state), Json(q)).await
+    rtp_receive_open(State(state), JsonOrEnvelope(q)).await
 }
 
 /// POST /api/ps/receive/close/:stream_id
@@ -309,9 +310,9 @@ pub async fn ps_receive_close(
 )]
 pub async fn ps_send_start(
     State(state): State<AppState>,
-    Json(b): Json<SendRtpBody>,
+    JsonOrEnvelope(b): JsonOrEnvelope<SendRtpBody>,
 ) -> Json<ApiResult<serde_json::Value>> {
-    rtp_send_start(State(state), Json(b)).await
+    rtp_send_start(State(state), JsonOrEnvelope(b)).await
 }
 
 /// POST /api/ps/send/stop/:stream_id

@@ -4,6 +4,7 @@ use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::cors::{Any, CorsLayer};
 
 use crate::auth::auth_middleware;
+use crate::extract::JsonOrEnvelope;
 use crate::middleware::audit_middleware;
 use crate::rpc::{RpcRequest, RpcResponse};
 use crate::zlm::hook_routes as zlm_hook_routes;
@@ -30,7 +31,7 @@ use crate::AppState;
 pub async fn rpc_endpoint(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
-    Json(req): Json<RpcRequest>,
+    JsonOrEnvelope(req): JsonOrEnvelope<RpcRequest>,
 ) -> Result<Json<RpcResponse>, (axum::http::StatusCode, Json<RpcResponse>)> {
     if let Some(expected) = state.config.rpc.secret.as_deref().filter(|s| !s.is_empty()) {
         let provided = headers
@@ -474,6 +475,72 @@ mod tests {
                 assert_eq!(status, 404, "{method} {prefix}: {body:?}");
                 assert_eq!(body["code"], 404, "{method} {prefix}: {body:?}");
             }
+        }
+    }
+
+    /// 平台端点的请求体解析失败也回契约信封（此前是 axum 的裸文本 400/415/422）：
+    /// 调用方（前端、脚本、按 OpenAPI 生成的客户端）只需认 `{code,msg,data}` 一种形状。
+    #[tokio::test]
+    async fn platform_endpoints_answer_a_malformed_json_body_with_the_envelope() {
+        let state = app_state().await;
+        let jwt = crate::auth::JwtKeys::new(state.config.jwt.secret.as_bytes());
+        let token = jwt.create_token("admin", 60).unwrap();
+        let base = spawn(state).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let cases: [(Option<&str>, &str, u16, &str); 4] = [
+            // JSON 语法错误
+            (
+                Some("application/json"),
+                "{\"name\":",
+                400,
+                "Failed to parse",
+            ),
+            // 字段类型不符
+            (
+                Some("application/json"),
+                "{\"name\": 1}",
+                422,
+                "invalid type",
+            ),
+            // 缺必填字段
+            (Some("application/json"), "{}", 422, "missing field"),
+            // 没带 Content-Type
+            (None, "{}", 415, "Content-Type"),
+        ];
+        for (content_type, body, status, expected_msg) in cases {
+            let mut request = client
+                .post(format!("{base}/api/role/add"))
+                .header("access-token", &token)
+                .body(body.to_string());
+            if let Some(content_type) = content_type {
+                request = request.header("content-type", content_type);
+            }
+            let response = request.send().await.unwrap();
+            let got_status = response.status().as_u16();
+            let content_type = response
+                .headers()
+                .get("content-type")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let text = response.text().await.unwrap();
+            assert_eq!(got_status, status, "{body}: {text}");
+            assert!(
+                content_type.starts_with("application/json"),
+                "{body}: content-type {content_type}: {text}"
+            );
+            let envelope: serde_json::Value = serde_json::from_str(&text)
+                .unwrap_or_else(|error| panic!("{body} is not JSON ({error}): {text}"));
+            assert_eq!(envelope["code"], status, "{body}: {text}");
+            assert!(
+                envelope["msg"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains(expected_msg),
+                "{body}: {text}"
+            );
+            assert!(envelope["data"].is_null(), "{body}: {text}");
         }
     }
 

@@ -11,6 +11,7 @@ use utoipa::{IntoParams, ToSchema};
 
 use crate::db::{stream_proxy, stream_push, StreamProxy, StreamPush};
 use crate::error::{AppError, ErrorCode};
+use crate::extract::JsonOrEnvelope;
 use crate::response::ApiResult;
 use crate::zlm::OpenRtpServerRequest;
 
@@ -156,7 +157,7 @@ pub struct PushAddBody {
 )]
 pub async fn push_add(
     State(state): State<AppState>,
-    Json(body): Json<PushAddBody>,
+    JsonOrEnvelope(body): JsonOrEnvelope<PushAddBody>,
 ) -> Result<Json<ApiResult<serde_json::Value>>, AppError> {
     let app = body.app.unwrap_or_else(|| "push".to_string());
     let stream = body.stream.unwrap_or_default();
@@ -215,7 +216,7 @@ pub struct PushUpdateBody {
 )]
 pub async fn push_update(
     State(state): State<AppState>,
-    Json(body): Json<PushUpdateBody>,
+    JsonOrEnvelope(body): JsonOrEnvelope<PushUpdateBody>,
 ) -> Result<Json<ApiResult<serde_json::Value>>, AppError> {
     let id = body.id.unwrap_or(0);
     if id <= 0 {
@@ -458,7 +459,7 @@ pub struct PushBatchRemoveBody {
 )]
 pub async fn push_batch_remove(
     State(state): State<AppState>,
-    Json(body): Json<PushBatchRemoveBody>,
+    JsonOrEnvelope(body): JsonOrEnvelope<PushBatchRemoveBody>,
 ) -> Result<Json<ApiResult<serde_json::Value>>, AppError> {
     let ids = body.ids.unwrap_or_default();
     let mut removed = 0;
@@ -516,7 +517,7 @@ pub async fn push_batch_remove(
 #[allow(unused_variables)]
 pub async fn push_save_to_gb(
     State(state): State<AppState>,
-    Json(body): Json<serde_json::Value>,
+    JsonOrEnvelope(body): JsonOrEnvelope<serde_json::Value>,
 ) -> Result<Json<ApiResult<serde_json::Value>>, AppError> {
     let id = body.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
     let device_id = body.get("deviceId").and_then(|v| v.as_str()).unwrap_or("");
@@ -569,7 +570,7 @@ pub async fn push_save_to_gb(
 #[allow(unused_variables)]
 pub async fn push_remove_form_gb(
     State(state): State<AppState>,
-    Json(body): Json<serde_json::Value>,
+    JsonOrEnvelope(body): JsonOrEnvelope<serde_json::Value>,
 ) -> Result<Json<ApiResult<serde_json::Value>>, AppError> {
     let id = body.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
 
@@ -855,7 +856,7 @@ async fn proxy_row_json(
 )]
 pub async fn proxy_add(
     State(state): State<AppState>,
-    Json(body): Json<ProxyBody>,
+    JsonOrEnvelope(body): JsonOrEnvelope<ProxyBody>,
 ) -> Result<Json<ApiResult<serde_json::Value>>, AppError> {
     let (app, stream, name) = match normalize_proxy_body(&body) {
         Ok(v) => v,
@@ -896,7 +897,7 @@ pub async fn proxy_add(
 )]
 pub async fn proxy_save(
     State(state): State<AppState>,
-    Json(body): Json<ProxyBody>,
+    JsonOrEnvelope(body): JsonOrEnvelope<ProxyBody>,
 ) -> Result<Json<ApiResult<serde_json::Value>>, AppError> {
     let (app, stream, name) = match normalize_proxy_body(&body) {
         Ok(v) => v,
@@ -946,7 +947,7 @@ pub async fn proxy_save(
 )]
 pub async fn proxy_update(
     State(state): State<AppState>,
-    Json(body): Json<ProxyBody>,
+    JsonOrEnvelope(body): JsonOrEnvelope<ProxyBody>,
 ) -> Result<Json<ApiResult<serde_json::Value>>, AppError> {
     let id = body.id.unwrap_or(0);
     if id <= 0 {
@@ -1744,7 +1745,7 @@ mod proxy_tests {
         let state = app_state().await;
         let resp = proxy_add(
             State(state.clone()),
-            Json(body(serde_json::json!({
+            JsonOrEnvelope(body(serde_json::json!({
                 "name": "代理一", "type": "ffmpeg", "app": "live", "stream": "cam1",
                 "srcUrl": "rtsp://10.0.0.1/live", "enable": true, "enableAudio": true,
                 "enableMp4": true, "rtspType": "1", "timeout": 20,
@@ -1789,7 +1790,7 @@ mod proxy_tests {
         let state = app_state().await;
         let resp = proxy_add(
             State(state.clone()),
-            Json(body(serde_json::json!({
+            JsonOrEnvelope(body(serde_json::json!({
                 "name": "legacy", "app": "proxy", "stream": "legacy1",
                 "url": "rtmp://a/b", "enabled": false
             }))),
@@ -1809,7 +1810,7 @@ mod proxy_tests {
         let state = app_state().await;
         let ok = proxy_add(
             State(state.clone()),
-            Json(body(serde_json::json!({
+            JsonOrEnvelope(body(serde_json::json!({
                 "app": "live", "stream": "dup", "srcUrl": "rtsp://a"
             }))),
         )
@@ -1819,7 +1820,7 @@ mod proxy_tests {
 
         let dup = proxy_add(
             State(state.clone()),
-            Json(body(serde_json::json!({
+            JsonOrEnvelope(body(serde_json::json!({
                 "app": "live", "stream": "dup", "srcUrl": "rtsp://b"
             }))),
         )
@@ -1830,7 +1831,7 @@ mod proxy_tests {
 
         let missing = proxy_add(
             State(state.clone()),
-            Json(body(serde_json::json!({ "app": "live", "stream": "x" }))),
+            JsonOrEnvelope(body(serde_json::json!({ "app": "live", "stream": "x" }))),
         )
         .await
         .unwrap();
@@ -1850,7 +1851,7 @@ mod proxy_tests {
         let state = app_state().await;
         let added = proxy_add(
             State(state.clone()),
-            Json(body(serde_json::json!({
+            JsonOrEnvelope(body(serde_json::json!({
                 "app": "live", "stream": "u1", "srcUrl": "rtsp://old", "enable": false
             }))),
         )
@@ -1860,7 +1861,7 @@ mod proxy_tests {
 
         let resp = proxy_update(
             State(state.clone()),
-            Json(body(serde_json::json!({
+            JsonOrEnvelope(body(serde_json::json!({
                 "id": id, "srcUrl": "rtsp://new", "enable": true, "name": "改名"
             }))),
         )
@@ -1886,7 +1887,7 @@ mod proxy_tests {
         let state = app_state().await;
         let err = proxy_update(
             State(state.clone()),
-            Json(body(serde_json::json!({ "id": 12345, "name": "x" }))),
+            JsonOrEnvelope(body(serde_json::json!({ "id": 12345, "name": "x" }))),
         )
         .await
         .expect_err("不存在的 id");
@@ -1894,7 +1895,7 @@ mod proxy_tests {
 
         let empty = proxy_update(
             State(state.clone()),
-            Json(body(serde_json::json!({ "id": 1, "stream": "  " }))),
+            JsonOrEnvelope(body(serde_json::json!({ "id": 1, "stream": "  " }))),
         )
         .await
         .unwrap();
@@ -1908,7 +1909,7 @@ mod proxy_tests {
         for (src, name) in [("rtsp://v1", "v1"), ("rtsp://v2", "v2")] {
             let resp = proxy_save(
                 State(state.clone()),
-                Json(body(serde_json::json!({
+                JsonOrEnvelope(body(serde_json::json!({
                     "app": "live", "stream": "sv", "srcUrl": src, "name": name
                 }))),
             )
@@ -1934,7 +1935,7 @@ mod proxy_tests {
         ] {
             let _ = proxy_add(
                 State(state.clone()),
-                Json(body(serde_json::json!({
+                JsonOrEnvelope(body(serde_json::json!({
                     "app": "live", "stream": stream, "srcUrl": src, "name": name
                 }))),
             )
@@ -2033,7 +2034,7 @@ mod proxy_tests {
         let state = app_state().await;
         let added = proxy_add(
             State(state.clone()),
-            Json(body(serde_json::json!({
+            JsonOrEnvelope(body(serde_json::json!({
                 "app": "live", "stream": "one1", "srcUrl": "rtsp://real/1", "name": "真名"
             }))),
         )
@@ -2090,7 +2091,7 @@ mod proxy_tests {
         for stream in ["d1", "d2"] {
             let _ = proxy_add(
                 State(state.clone()),
-                Json(body(serde_json::json!({
+                JsonOrEnvelope(body(serde_json::json!({
                     "app": "live", "stream": stream, "srcUrl": "rtsp://x"
                 }))),
             )
@@ -2177,7 +2178,7 @@ mod proxy_tests {
         let state = app_state().await;
         let added = proxy_add(
             State(state.clone()),
-            Json(body(serde_json::json!({
+            JsonOrEnvelope(body(serde_json::json!({
                 "app": "live", "stream": "z1", "srcUrl": "rtsp://z"
             }))),
         )
@@ -2256,7 +2257,7 @@ mod proxy_tests {
 mod affected_rows_guard_tests {
     use super::*;
     use crate::test_support::app_state;
-    use axum::extract::{Json, State};
+    use axum::extract::State;
 
     fn body(v: serde_json::Value) -> ProxyBody {
         serde_json::from_value(v).expect("ProxyBody 反序列化")
@@ -2307,9 +2308,12 @@ mod affected_rows_guard_tests {
         let id = seed(&state.pool, "guard-1").await;
         block_updates(&state.pool).await;
 
-        let err = proxy_update(State(state), Json(body(serde_json::json!({ "id": id }))))
-            .await
-            .unwrap_err();
+        let err = proxy_update(
+            State(state),
+            JsonOrEnvelope(body(serde_json::json!({ "id": id }))),
+        )
+        .await
+        .unwrap_err();
         assert!(
             matches!(err, AppError::Business(_, _)),
             "影响 0 行被当成了成功"
@@ -2325,7 +2329,7 @@ mod affected_rows_guard_tests {
 
         let err = proxy_save(
             State(state),
-            Json(body(serde_json::json!({
+            JsonOrEnvelope(body(serde_json::json!({
                 "app": "lb",
                 "stream": "guard-2",
                 "srcUrl": "rtsp://cam/2",

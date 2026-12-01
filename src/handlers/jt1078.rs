@@ -12,6 +12,7 @@ use sqlx::Row;
 
 use crate::db::jt1078 as jt_db;
 use crate::error::{AppError, ErrorCode};
+use crate::extract::JsonOrEnvelope;
 use crate::response::ApiResult;
 use crate::AppState;
 
@@ -603,7 +604,7 @@ pub async fn terminal_query(
 )]
 pub async fn terminal_add(
     State(state): State<AppState>,
-    Json(body): Json<TerminalAddBody>,
+    JsonOrEnvelope(body): JsonOrEnvelope<TerminalAddBody>,
 ) -> Result<Json<ApiResult<()>>, AppError> {
     // 规范化号码：管理员可能带前导 0 手填（"013912345678"），而设备注册
     // 上报的号码解出来不带前导 0（"13912345678"）—— 不统一就是同一个终端
@@ -661,7 +662,7 @@ pub async fn terminal_add(
 )]
 pub async fn terminal_update(
     State(state): State<AppState>,
-    Json(body): Json<TerminalUpdateBody>,
+    JsonOrEnvelope(body): JsonOrEnvelope<TerminalUpdateBody>,
 ) -> Result<Json<ApiResult<()>>, AppError> {
     // 规范化号码：管理员可能带前导 0 手填（"013912345678"），而设备注册
     // 上报的号码解出来不带前导 0（"13912345678"）—— 不统一就是同一个终端
@@ -872,7 +873,7 @@ pub async fn channel_list(
 )]
 pub async fn channel_update(
     State(state): State<AppState>,
-    Json(body): Json<ChannelUpdateBody>,
+    JsonOrEnvelope(body): JsonOrEnvelope<ChannelUpdateBody>,
 ) -> Json<serde_json::Value> {
     let id = body.id.unwrap_or(0);
     tracing::info!("JT1078 channel update: id={}", id);
@@ -909,7 +910,7 @@ pub async fn channel_update(
 )]
 pub async fn channel_add(
     State(state): State<AppState>,
-    Json(body): Json<ChannelAddBody>,
+    JsonOrEnvelope(body): JsonOrEnvelope<ChannelAddBody>,
 ) -> Json<serde_json::Value> {
     let device_id = body.device_id.clone().unwrap_or_default();
     let channel_id = body.channel_id.unwrap_or(0);
@@ -1862,7 +1863,7 @@ pub async fn config_get(
 )]
 pub async fn config_set(
     State(state): State<AppState>,
-    Json(body): Json<ConfigBody>,
+    JsonOrEnvelope(body): JsonOrEnvelope<ConfigBody>,
 ) -> Json<serde_json::Value> {
     let phone = body.phone_number.clone().unwrap_or_default();
     let apn = body.apn.clone().unwrap_or_default();
@@ -2194,7 +2195,7 @@ pub async fn position_info(
 )]
 pub async fn text_msg(
     State(state): State<AppState>,
-    Json(body): Json<TextMsgBody>,
+    JsonOrEnvelope(body): JsonOrEnvelope<TextMsgBody>,
 ) -> Json<serde_json::Value> {
     let phone = body.phone_number.clone().unwrap_or_default();
     let message = body.message.clone().unwrap_or_default();
@@ -2376,7 +2377,7 @@ pub async fn factory_reset(
 )]
 pub async fn reset(
     State(state): State<AppState>,
-    Json(body): Json<ResetBody>,
+    JsonOrEnvelope(body): JsonOrEnvelope<ResetBody>,
 ) -> Json<serde_json::Value> {
     let phone = body.phone_number.clone().unwrap_or_default();
 
@@ -2415,7 +2416,7 @@ pub async fn reset(
 )]
 pub async fn connection(
     State(state): State<AppState>,
-    Json(body): Json<ConnectionBody>,
+    JsonOrEnvelope(body): JsonOrEnvelope<ConnectionBody>,
 ) -> Json<serde_json::Value> {
     let phone = body.phone_number.clone().unwrap_or_default();
     let ip = body.ip.clone().unwrap_or_default();
@@ -2564,7 +2565,7 @@ pub async fn media_attribute(
 )]
 pub async fn media_list(
     State(state): State<AppState>,
-    Json(body): Json<serde_json::Value>,
+    JsonOrEnvelope(body): JsonOrEnvelope<serde_json::Value>,
 ) -> Json<serde_json::Value> {
     let phone = body
         .get("phoneNumber")
@@ -2701,7 +2702,7 @@ pub async fn media_list(
 )]
 pub async fn set_phone_book(
     State(state): State<AppState>,
-    Json(body): Json<serde_json::Value>,
+    JsonOrEnvelope(body): JsonOrEnvelope<serde_json::Value>,
 ) -> Json<serde_json::Value> {
     let phone = body
         .get("phoneNumber")
@@ -2762,7 +2763,7 @@ pub async fn set_phone_book(
 )]
 pub async fn shooting(
     State(state): State<AppState>,
-    Json(body): Json<serde_json::Value>,
+    JsonOrEnvelope(body): JsonOrEnvelope<serde_json::Value>,
 ) -> Json<serde_json::Value> {
     let phone = body
         .get("phoneNumber")
@@ -3166,7 +3167,7 @@ mod terminal_write_tests {
             "cityId": "110100"
         }))
         .expect("前端形状（数字颜色 + 字符串行政区划码）必须能反序列化");
-        let _ = terminal_add(State(state.clone()), Json(add))
+        let _ = terminal_add(State(state.clone()), JsonOrEnvelope(add))
             .await
             .expect("新增应成功");
 
@@ -3202,7 +3203,7 @@ mod terminal_write_tests {
             "plateNo": "B54321"
         }))
         .unwrap();
-        let _ = terminal_update(State(state.clone()), Json(upd))
+        let _ = terminal_update(State(state.clone()), JsonOrEnvelope(upd))
             .await
             .expect("更新应成功");
         let t = jt_db::get_terminal_by_phone(&state.pool, "13912345678")
@@ -3226,7 +3227,7 @@ mod terminal_write_tests {
             "cityId": "   "
         }))
         .unwrap();
-        let _ = terminal_add(State(state.clone()), Json(add))
+        let _ = terminal_add(State(state.clone()), JsonOrEnvelope(add))
             .await
             .expect("新增应成功");
         let t = jt_db::get_terminal_by_phone(&state.pool, "13912345000")
@@ -3246,7 +3247,9 @@ mod terminal_write_tests {
             "phoneNumber": "13900000001"
         }))
         .unwrap();
-        let _ = terminal_add(State(state.clone()), Json(add)).await.unwrap();
+        let _ = terminal_add(State(state.clone()), JsonOrEnvelope(add))
+            .await
+            .unwrap();
 
         let err = terminal_delete(
             State(state.clone()),
@@ -3289,7 +3292,9 @@ mod terminal_write_tests {
             "phoneNumber": "13900000007"
         }))
         .unwrap();
-        let _ = terminal_add(State(state.clone()), Json(add)).await.unwrap();
+        let _ = terminal_add(State(state.clone()), JsonOrEnvelope(add))
+            .await
+            .unwrap();
         let t = jt_db::get_terminal_by_phone(&state.pool, "13900000007")
             .await
             .unwrap()
@@ -3301,7 +3306,7 @@ mod terminal_write_tests {
             "channelName": "ch-1"
         }))
         .unwrap();
-        let _ = channel_add(State(state.clone()), Json(ch)).await;
+        let _ = channel_add(State(state.clone()), JsonOrEnvelope(ch)).await;
         assert_eq!(
             jt_db::count_channels_by_terminal(&state.pool, t.id)
                 .await
@@ -3334,7 +3339,7 @@ mod terminal_write_tests {
 #[cfg(test)]
 mod terminal_dedupe_tests {
     use super::*;
-    use axum::extract::{Json, State};
+    use axum::extract::State;
 
     fn body(phone: &str) -> TerminalAddBody {
         serde_json::from_value(serde_json::json!({
@@ -3347,11 +3352,11 @@ mod terminal_dedupe_tests {
     #[tokio::test]
     async fn adding_the_same_phone_number_twice_is_refused() {
         let state = crate::test_support::app_state().await;
-        let _ = terminal_add(State(state.clone()), Json(body("13912345678")))
+        let _ = terminal_add(State(state.clone()), JsonOrEnvelope(body("13912345678")))
             .await
             .unwrap();
 
-        let second = terminal_add(State(state.clone()), Json(body("13912345678")))
+        let second = terminal_add(State(state.clone()), JsonOrEnvelope(body("13912345678")))
             .await
             .unwrap_err();
         assert!(
@@ -3373,10 +3378,10 @@ mod terminal_dedupe_tests {
     #[tokio::test]
     async fn a_leading_zero_variant_is_also_refused() {
         let state = crate::test_support::app_state().await;
-        let _ = terminal_add(State(state.clone()), Json(body("13912345678")))
+        let _ = terminal_add(State(state.clone()), JsonOrEnvelope(body("13912345678")))
             .await
             .unwrap();
-        let second = terminal_add(State(state.clone()), Json(body("013912345678")))
+        let second = terminal_add(State(state.clone()), JsonOrEnvelope(body("013912345678")))
             .await
             .unwrap_err();
         assert!(second.to_string().contains("已存在"), "{second}");

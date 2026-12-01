@@ -69,8 +69,10 @@ impl AppError {
 ///
 /// 用法：`router.layer(middleware::from_fn(envelope_rejection_errors))`。
 ///
-/// 只挂在第三方对接面上：平台自己的端点调用方是本仓库的前端（axios 对非 2xx
-/// 有统一处理），全量迁移属于独立改动（见 `docs/OPEN_ISSUES.md` 的 B20 记录）。
+/// 只挂在第三方对接面上：它还要兜住 `Query` / `Path` 的拒绝。平台端点的**请求体**
+/// 由 `crate::extract::JsonOrEnvelope<T>` 提取器自己回信封（2026-12-01 起 60 处
+/// `Json<T>` 已全部换掉），`Query` / `Path` 的拒绝在平台端点上仍是裸文本 —— 调用方是
+/// 本仓库的前端（axios 对非 2xx 有统一处理）。
 pub async fn envelope_rejection_errors(
     req: axum::extract::Request,
     next: axum::middleware::Next,
@@ -95,7 +97,12 @@ pub async fn envelope_rejection_errors(
     let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
         .await
         .unwrap_or_default();
-    let raw = String::from_utf8_lossy(&body);
+    rejection_envelope(status, &String::from_utf8_lossy(&body))
+}
+
+/// 把提取器拒绝的裸文本整理成契约信封：HTTP 状态码不变，`code` 就是状态码，
+/// `msg` 保留提取器的说明（截到 200 字），空正文给出通用提示。
+pub(crate) fn rejection_envelope(status: StatusCode, raw: &str) -> axum::response::Response {
     let msg: String = raw.trim().chars().take(200).collect::<String>();
     let msg = if msg.is_empty() {
         "请求参数格式不正确".to_string()

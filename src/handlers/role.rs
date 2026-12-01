@@ -14,6 +14,7 @@ use utoipa::{IntoParams, ToSchema};
 
 use crate::db;
 use crate::error::{AppError, ErrorCode};
+use crate::extract::JsonOrEnvelope;
 use crate::handlers::authz;
 use crate::response::ApiResult;
 use crate::AppState;
@@ -38,7 +39,7 @@ use crate::AppState;
 pub async fn role_add(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(body): Json<RoleAddBody>,
+    JsonOrEnvelope(body): JsonOrEnvelope<RoleAddBody>,
 ) -> Result<Json<ApiResult<serde_json::Value>>, AppError> {
     authz::require_admin(&state, &headers).await?;
 

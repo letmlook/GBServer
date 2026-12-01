@@ -32,6 +32,7 @@ use serde::Deserialize;
 
 use crate::db::jt1078 as jt_db;
 use crate::error::{AppError, ErrorCode};
+use crate::extract::JsonOrEnvelope;
 use crate::response::ApiResult;
 use crate::AppState;
 
@@ -118,7 +119,7 @@ fn get_json_or_str(b: &serde_json::Value, keys: &[&str]) -> serde_json::Value {
 )]
 pub async fn area_circle_add(
     State(state): State<AppState>,
-    Json(b): Json<serde_json::Value>,
+    JsonOrEnvelope(b): JsonOrEnvelope<serde_json::Value>,
 ) -> Json<ApiResult<serde_json::Value>> {
     let phone = get_str(&b, &["phoneNumber", "phone", "deviceId"]);
     let label = b.get("label").and_then(|v| v.as_str());
@@ -154,7 +155,7 @@ pub async fn area_circle_add(
 )]
 pub async fn area_circle_edit(
     State(state): State<AppState>,
-    Json(b): Json<serde_json::Value>,
+    JsonOrEnvelope(b): JsonOrEnvelope<serde_json::Value>,
 ) -> Json<ApiResult<serde_json::Value>> {
     let id = b.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
     let label = b.get("label").and_then(|v| v.as_str());
@@ -256,10 +257,10 @@ pub async fn area_circle_query(
 )]
 pub async fn area_circle_update(
     State(state): State<AppState>,
-    Json(b): Json<serde_json::Value>,
+    JsonOrEnvelope(b): JsonOrEnvelope<serde_json::Value>,
 ) -> Json<ApiResult<serde_json::Value>> {
     // 与 edit 同义（区分 edit/update 是历史命名差异）
-    area_circle_edit(State(state), Json(b)).await
+    area_circle_edit(State(state), JsonOrEnvelope(b)).await
 }
 
 // ============================================================================
@@ -282,7 +283,7 @@ pub async fn area_circle_update(
 )]
 pub async fn area_polygon_set(
     State(state): State<AppState>,
-    Json(b): Json<serde_json::Value>,
+    JsonOrEnvelope(b): JsonOrEnvelope<serde_json::Value>,
 ) -> Json<ApiResult<serde_json::Value>> {
     let phone = get_str(&b, &["phoneNumber", "phone", "deviceId"]);
     let label = b.get("label").and_then(|v| v.as_str());
@@ -387,7 +388,7 @@ pub async fn area_polygon_query(
 )]
 pub async fn area_rectangle_add(
     State(state): State<AppState>,
-    Json(b): Json<serde_json::Value>,
+    JsonOrEnvelope(b): JsonOrEnvelope<serde_json::Value>,
 ) -> Json<ApiResult<serde_json::Value>> {
     let phone = get_str(&b, &["phoneNumber", "phone", "deviceId"]);
     let label = b.get("label").and_then(|v| v.as_str());
@@ -427,7 +428,7 @@ pub async fn area_rectangle_add(
 )]
 pub async fn area_rectangle_edit(
     State(state): State<AppState>,
-    Json(b): Json<serde_json::Value>,
+    JsonOrEnvelope(b): JsonOrEnvelope<serde_json::Value>,
 ) -> Json<ApiResult<serde_json::Value>> {
     let id = b.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
     let label = b.get("label").and_then(|v| v.as_str());
@@ -537,10 +538,10 @@ pub async fn area_rectangle_query(
 )]
 pub async fn area_rectangle_update(
     State(state): State<AppState>,
-    Json(b): Json<serde_json::Value>,
+    JsonOrEnvelope(b): JsonOrEnvelope<serde_json::Value>,
 ) -> Json<ApiResult<serde_json::Value>> {
     // 与 edit 同义
-    area_rectangle_edit(State(state), Json(b)).await
+    area_rectangle_edit(State(state), JsonOrEnvelope(b)).await
 }
 
 // ============================================================================
@@ -563,7 +564,7 @@ pub async fn area_rectangle_update(
 )]
 pub async fn route_set(
     State(state): State<AppState>,
-    Json(b): Json<serde_json::Value>,
+    JsonOrEnvelope(b): JsonOrEnvelope<serde_json::Value>,
 ) -> Json<ApiResult<serde_json::Value>> {
     let phone = get_str(&b, &["phoneNumber", "phone", "deviceId"]);
     let label = b.get("label").and_then(|v| v.as_str());
@@ -972,7 +973,7 @@ pub async fn temp_position_tracking(
 )]
 pub async fn confirmation_alarm(
     State(state): State<AppState>,
-    Json(b): Json<serde_json::Value>,
+    JsonOrEnvelope(b): JsonOrEnvelope<serde_json::Value>,
 ) -> Json<ApiResult<serde_json::Value>> {
     let phone = b
         .get("phone")
