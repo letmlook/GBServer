@@ -253,9 +253,12 @@ def a_late_cancel_changes_nothing(device, zlm, secret, channel):
     device.send("bye", device.bye(call_id, channel, tag))
     wait_until("the listener to be released by the BYE",
                lambda: stream not in listeners(zlm, secret) or None, 10)
-    assert any(code == 200 and cseq == "2 BYE" for code, cseq, _ in device.responses(call_id)), \
-        device.responses(call_id)
-    print("BYE afterwards: 200 OK and the listener is closed", flush=True)
+    # 平台先关 ZLM 的收流端口、再回 200 OK（`handle_bye` 的顺序）：端口没了不等于
+    # 200 已经到了模拟器手里，所以这里要等，不能紧接着断言。
+    answered = wait_until("the platform to answer the BYE",
+                          lambda: next(((code, cseq) for code, cseq, _ in device.responses(call_id)
+                                        if cseq == "2 BYE" and code == 200), None), 10)
+    print(f"BYE afterwards: {answered[0]} OK and the listener is closed", flush=True)
 
 
 def a_cancel_naming_the_platforms_own_dialog(device, base, token, zlm, secret, channel, bye_path):
