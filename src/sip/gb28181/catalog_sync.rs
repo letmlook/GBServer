@@ -433,31 +433,7 @@ impl CatalogSyncManager {
 
         // 追加分页数据
         let done = session.add_packet(xml);
-
-        if done {
-            tracing::info!(
-                "Catalog sync complete: device={} items={}/{} packets={}",
-                device_id,
-                session.received_items,
-                session.total_num,
-                session.received_num
-            );
-            // 解析通道列表并更新 DB
-            match self.flush_to_db(&session).await {
-                Ok(count) => {
-                    tracing::info!(
-                        "Catalog channels upserted: device={} count={}",
-                        device_id,
-                        count
-                    );
-                }
-                Err(e) => {
-                    tracing::error!("Catalog DB upsert failed: device={} err={}", device_id, e);
-                    session.set_failed(e.clone());
-                    return Err(e);
-                }
-            }
-        } else {
+        if !done {
             tracing::debug!(
                 "Catalog sync progress: device={} items={}/{} packets={}",
                 device_id,
@@ -465,6 +441,41 @@ impl CatalogSyncManager {
                 session.total_num,
                 session.received_num
             );
+            return Ok(false);
+        }
+        tracing::info!(
+            "Catalog sync complete: device={} items={}/{} packets={}",
+            device_id,
+            session.received_items,
+            session.total_num,
+            session.received_num
+        );
+        // 写库期间**不持会话表的写锁**。DashMap 的分片锁是阻塞的：拿着它 await
+        // 数据库时，同一分片上的任何读写（同一设备的另一个目录应答、9 秒后的超时
+        // 收尾、同步状态查询）都会把各自的工作线程整个卡住，直到写库结束；连接池
+        // 一紧张就是整片线程一起停住（2026-12-02 的一次全量端到端里后端就这样整体
+        // 没了响应，见 OPEN_ISSUES B68）。这里克隆一份快照，先放锁再写库。
+        let snapshot = session.clone();
+        drop(session);
+        match self.flush_to_db(&snapshot).await {
+            Ok(count) => {
+                tracing::info!(
+                    "Catalog channels upserted: device={} count={}",
+                    device_id,
+                    count
+                );
+            }
+            Err(e) => {
+                tracing::error!("Catalog DB upsert failed: device={} err={}", device_id, e);
+                // 放锁期间这一轮可能已经被新一轮查询替换：只给**同一轮**（同 SN）
+                // 的会话标失败。
+                if let Some(mut current) = self.sessions.get_mut(&key) {
+                    if current.sn == snapshot.sn {
+                        current.set_failed(e.clone());
+                    }
+                }
+                return Err(e);
+            }
         }
 
         Ok(done)
@@ -776,5 +787,108 @@ mod tests {
         s.set_failed("Network error".to_string());
         assert_eq!(s.state, SyncState::Failed);
         assert_eq!(s.error.as_deref(), Some("Network error"));
+    }
+
+    fn one_channel_page(sn: u32) -> String {
+        format!(
+            r#"<Response><CmdType>Catalog</CmdType><SN>{sn}</SN><DeviceID>dev</DeviceID><SumNum>1</SumNum><DeviceList Num="1"><Item><DeviceID>ch-1</DeviceID><Name>c1</Name></Item></DeviceList></Response>"#
+        )
+    }
+
+    /// 写库期间不能拿着会话表的写锁 await。DashMap 的分片锁是阻塞的：同一分片上的读
+    /// （同一设备的另一个目录应答、超时收尾、同步状态查询）会把工作线程整个卡住，
+    /// 直到写库结束。这里把唯一的数据库连接占住，让写库等在取连接上，同时从另一个
+    /// 任务读会话——必须马上读到，而不是等写库结束。
+    ///
+    /// 读会话不能放在测试线程上做：旧实现里这一步会连测试线程一起卡住，
+    /// 所以读放在另一个任务里，用超时来判定。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_session_stays_readable_while_the_flush_waits_for_a_connection() {
+        let pool = crate::test_support::sqlite_pool_with_schema().await;
+        let crate::db::Pool::Sqlite(sqlite) = &pool else {
+            panic!("the test pool is SQLite");
+        };
+        let held = sqlite.acquire().await.expect("the only connection");
+
+        let manager = std::sync::Arc::new(CatalogSyncManager::new(pool));
+        manager.start_sync("dev", 5);
+        let flushing = {
+            let manager = manager.clone();
+            tokio::spawn(async move { manager.handle_packet("dev", &one_channel_page(5)).await })
+        };
+        // 写库走到「取连接」之前没有任何让出点：给它一点时间确实等在那里
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!flushing.is_finished(), "前提：写库在等连接");
+
+        let reader = {
+            let manager = manager.clone();
+            tokio::spawn(async move { manager.get_session("dev") })
+        };
+        let read = tokio::time::timeout(std::time::Duration::from_secs(2), reader).await;
+        let session = read
+            .expect("读会话被写库卡住了：写库拿着会话表的锁在等数据库连接")
+            .expect("the reader task panics");
+        assert_eq!(session.map(|s| s.sn), Some(5));
+        assert!(!flushing.is_finished(), "此刻写库仍在等连接");
+
+        drop(held);
+        assert!(flushing.await.unwrap().unwrap());
+        assert!(matches!(
+            manager.get_session("dev").map(|s| s.state),
+            Some(SyncState::Done)
+        ));
+    }
+
+    /// 放锁写库期间，这一轮可能已经被新一轮查询替换：写库失败只给**同一轮**
+    /// （同 SN）的会话标失败；没有新一轮时照常标。
+    #[tokio::test]
+    async fn a_failed_flush_marks_only_its_own_round() {
+        let pool = crate::test_support::sqlite_pool_with_schema().await;
+        let crate::db::Pool::Sqlite(sqlite) = &pool else {
+            panic!("the test pool is SQLite");
+        };
+        let mut held = sqlite.acquire().await.expect("the only connection");
+        // 让写库必然失败：通道表不在了
+        sqlx::query("DROP TABLE gb_device_channel")
+            .execute(&mut *held)
+            .await
+            .unwrap();
+
+        let manager = std::sync::Arc::new(CatalogSyncManager::new(pool));
+        manager.start_sync("dev", 5);
+        let flushing = {
+            let manager = manager.clone();
+            tokio::spawn(async move { manager.handle_packet("dev", &one_channel_page(5)).await })
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !manager
+            .get_session("dev")
+            .is_some_and(|s| s.state == SyncState::Done)
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the flush never started"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        // 旧的一轮还在写库，新一轮已经开始
+        manager.start_sync("dev", 6);
+        drop(held);
+        assert!(flushing.await.unwrap().is_err(), "通道表没了，写库必须失败");
+        let current = manager
+            .get_session("dev")
+            .expect("the new round keeps its session");
+        assert_eq!((current.sn, current.state), (6, SyncState::Waiting));
+
+        // 没有新一轮时，失败的那一轮照常标失败
+        manager.start_sync("dev", 7);
+        assert!(manager
+            .handle_packet("dev", &one_channel_page(7))
+            .await
+            .is_err());
+        let current = manager
+            .get_session("dev")
+            .expect("the failed round keeps its session");
+        assert_eq!((current.sn, current.state), (7, SyncState::Failed));
     }
 }
