@@ -4,7 +4,8 @@ Agent instructions for working on this GB28181 video platform server (Rust backe
 
 > 📌 **代码冻结状态：已解除（2026-09-19）。** 当日曾短暂冻结，同日经用户要求解除以修复
 > 用户管理模块的安全与数据一致性缺陷（commit `bfa65f8`）。可正常提交修复。
-> 当前未完成事项见 `docs/OPEN_ISSUES.md`，已实现能力与设计决策见 `docs/STATUS.md`。
+> 后续待做清单（阶段七至十一，逐项现状 / 要做什么 / 验收）见 `docs/ROADMAP_2.0.md` 顶部；
+> 条目状态见 `docs/OPEN_ISSUES.md`，已实现能力与设计决策见 `docs/STATUS.md`。
 >
 > **权限约定（重要）**：管理员判定统一走 `src/handlers/authz.rs` —— `authority == "0"`
 > 为管理员，内置角色 `id = 1` 兜底。**新增任何管理类端点都必须调用
@@ -528,7 +529,8 @@ extending this one response.
 
 - **`CLAUDE.md`** — build commands, architecture overview, cross-cutting
   conventions (sibling of this file, slightly different focus).
-- **`docs/`** — 当前状态（`STATUS.md`）、未完成事项（`OPEN_ISSUES.md`）、部署指南
+- **`docs/`** — 当前状态（`STATUS.md`）、后续待做清单（`ROADMAP_2.0.md`）、
+  遗留问题台账（`OPEN_ISSUES.md`）、部署指南
   （`DEPLOYMENT_GUIDE.md`）、多方言 SQL 注意事项（`DB_DIALECT_NOTES.md`）。
   敏感改动前值得先扫一遍。
 - **`src/handlers/server.rs::system_info`** — the response shape for

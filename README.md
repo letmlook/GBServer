@@ -16,10 +16,10 @@ Rust 全异步后端（Axum + SQLx + Tokio），前端 Vue 3 + Element Plus + Vi
 ## 📌 当前状态（2026-12-02）
 
 - **可正常开发与提交**。2.0 的收尾工作按阶段推进：阶段一至六已完成并推送到 `origin` 的
-  `v2.0` 分支；剩下的工作按阶段列在 [`docs/OPEN_ISSUES.md`](docs/OPEN_ISSUES.md)
-  顶部：JT1078 按标准补齐、
-  平台能力（录像保留策略、内置 TLS、手工端口落库）、有接口没界面的功能、国标与 JT808 的新增
-  标准命令、多节点归属。真机验收与 x99 部署仍待进行。
+  `v2.0` 分支；剩下的工作（阶段七至十一：JT1078 按标准补齐、平台能力、有接口没界面的功能、
+  国标与 JT808 的新增标准命令、多节点归属）逐项列在
+  [`docs/ROADMAP_2.0.md`](docs/ROADMAP_2.0.md) 顶部的「后续待做清单」里。真机验收与 x99
+  部署仍待进行。
 - **真实国标设备**：2026-09-19 接入过第一台（EasyGBD，TCP），核验了主链路：401 摘要注册与
   续期、Keepalive、目录同步、注册后自动 DeviceInfo 落库、实时点播 + FLV 实拉成功
   （H264 1080×1920 + G.711A）。此后每一轮改动都只经 SIP 模拟器与真实 ZLMediaKit 验证，
@@ -28,7 +28,7 @@ Rust 全异步后端（Axum + SQLx + Tokio），前端 Vue 3 + Element Plus + Vi
   35 个 handler 模块 · **435 条带 OpenAPI 注解的 `/api/...` 路径** ·
   `cargo test --no-fail-fast --locked` **1367 通过 / 0 失败 / 37 忽略**（忽略的是单独跑的
   真实库用例）· 前端 20 个业务视图 · 29 个 Playwright spec。
-- **已实现什么 / 为什么这么设计** → [`docs/STATUS.md`](docs/STATUS.md)；**还没做什么** → [`docs/OPEN_ISSUES.md`](docs/OPEN_ISSUES.md)。
+- **已实现什么 / 为什么这么设计** → [`docs/STATUS.md`](docs/STATUS.md)；**还没做什么** → [`docs/ROADMAP_2.0.md`](docs/ROADMAP_2.0.md) 的后续待做清单，各条目的状态 → [`docs/OPEN_ISSUES.md`](docs/OPEN_ISSUES.md)。
 
 ---
 
@@ -57,7 +57,7 @@ Rust 全异步后端（Axum + SQLx + Tokio），前端 Vue 3 + Element Plus + Vi
 ```
 前端 Vue 3 SPA (web/dist, 由后端 static_dir 提供)
         │ HTTP / WS
-Axum 路由 router.rs ── /api/* 鉴权中间件 · /metrics · /health
+Axum 路由 router.rs ── /api/* 鉴权中间件 · /metrics · /api/health
         │
  handlers/ ──► db/ ──► SQLx（SQLite 默认 / PostgreSQL / MySQL，cargo feature 切换）
         ├──► sip/      GB28181 SIP 栈（core 解析 · transport UDP/TCP · gb28181 应用层）
@@ -206,7 +206,8 @@ cd e2e && npm install && npx playwright install chromium && npx playwright test 
 | 文档 | 用途 |
 |------|------|
 | [docs/STATUS.md](docs/STATUS.md) | **当前状态**：规模基线、能力矩阵、关键设计决策、真机核验与证据 |
-| [docs/OPEN_ISSUES.md](docs/OPEN_ISSUES.md) | **未完成 / 未验证事项**（唯一待办表） |
+| [docs/ROADMAP_2.0.md](docs/ROADMAP_2.0.md) | **后续待做清单**（阶段七至十一，逐项现状 / 要做什么 / 验收）与 2.0 迭代路线 |
+| [docs/OPEN_ISSUES.md](docs/OPEN_ISSUES.md) | **遗留问题台账**：各条目的状态、证据与决定记录 |
 | [docs/DEPLOYMENT_GUIDE.md](docs/DEPLOYMENT_GUIDE.md) | 构建、运行、部署分级、配置、监控、灾备、升级、FAQ（唯一对外部署文档） |
 | [docs/DB_DIALECT_NOTES.md](docs/DB_DIALECT_NOTES.md) | 写多方言 SQL（SQLite / MySQL / PostgreSQL）的注意事项 |
 | [docs/STUB_COMPAT_PLAN.md](docs/STUB_COMPAT_PLAN.md) | `stub.rs` / `device_stub.rs` 的真实定位与清退评估 |

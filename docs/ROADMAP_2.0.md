@@ -1,5 +1,139 @@
 # GBServer 2.0.0 迭代路线图
 
+## 2026-12-02 后续待做清单（阶段七至十一）
+
+阶段一至六已完成并推送（`v2.0` 至 `921633e`）。本节是**后续待做事项的唯一清单**：
+每个阶段一张表，写明现状（代码位置以 `921633e` 为准）、要做什么、怎么算完成；
+[`OPEN_ISSUES.md`](OPEN_ISSUES.md) 只维护条目的状态与证据。与下方各节冲突时以本节为准。
+
+执行规则不变：每个阶段做完停下汇报、等确认再进下一个；对设备可见的改动只经模拟器
+验证时如实写成「未真机验收」；标「需用户决定」的事项先问再做。
+
+标记：**设备**＝对设备/终端可见的协议改动；**真机**＝只有真实设备能验收；
+**决定**＝需用户决定；**契约**＝改变对外接口的行为。
+
+### 阶段七：JT1078 按标准补齐
+
+代码注释里 JT/T 808-2013 与 2019 的编号混用；下表的「标准」按 2019 版消息表
+（`0x8103` 设置终端参数、`0x8104` 查询终端参数、`0x8105` 终端控制、`0x8106` 查询指定终端参数、
+`0x8107` 查询终端属性；应答 `0x0104` 查询终端参数应答、`0x0107` 查询终端属性应答）。
+
+| 编号 | 事项 | 现状（代码位置） | 要做什么 | 验收 | 标记 |
+|---|---|---|---|---|---|
+| 7.1 | 查询终端属性与应答解析 | 查询终端属性发的是 `0x8106`（标准里是 `0x8107`）：`src/jt1078/manager.rs:589`、`:1275`、`src/jt1078/command.rs:358`。应答 `0x0107` 被当「查询参数应答」解析，`0x0104` 落到 `Unknown`：`src/jt1078/session.rs:379`。`send_query_params_and_wait` 丢弃等待、恒返回空列表，且没有调用方：`src/jt1078/manager.rs:1245`。于是 `GET /api/jt1078/config/get`、`attribute`、`media/attribute` 不读终端应答，回库字段加写死的默认值：`src/handlers/jt1078.rs:1795`、`:1899`、`:2493`。 | 改发 `0x8107`；补 `0x0104` / `0x0107` 两个解析分支并接回等待方；三个接口返回终端真实数据，拿不到时明确回「未知」。设置终端参数 `0x8103`、查询终端参数 `0x8104`、终端控制 `0x8105` 的编号与标准一致，不用改。 | 报文单测；模拟器按标准应答后三个接口回终端数据；`cargo test --test jt1078_e2e_test` | 设备 真机 |
+| 7.2 | `0x9101` / `0x9201` 不带服务器地址 | 实时视频请求正文只有通道号、指令、码流类型；回放请求没有服务器 IP 与端口：`src/jt1078/command.rs:136`、`:149`，`src/jt1078/manager.rs:1125`、`:1208`。标准正文含服务器 IP、TCP/UDP 端口、数据类型、码流类型。 | 从配置取媒体服务器地址与端口写进正文（多节点时用选中的 ZLM）。 | 报文单测逐字段断言；模拟器解析出地址 | 设备 真机 |
+| 7.3 | 文本信息正文 | `0x8300` 正文在标志位后多写 5 个零字节，标志位只有「紧急」一位可设：`src/jt1078/command.rs:314`；请求体只有手机号与正文：`src/handlers/jt1078.rs:2183`。 | 按「标志 + 文本类型 + 文本」重排正文；标志位开放 TTS、显示等位的设置。 | 报文单测对照标准示例 | 设备 真机 |
+| 7.4 | 驾驶员信息是拼出来的 | `GET /api/jt1078/driver-information` 丢弃终端应答，拿车牌号当姓名、终端号当从业资格证号，或写死「驾驶员」「123456789012345678」：`src/handlers/jt1078.rs:2266`；`0x0702` 没有实现。 | 解析并存储 `0x0702`，接口回真实数据。 | 模拟器上报后接口回上报值 | 设备 |
+| 7.5 | 拍照/多媒体上传没有接收方 | `media_upload_one` 回一个不存在的地址 `/api/jt1078/media/upload/{id}`：`src/handlers/jt1078.rs:2904`；终端上传的 `0x0801` 只取首帧，`MediaItem` 被丢弃：`src/jt1078/session.rs:350`、`src/jt1078/manager.rs:798`。 | 文件落盘加下载路由；`0x0801` 分片合并、`0x0802` 应答。 | 模拟器上传一张图片后可下载 | 设备 真机 |
+| 7.6 | 媒体端口不是 JT/T 1078 | `jt1078.tcp_port` / `udp_port`（默认 60000）上的监听用自定义分帧（"Mode A"），不是 1078 的 RTP 头；非 808 字节转给 `feed_bytes`，数据帧只打 debug 日志：`src/jt1078/frame.rs:3`、`src/jt1078/session.rs:120`、`src/jt1078/server.rs:376`。已知偏差列在 `src/jt1078/mod.rs:10`。 | 二选一：实现标准 1078 收流并转推 ZLM；或关掉这个监听、统一走 ZLM 自带的 JT1078 端口。 | 选定后由模拟终端推流、浏览器可播 | 决定 |
+| 7.7 | 围栏与 PTZ 的下发路径 | 模块里围栏只有 `0x8600` 一个字面量，且它的构造函数没有调用方：`src/jt1078/command.rs:572`；PTZ 用 `0x9301`（标准消息表里没有找到这一条）：`src/jt1078/manager.rs:1120`。 | 核对区域与路线接口（`src/handlers/jt1078_extra.rs:109`–`620`）现在是否只落库；按标准补设置/删除区域与路线的下发；PTZ 编号对照标准原文与终端厂商定义。 | 报文单测；模拟器收到并回执 | 设备 决定 |
+| 7.8 | 位置上报的附加信息 | `0x0200` 只解析 28 字节基本块，附加信息项（里程、油量、IO 状态、报警附加信息等）不解析：`src/jt1078/session.rs:314`。 | 解析附加信息项并入库、展示。 | 带附加信息的样本报文单测 | 设备 |
+| 7.9 | 没有调用方的代码 | `build_platform_rsa`（`0x8A00`）、`build_set_circular_area`（`0x8600`）、`build_driving_record_upload`（`0x8700`）、`build_query_terminal_properties`（`0x8107`）：`src/jt1078/command.rs:562`–`600`；`parse_attribute_report` 只被测试引用：`src/jt1078/response_parser.rs:178`。 | 补上调用方，或删除。 | `cargo test` 无死代码警告 | — |
+| 7.10 | 目标版本 | 同一条指令在 2013 与 2019 两版里编号不同（围栏、位置跟踪等）。 | 用户确认终端遵循的版本，写进 `src/jt1078/mod.rs`，此后「按标准」都以它为准。 | — | 决定 |
+| 7.11 | 真机验收 | 台账 D2：`0x0802` 的 2011/2019 变体、`0x8100` 鉴权码、`0x8201` 字段、与真实终端对讲。 | 有终端后做。 | D2 关闭 | 真机 |
+
+### 阶段八：平台能力
+
+| 编号 | 事项 | 现状（代码位置） | 要做什么 | 验收 | 标记 |
+|---|---|---|---|---|---|
+| 8.1 | 云端录像没有保留策略 | 清理任务只覆盖审计日志、系统日志、定时截图：`src/lib.rs:687`–`749`。`db::cloud_record::delete_before_time` 没有调用方：`src/db/cloud_record.rs:588`；通道目录里的 `record_save_days` 只存库和回显：`src/db/device.rs:106`。没有录像占用统计，只有宿主 `df`。 | 按保留天数/磁盘水位清理录像文件（经 ZLM `deleteRecordDirectory`）与 `gb_cloud_record` 行，ZIP 与 `.cloud-record-cache` 一并清；提供录像占用统计。默认关闭。 | 单测（只删过期）；三方言；重启后继续 | 决定（默认值） |
+| 8.2 | 没有内置 TLS，也没有 HTTPS 部署说明 | `src/lib.rs:1408` 明文监听；`Cargo.toml:69` 只有 reqwest 的 rustls；部署指南没有反向代理一节。 | 二选一：内置 TLS（证书配置与重载）；或只写反向代理指南（WebSocket、`/zlm` 代理、SIP 不走 TLS）。 | 前端、WS、Swagger 经 HTTPS 可用 | 决定 |
+| 8.3 | 手工收流端口不落库（B51） | `POST /api/rtp/receive/open`（`src/handlers/rtp_control.rs:39`）允许任意流名、不落任何记录；重启对账（`src/zlm/cleanup_queue.rs:373`）只认回放与下载的流名。 | 落库并禁止与直播流同名，之后把直播端口纳入对账；或保持现状只写文档。 | 重启后对账不再误关手工端口 | 决定 契约 |
+| 8.4 | `[map]` 配置段是死配置 | `config/application.toml:232`–`242` 的 5 个键在 `MapConfig`（`src/config.rs:586`）里不存在，结构体里的 5 个字段没有任何代码读；`GET /api/server/map/config` 恒回 `[]`：`src/handlers/server.rs:1431`。 | 接上（瓦片代理、中心点、缩放），或删掉配置段与端点。 | 配置改了界面上看得到 | 决定 契约 |
+| 8.5 | 回成功但不做事的接口 | `GET /api/server/media_server/record/check` 不探测端口：`src/handlers/server.rs:1701`；`GET /api/system/online-users` 用 WS 连接数拼出 `ws-user-{i}`：`src/handlers/system.rs:125`；`POST /api/talk/ack` 只打日志：`src/handlers/talk.rs:287`；`cloud/record/task/add`、`list` 写进 `gb_cloud_record_task` 的行没有工作进程消费：`src/handlers/stub.rs:2319`–`2435`；`cloud/record/seek`、`speed` 不调 ZLM/SIP：`src/handlers/stub.rs:2245`–`2302`；通用通道列表的 `hasRecordPlan`、`civilCode`、`parentDeviceId`、`plan_id`、`has_link` 被忽略：`src/handlers/stub.rs:237`；设备离线时 `firmware` 恒为 null：`src/handlers/device_stub.rs:802`；`device_sync` 的 `totalPackets` 恒为 null：`src/handlers/device_stub.rs:409`。 | 逐个补齐，或在 OpenAPI 里标明占位。 | 每个：有行为测试或文档标明 | 决定 |
+| 8.6 | 只回显、不生效的配置 | `cluster.enabled` 只在 `src/lib.rs:1114` 被拷贝；`sip.username`、`sip.charset`、`zlm.stream_timeout`、`zlm.hook_enabled` 只被序列化进配置接口：`src/handlers/server.rs:1006`、`:1030`。 | 接上或删掉。 | 配置项要么生效、要么不存在 | 决定 契约 |
+| 8.7 | `StateStore` 里的阻塞锁 | `block_in_place`：`src/state_store.rs:19`、`:24`、`:33`、`:578`、`:732`、`:740`、`:1062`、`:1088`。B68 修掉了目录同步那一处，这里还有同样的「阻塞锁跨 await」风险。 | 改成 `try_lock` 加后台任务，或异步锁。 | 单测；全量 Playwright 无挂起 | — |
+| 8.8 | 非 Linux 平台的系统负载 | `read_load_average()` 在 macOS/Windows 返回 `None`：`src/handlers/server.rs:410`，控制台「系统负载」面板走兜底。 | 确认部署目标后决定是否补。 | — | 决定 |
+
+### 阶段九：有接口没界面的功能
+
+来源：后端 439 条带 OpenAPI 注解的端点与 `web/src` 里全部路径字面量逐条比对，249 条没有任何
+前端文件引用；逐条看过之后，下表是真缺口。其余按设计只供程序调用，不列为缺口：健康检查
+`/api/health`、`/api/ready`、`/metrics`、诊断 `/api/test/*`、ZLM hook 与 `/zlm/{id}/*` 代理、
+`/api/ws`、`/api/rpc`、SY 定制 `/api/sy/*`、对讲第二族 `talk/invite|ack|bye|status`、兼容族的
+回放/对讲/广播 11 条与查询 12 条、`server/config|version|stream/all|shutdown`、`user/all`、
+`convertStop`；收流端口 13 条见 8.3。
+
+| 编号 | 事项 | 现状（代码位置） | 要做什么 | 验收 | 标记 |
+|---|---|---|---|---|---|
+| 9.1 | 角色增删 | `POST /api/role/add`、`DELETE /api/role/delete`：`src/handlers/role.rs:23`、`:82`；前端只用了 `/api/role/all`（`web/src/api/user.ts`）。 | 角色页加新增与删除，仍走后端的 `authz::require_admin`。 | Playwright：管理员可增删、普通用户被拒 | — |
+| 9.2 | 级联目录与通道分配 | `/api/platform/channel/` 下的 `list`、`push`、`add`、`device/add`、`device/remove`、`remove`、`custom/update`：`src/handlers/platform.rs:443`–`1996`；`catalog/add`、`catalog/edit`、`info/{id}`：`:2107`–`2273`。`web/src/api/platform.ts` 的 `getPlatformOne`、`getPlatformServerConfig`、`addPlatformCatalog`、`editPlatformCatalog` 已定义但没有视图调用。 | 平台页加通道分配与目录维护。 | 模拟上级平台完成通道推送 | — |
+| 9.3 | 通道加入业务分组/行政区划 | `/api/common/channel/region/*`、`group/*` 的 `add`、`delete`、`device/add`、`device/delete` 共 8 条：`src/handlers/common_channel.rs:870`–`1158`。 | 通道列表加「加入分组/行政区划」。 | Playwright 覆盖 | — |
+| 9.4 | JT1078 终端指令 | 47 条：`src/handlers/jt1078.rs:513`–`2904`、`src/handlers/jt1078_extra.rs:143`–`1310`（点播、回放、云台、雨刷、补光灯、终端参数、文本、电话回拨、终端控制、拍录、对讲、临时定位、报警确认、围栏）。`web/src/api/jtDevice.ts` 只有终端与通道增删改查、区域、路线。 | JT1078 页补指令面板，视频接到现有播放器。先做阶段七。 | Playwright 覆盖；播放经模拟终端 | 依赖 7 |
+| 9.5 | 移动位置 | `/api/position/latest`、`history/{device_id}`、`realtime/{device_id}`、`subscribe/{device_id}`：`src/handlers/position.rs:134`–`361`。 | 轨迹页或地图上的位置与订阅。 | 模拟设备上报后可见 | — |
+| 9.6 | 设备配置查询与设置 | `/api/device/config/query`、`update`、`query/basicParam`、`query/videoParamOpt`、`query/svacEncodeConfig`、`query/svacDecodeConfig`、`set/basicParam`、`set/videoParamOpt`：`src/handlers/device_control.rs:575`–`1935`；前端只调了 `config/query/{deviceId}/BasicParam`。 | 设备配置页分项查询与下发，按 B14 的口径区分「已保存 / 已发送 / 设备已执行 / 未确认」。 | 模拟器应答的四态各有用例 | 真机 |
+| 9.7 | 设备控制 | `/api/device/control/` 下的 `ptz`、`preset`、`reboot`、`teleboot`、`reset_alarm`、`i_frame`、`home_position`、`drag_zoom/*`：`src/handlers/device_control.rs:53`–`1424`；批量控制 `POST /api/device/batch/control`：`src/handlers/device_batch.rs:152`；保活与注册统计：`src/handlers/device.rs:248`、`:300`。 | 设备页补这些控制与两张统计。 | Playwright 覆盖 | 真机 |
+| 9.8 | 云台扩展（预置位、巡航、扫描等） | 通用通道前段 23 条：`src/handlers/common_channel.rs:1988`–`2976`、`:4236`–`4372`；旧版 `/api/front-end/*` 21 条：`src/handlers/front_end.rs:300`–`1425`、`src/handlers/parity_extras.rs:253`。 | 云台面板补预置位（B64 已修后端）、巡航、扫描、看守位；两套接口是否都保留另行决定。 | Playwright 覆盖 | 决定 契约 |
+| 9.9 | 录像下载 | `/api/gb_record/download/` 下的 `start`、`file`、`stop`、`progress`：`src/handlers/playback.rs:2969`–`3468`；云录像 `zip`、`download/{id}`：`src/handlers/cloud_record_extra.rs:637`、`:765`。 | 设备录像查询结果加下载、进度与取消；云录像列表加打包下载。 | 下载经模拟设备可完成 | 真机 |
+| 9.10 | 报警清除 | `DELETE /api/alarm/batch`、`DELETE /api/alarm/device/{device_id}`：`src/handlers/alarm.rs:460`、`:614`。 | 报警页加按设备与批量清除。 | Playwright 覆盖 | — |
+| 9.11 | 行政区划编码/父节点异常 | `civilcode/list`、`civilCode/unusual/list`、`parent/unusual/list`、两处 `unusual/clear`、`parent/list`：`src/handlers/common_channel.rs:635`–`805`。 | 通道页加异常清单与修正入口。 | Playwright 覆盖 | — |
+| 9.12 | 数字通道的两级树 | `Parental=1` 的通道，界面是平铺列表加差异提示；`sub_channels` 接口已有：`src/handlers/device_stub.rs:1166`。 | 是否在界面上显示成两级树由用户定。 | — | 决定 |
+| 9.13 | 电子地图标注 | `/api/common/channel/map/list`、`save-level`、`reset-level`、`thin/*` 共 7 条：`src/handlers/common_channel.rs:1354`–`1736`；瓦片代理：`src/handlers/parity_extras.rs:196`、`:223`；`model-icon/list`：`src/handlers/server.rs:2155`。电子地图页现在只用区域树与通道列表。 | 标注、分级显示、抽稀。 | Playwright 覆盖 | 依赖 8.4 |
+| 9.14 | 前端死代码 | `deleteStreamProxyByAppStream`（`web/src/api/streamProxy.ts:145`）调用的 `/api/proxy/del` 后端没有这条路由，也没有调用方。 | 删掉，或改到现有删除接口。 | `npm run build` 通过 | — |
+
+### 阶段十：国标与 JT808 的新增标准命令
+
+| 编号 | 事项 | 现状（代码位置） | 要做什么 | 验收 | 标记 |
+|---|---|---|---|---|---|
+| 10.1 | JT808：标准里有、代码里没有的消息 | `src/jt1078` 里没有这些字面量：`0x0003` 终端注销、`0x0004` 查询服务器时间应答、`0x0005` 终端补传分包请求、`0x8003` 补传分包请求、`0x8004` 查询服务器时间、`0x8005` 下发终端升级包、`0x0103`/`0x0105`/`0x0108` 三条通知、`0x0704` 定位数据批量上传、`0x0705` CAN 总线数据上传、`0x0800` 多媒体事件信息上传、`0x8204` 链路检测、`0x8608` 查询区域或线路数据、`0x8900`/`0x0900` 透传、1078 的 `0x9105`/`0x9106`、`0x9206`/`0x9207`。 | 第一步按标准原文逐条复核这张单子（名称以原文为准），再按用户选定的范围加。 | 每条有报文单测 | 设备 决定 |
+| 10.2 | 国标：标准里有、代码里没有的命令 | `src/sip`、`src/handlers` 里没有出现：`DeviceUpgrade`（设备软件升级）、`CrossCatalog`（跨域目录查询）、三类订阅的状态通知（`CatalogSubscriptionStatus`、`MobilePositionSubscriptionStatus`、`AlarmSubscriptionStatus`）、`Format`（格式化）、`PTZ3D` / `GotoPresetPrecise` / `PTZPosition`（2022 版）、`ToursQuery` / `PatternsQuery`、查询类的 `RecordDistribution` / `EventConfig` / `HostInfo` / `LocalStorage` / `SecurityInfo` / `ImageSetting` / `GPSSetting`、通知类的 `MediaStatus` / `Invalidate`、`FileFtpDownload` / `ConfigImage`。已有的控制子命令：PTZCmd、TeleBoot、RecordCmd、GuardCmd、AlarmCmd、IFrameCmd、DragZoomIn/Out、HomePosition。 | 先按 GB/T 28181-2016 / 2022 的命令集逐条复核这张单子，再按用户选定的范围补。 | 每条有模拟器应答的用例 | 设备 决定 |
+| 10.3 | 语音广播与标准不符 | 语音广播的 INVITE 用的是点播那一套 SDP（`s=Play`、`m=video`、`a=recvonly`），等于让设备向平台再推一路流；按广播写的 `broadcast_sdp`（`src/sip/gb28181/sdp_builder.rs:302`）没有调用方，也没有发 `<Broadcast>` 通知：`src/sip/server.rs:7672`。 | 先定要不要做成标准的「平台向设备播语音」（需要平台一侧的音频上行发送方）；要做则补通知、改 SDP、接音频。 | 模拟设备收到音频 | 设备 决定 契约 |
+| 10.4 | 订阅通知与目录事件 | 收到的 NOTIFY 只处理目录，其余（移动位置、报警）只打 debug 日志：`src/sip/server.rs:5085`、`:5172`；目录 Notify 里的 `<Event>`（ON/OFF/ADD/DEL/UPDATE/MOVE/VLOST/DEFECT）不解析，整条 Item 照常入库；`NotifyDispatcher`（`src/sip/gb28181/subscription_lifecycle.rs:175`）没有调用方；`parse_response` 的返回值被丢弃：`src/sip/server.rs:3133`。 | 按标准核对订阅通知走 NOTIFY 还是 MESSAGE，两种都收；处理 DEL / MOVE / VLOST 事件；删掉或接上没有调用方的代码。 | 模拟器发 NOTIFY 后状态与目录变化正确 | 设备 |
+
+### 阶段十一：多节点归属
+
+| 编号 | 事项 | 现状（代码位置） | 要做什么 | 验收 | 标记 |
+|---|---|---|---|---|---|
+| 11.1 | 跨节点状态没接线 | `set_state_store` 在 `src/scheduler/record_plan.rs:268`、`src/sip/server.rs:1316`、`src/sip/gb28181/playback_session.rs:118`、`src/sip/gb28181/cascade_forward.rs:117`、`src/sip/gb28181/invite_session.rs:453` 都有定义，但 `src/lib.rs` 从不调用（只有测试）；Redis 键 `gb:device:online:*`、`gb:stream:*`、`gb:invite:*`、`gb:position:*`、`gb:sendrtp:*`、`gb:jt:*` 从不写入。`GET /api/system/stats` 读这些键，在线/流/回放/终端数恒为 0：`src/handlers/system.rs:53`。 | 启动时按配置接上，或让统计接口改读真实来源。 | 两个实例共享 Redis 时统计一致 | — |
+| 11.2 | RPC 只有一条 | 只注册了 `WsBroadcastHandler`：`src/lib.rs:1162`；`gb:rpc:inbox:{node_id}` 流只写不读：`src/rpc.rs`。 | 补 inbox 消费循环，或去掉写入。 | 跨实例 WS 事件可达 | — |
+| 11.3 | 媒体节点选择只在两处 | 按负载选节点只走 `AppState::get_zlm_client_auto`（`src/lib.rs:1451`），调用方只有 `src/handlers/stream.rs:1068`、`:1270` 与 `src/handlers/common_channel.rs:1315`；直播、回放、下载、WebRTC、JT1078 都直接用首个 ZLM：`src/handlers/play.rs:398`、`playback.rs:2917`、`webrtc.rs:69`、`jt1078.rs:979`。没有「流 → 节点」映射，ZLM hook 不知道回到哪个实例。 | 流会话记录节点，hook 按节点路由，查流时按映射取客户端。 | 两个 ZLM 都被用到，hook 各自可达 | — |
+| 11.4 | 没有主节点与任务归属 | `single_node_mode` 门控回放恢复（`src/playback_recovery.rs:204`、`:488`）、孤儿端口对账（`src/zlm/cleanup_queue.rs:392`）、端口回收（`src/sip/server.rs:9081`），多节点时这些都不跑；SIP 对话、待应答请求、订阅、JT 会话、SSRC 分配都在进程内存；节点退出只清 Redis 键，没有接管；SQL 表 `gb_cluster_node` 没有运行期使用者。 | 先定设计（租约/分布式锁、单主热备，或按设备分片），再实现。部署指南 §5.2 与 §9.4 列着这些缺口。 | — | 决定 |
+| 11.5 | 多节点验收 | 两个后端实例 + 共享 PostgreSQL/Redis + 两个 ZLM 的完整拓扑没有跑过。 | 注册、点播、回放重启恢复、节点宕机接管。 | 全链路脚本 | 真机 |
+
+### 阶段之外：不在五个阶段里，但还没做完
+
+- **真机验收**（D1、D2、D3）：设备有但没在真机上验过的——401/407 摘要的边界组合、目录分页、
+  TCP-PASSIVE 的 `connectRtpServer`、ConfigDownload 的类型、各类控制命令、回放与下载、
+  对讲与广播、设备主动 BYE 与心跳超时、WebRTC 跨设备；JT1078 见 7.11；对讲音频的
+  G.711A 互通、时间戳/抖动、回声、长时通话内存。
+- **只经模拟器验证的对设备改动**：B59（下载 `s=Download`）、B60（TCP 的 Via/Contact）、
+  B64（`PresetQuery`）、B65（报警订阅）；B1、B14 的真机复验；B45 的真机待验。
+- **B46**：TCP 信令对话重试要等设备重连（需真机）；完整路由集只在隔了 SIP 代理时有区别。
+- **B30**：多方言二进制上的真机复验、Linux Compose 三方言整体验收没跑；方言冒烟的 CI 任务
+  从没在 GitHub Actions 上跑过。
+- **B68**：2026-12-02 那一轮后端整体挂死的根因未确认（隐患已修）。
+- **B47**：x99 没有部署。仓库侧已修，步骤在部署指南 1.9.1，由用户执行。
+- **E7**：容器下的 WebRTC、真机局域网可达性、目标 Linux Compose 部署没验收；MySQL/SQLite 的
+  容器媒体拓扑没整跑。
+- **E4、E6**：CI 保持关闭；开发机 ZLM 地址偶发请求失败。
+- **A3**：`/api/v1/*` 范围外（缺对接方契约）。**C8**：`hasAudio` 的语义待真实流确认。
+- **SY 字段级对齐**、**JT1078 双向对讲的音频下行**：对接方/终端到位后做。
+- **配置默认值**：`jt1078.retransmit_hook_url` 默认指向本机一个不存在的路由
+  `/api/jt1078/retransmit`（`config/application.toml:268`）；改成默认不发，或补上接收端。
+- **两条待真机核对的观察**：模拟器对 MESSAGE 查询不回 200 OK；平台发出的 SUBSCRIBE 带
+  MANSCDP `<Query>` 正文（详见台账顶部）。
+
+### 待用户决定的事项（汇总）
+
+1. B51 手工收流端口落库（8.3）。
+2. `Parental=1` 数字通道的两级树（9.12）。
+3. 多节点归属的设计（11.4）。
+4. 60000 媒体监听的去留（7.6）。
+5. JT/T 808 的目标版本（7.10）与新增命令的范围（10.1）。
+6. TLS：内置还是反向代理（8.2）。
+7. 录像保留的默认值与触发方式（8.1）。
+8. 回成功不做事的接口、`[map]` 配置、只回显的配置怎么处理（8.4–8.6）。
+9. 两套云台接口是否都保留（9.8）。
+10. 语音广播要不要做成标准的「平台向设备播语音」（10.3）。
+11. `retransmit_hook_url` 的默认值（见「阶段之外」）。
+12. x99 部署、打 tag、合并 `main`、开 CI——各需单独的指令。
+
+### 建议顺序
+
+先做阶段九（界面缺口，不需要硬件、不改设备可见的行为；其中 9.4 等阶段七），再做阶段七与
+阶段十（标准缺项，对设备可见，需要真机配合），然后阶段八里做法明确的部分（8.7 等），
+多节点（阶段十一）等设计定了再开始。顺序由用户定，每个阶段开始前先确认。
+
 ## 2026-11-14 范围调整
 
 用户要求完成此前延期的功能，真机验证继续延期。依次推进回放跨重启恢复、
