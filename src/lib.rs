@@ -30,6 +30,7 @@ pub mod state;
 pub mod state_store;
 #[cfg(test)]
 pub(crate) mod test_support;
+pub mod timed_snapshot;
 pub mod ws;
 pub mod zlm;
 
@@ -690,13 +691,16 @@ pub async fn run(cfg: AppConfig) -> anyhow::Result<()> {
     // 函数在、测试在，就是**没有调用点**）。
     //
     // 这里把它接上：审计日志按 `audit.retention_days`、系统日志按
-    // `log.system_retention_days`，每隔 `log.cleanup_interval_hours` 跑一次。
+    // `log.system_retention_days`、定时截图按 `server.timed_snapshot_retention_days`，
+    // 每隔 `log.cleanup_interval_hours` 跑一次。
     // `tokio::time::interval` 的第一次 tick **立即触发** → 启动时清一次，
     // 把历史遗留的老数据一并收掉。
     {
         let cleanup_pool = pool.clone();
         let audit_days = cfg.audit.retention_days;
         let system_days = cfg.log.system_retention_days;
+        let snapshot_days = cfg.server.effective_timed_snapshot_retention_days();
+        let snapshot_dir = cfg.server.effective_snapshot_dir();
         let interval_hours = cfg.log.cleanup_interval_hours;
         if interval_hours > 0 {
             tokio::spawn(async move {
@@ -721,6 +725,20 @@ pub async fn run(cfg: AppConfig) -> anyhow::Result<()> {
                             }
                             Ok(_) => {}
                             Err(e) => tracing::warn!("清理过期系统日志失败: {e}"),
+                        }
+                    }
+                    // 定时截图是文件：按目录名里的日期整目录删
+                    if snapshot_days > 0 {
+                        match crate::timed_snapshot::delete_older_than(
+                            &snapshot_dir,
+                            chrono::Local::now().date_naive(),
+                            snapshot_days,
+                        ) {
+                            Ok(n) if n > 0 => {
+                                tracing::info!("清理过期定时截图 {n} 张（保留 {snapshot_days} 天）")
+                            }
+                            Ok(_) => {}
+                            Err(e) => tracing::warn!("清理过期定时截图失败: {e}"),
                         }
                     }
                 }
@@ -1316,12 +1334,18 @@ pub async fn run(cfg: AppConfig) -> anyhow::Result<()> {
         let scheduler_zlm = state.zlm_client.clone();
         let scheduler_clients = state.zlm_clients.clone();
         let scheduler_sip = state.sip_server.clone();
+        // 定时截图的目录与间隔取自 `[server]`
+        let timed_snapshots = crate::scheduler::record_plan::TimedSnapshotSettings {
+            dir: cfg.server.effective_snapshot_dir(),
+            interval_secs: cfg.server.effective_timed_snapshot_interval_secs(),
+        };
         tokio::spawn(async move {
             let mut scheduler = crate::scheduler::record_plan::RecordPlanScheduler::new(
                 scheduler_pool,
                 scheduler_zlm,
             );
             scheduler.set_zlm_clients(scheduler_clients);
+            scheduler.set_timed_snapshots(timed_snapshots);
             // 录像计划要能自己拉起设备流（否则没人观看时永远录不到）
             if let Some(sip) = scheduler_sip {
                 scheduler.set_sip_server(sip);
@@ -1760,6 +1784,8 @@ mod tests {
                 download_dir: None,
                 snapshot_dir: None,
                 record_root: None,
+                timed_snapshot_interval_secs: None,
+                timed_snapshot_retention_days: None,
             },
             database: DatabaseConfig {
                 url: "sqlite::memory:".into(),

@@ -13,7 +13,7 @@
 
       <el-form-item label="定时截图">
         <el-switch v-model="form.snap" />
-        <span class="hint">（该字段与后端契约保持一致，服务端暂未接线，不影响录像）</span>
+        <span class="hint">（录像期间定时取一帧存盘，可在「录像回放」页按天浏览；不影响录像本身）</span>
       </el-form-item>
 
       <el-form-item label="录像时段">

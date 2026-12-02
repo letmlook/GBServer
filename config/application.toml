@@ -18,6 +18,16 @@ port = 18080
 # 缺省不启用（仅按 file_path 原样查找）。
 # record_root = "/mnt/zlm/media"
 
+# 录像计划「定时截图」的间隔（秒）。计划开了 snap 后，录像进行期间调度器每隔
+# 这么久从流里取一帧，存到 {snapshot_dir}/timed/{设备}_{通道}/{日期}/{时刻}.jpg，
+# 在「录像回放」页按天浏览。调度器一分钟一轮，实际取帧落在不早于这个秒数的
+# 下一轮；配得比 10 秒还密按 10 秒算。缺省 300（5 分钟）。
+# timed_snapshot_interval_secs = 300
+
+# 定时截图保留天数（含今天）。超出的按日期整目录删除，随日志保留清理任务
+# 一起跑（log.cleanup_interval_hours）。0 = 不清理。缺省 30。
+# timed_snapshot_retention_days = 30
+
 # 数据库后端：**一个二进制同时编进 sqlite / mysql / postgres 三个驱动**，
 # 运行期按这里的 url 的 scheme 选库（2026-10-25 起；此前是编译期三选一）。
 # - SQLite（默认）：零依赖，文件即库；适合开发 / 演示 / 边缘 / 小规模（≤500 设备）

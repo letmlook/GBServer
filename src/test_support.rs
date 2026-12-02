@@ -79,6 +79,8 @@ pub(crate) fn app_config() -> crate::config::AppConfig {
             download_dir: None,
             snapshot_dir: None,
             record_root: None,
+            timed_snapshot_interval_secs: None,
+            timed_snapshot_retention_days: None,
         },
         database: DatabaseConfig {
             url: "sqlite::memory:".into(),

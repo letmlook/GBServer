@@ -706,6 +706,179 @@ pub async fn list_snapshots(
     Json(ApiResult::success(serde_json::Value::Object(out))).into_response()
 }
 
+#[derive(Debug, Default, Deserialize, utoipa::IntoParams)]
+pub struct TimedSnapshotListQuery {
+    /// 设备国标 ID（必填）
+    #[serde(alias = "deviceId")]
+    pub device_id: Option<String>,
+    /// 通道国标 ID（必填）
+    #[serde(alias = "channelId")]
+    pub channel_id: Option<String>,
+    /// 哪一天的截图，`YYYY-MM-DD`（本地时间）；缺省为今天
+    pub date: Option<String>,
+    /// 调用方 JWT —— 会原样拼进返回的图片 URL（`<img>` 发不了请求头）
+    pub token: Option<String>,
+}
+
+/// 解析 `date` 参数：缺省是今天；格式不严格（如 `2026-12-2`）一律拒绝，
+/// 页面传什么就认什么，不做「猜」。
+fn parse_snapshot_date(text: Option<&str>) -> Result<chrono::NaiveDate, &'static str> {
+    match text.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(chrono::Local::now().date_naive()),
+        Some(text) => chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d")
+            .ok()
+            .filter(|date| date.format("%Y-%m-%d").to_string() == text)
+            .ok_or("date 必须是 YYYY-MM-DD"),
+    }
+}
+
+/// `GET /api/play/snapshot/timed/list?deviceId=&channelId=&date=` —— 录像计划的
+/// 定时截图按天列出。
+///
+/// 返回 `{ date, list: [{ time: "HH:mm:ss", url }] }`，按时刻升序；`url` 指向
+/// [`get_timed_snapshot_file`]。某天没有截图时 `list` 是空数组，不是 404。
+/// 鉴权靠外层 `auth_middleware`（axios 会带 `access-token` 头）。
+#[utoipa::path(
+    get,
+    path = "/api/play/snapshot/timed/list",
+    tag = "live",
+    operation_id = "device_query_list_timed_snapshots",
+    params(TimedSnapshotListQuery),
+    responses(
+        (status = 200, description = "某通道某天的定时截图（按时刻升序）",
+         body = ApiResult<serde_json::Value>,
+         example = json!({"code":0,"msg":"成功","data":{
+             "deviceId":"34020000001320000001","channelId":"34020000001310000001",
+             "date":"2026-12-02",
+             "list":[{"time":"10:00:03",
+                      "url":"/api/play/snapshot/timed/34020000001320000001/34020000001310000001/20261202100003?token=xxx"}]
+         }})),
+        (status = 400, description = "缺 deviceId / channelId，或 date 不是 YYYY-MM-DD"),
+        (status = 401, description = "未鉴权"),
+    ),
+    security(("access_token" = [])),
+)]
+pub async fn list_timed_snapshots(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Query(q): Query<TimedSnapshotListQuery>,
+) -> Response {
+    fn present(s: &Option<String>) -> Option<&str> {
+        s.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    }
+    let (Some(device_id), Some(channel_id)) = (present(&q.device_id), present(&q.channel_id))
+    else {
+        return snap_error(StatusCode::BAD_REQUEST, "缺少 deviceId 或 channelId");
+    };
+    let date = match parse_snapshot_date(q.date.as_deref()) {
+        Ok(date) => date,
+        Err(msg) => return snap_error(StatusCode::BAD_REQUEST, msg),
+    };
+    let dir = state.config.server.effective_snapshot_dir();
+    let listed = match crate::timed_snapshot::list_day(&dir, device_id, channel_id, date) {
+        Ok(listed) => listed,
+        Err(e) => {
+            return snap_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("读取截图目录失败: {}", e),
+            )
+        }
+    };
+    // token 直接用调用方自己的（拿不到就留空，前端会自己补）
+    let token = q
+        .token
+        .clone()
+        .or_else(|| crate::auth::extract_token_from_headers(&headers))
+        .unwrap_or_default();
+    let base = format!("/api/play/snapshot/timed/{}/{}", device_id, channel_id);
+    let list: Vec<serde_json::Value> = listed
+        .iter()
+        .map(|snap| {
+            let stamp = snap.stamp();
+            let url = if token.is_empty() {
+                format!("{base}/{stamp}")
+            } else {
+                format!("{base}/{stamp}?token={token}")
+            };
+            serde_json::json!({ "time": snap.time.format("%H:%M:%S").to_string(), "url": url })
+        })
+        .collect();
+    Json(ApiResult::success(serde_json::json!({
+        "deviceId": device_id,
+        "channelId": channel_id,
+        "date": date.format("%Y-%m-%d").to_string(),
+        "list": list,
+    })))
+    .into_response()
+}
+
+/// `GET /api/play/snapshot/timed/{device_id}/{channel_id}/{stamp}?token=<jwt>` ——
+/// 读回一张定时截图（`stamp` 是 14 位本地时间 `YYYYMMDDHHMMSS`）。
+///
+/// 与 [`get_snapshot_file`] 一样注册在鉴权中间件之外（`<img src>` 带不了
+/// `access-token` 头），鉴权走 `?token=`；因此省略 `security(...)`。
+#[utoipa::path(
+    get,
+    path = "/api/play/snapshot/timed/{device_id}/{channel_id}/{stamp}",
+    tag = "live",
+    operation_id = "device_query_get_timed_snapshot_file",
+    params(
+        ("device_id" = String, Path, description = "设备国标 ID"),
+        ("channel_id" = String, Path, description = "通道国标 ID"),
+        ("stamp" = String, Path, description = "截图时刻，14 位本地时间 YYYYMMDDHHMMSS"),
+        SnapImageQuery,
+    ),
+    responses(
+        (status = 200, description = "JPEG 字节（`image/jpeg`）",
+         content_type = "image/jpeg"),
+        (status = 400, description = "时刻戳不是 14 位数字"),
+        (status = 401, description = "缺少或失效的 ?token= JWT"),
+        (status = 404, description = "这个时刻没有截图"),
+    ),
+)]
+pub async fn get_timed_snapshot_file(
+    State(state): State<AppState>,
+    Query(q): Query<SnapImageQuery>,
+    Path((device_id, channel_id, stamp)): Path<(String, String, String)>,
+) -> Response {
+    let Some(ref token) = q.token else {
+        return snap_error(StatusCode::UNAUTHORIZED, "缺少 JWT（请用 ?token=）");
+    };
+    if let Err(e) = crate::ws::verify_ws_jwt(token, &state.config.jwt.secret) {
+        return snap_error(StatusCode::UNAUTHORIZED, &format!("鉴权失败: {}", e));
+    }
+    if crate::timed_snapshot::parse_stamp(&stamp).is_none() {
+        return snap_error(
+            StatusCode::BAD_REQUEST,
+            "时刻戳必须是 14 位数字 YYYYMMDDHHMMSS",
+        );
+    }
+    let dir = state.config.server.effective_snapshot_dir();
+    match crate::timed_snapshot::load(&dir, &device_id, &channel_id, &stamp) {
+        Ok(Some(bytes)) => {
+            let mut resp = Response::new(Body::from(bytes));
+            resp.headers_mut()
+                .insert(header::CONTENT_TYPE, HeaderValue::from_static("image/jpeg"));
+            // 文件名就是时刻，同一 URL 的内容不会再变 → 可以放心缓存
+            resp.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, max-age=86400"),
+            );
+            resp.headers_mut().insert(
+                header::ETAG,
+                HeaderValue::from_str(&format!("\"{stamp}\""))
+                    .unwrap_or_else(|_| HeaderValue::from_static("\"0\"")),
+            );
+            resp
+        }
+        Ok(None) => snap_error(StatusCode::NOT_FOUND, "这个时刻没有截图"),
+        Err(e) => snap_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("读取截图失败: {}", e),
+        ),
+    }
+}
+
 #[derive(Debug, Deserialize, utoipa::IntoParams)]
 pub struct SnapImageQuery {
     /// 调用方 JWT（`?token=` 形式鉴权；`<img src>` 发不了请求头）
@@ -1582,4 +1755,225 @@ pub async fn channel_live_query(
     Ok(Json(ApiResult::success(serde_json::json!({
         "deviceId": device_id, "channelId": channel_id, "sn": sn, "source": "live", "data": data
     }))))
+}
+
+#[cfg(test)]
+mod timed_snapshot_handler_tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    const DEV: &str = "34020000001320000001";
+    const CH: &str = "34020000001310000001";
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "gbserver-timed-snap-handler-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// 截图目录指向临时目录的 AppState，外加一枚该配置签发的合法 JWT。
+    async fn state_with(dir: std::path::PathBuf) -> (AppState, String) {
+        let mut state = crate::test_support::app_state().await;
+        let mut cfg = (*state.config).clone();
+        cfg.server.snapshot_dir = Some(dir.to_string_lossy().to_string());
+        let secret = cfg.jwt.secret.clone();
+        state.config = std::sync::Arc::new(cfg);
+        let token = crate::auth::JwtKeys::new(secret.as_bytes())
+            .create_token("admin", 60)
+            .unwrap();
+        (state, token)
+    }
+
+    fn at(y: i32, m: u32, d: u32, h: u32, mi: u32, s: u32) -> chrono::DateTime<chrono::Local> {
+        chrono::Local.with_ymd_and_hms(y, m, d, h, mi, s).unwrap()
+    }
+
+    async fn body(resp: Response) -> Vec<u8> {
+        axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec()
+    }
+
+    async fn list(state: AppState, token: Option<String>, date: Option<&str>) -> Response {
+        let q = TimedSnapshotListQuery {
+            device_id: Some(DEV.into()),
+            channel_id: Some(CH.into()),
+            date: date.map(str::to_string),
+            token,
+        };
+        list_timed_snapshots(State(state), axum::http::HeaderMap::new(), Query(q)).await
+    }
+
+    #[tokio::test]
+    async fn lists_a_day_in_time_order_and_serves_each_picture() {
+        let dir = scratch("list");
+        let (state, token) = state_with(dir.clone()).await;
+        crate::timed_snapshot::save(&dir, DEV, CH, at(2026, 12, 2, 10, 5, 0), b"second").unwrap();
+        crate::timed_snapshot::save(&dir, DEV, CH, at(2026, 12, 2, 10, 0, 3), b"first").unwrap();
+
+        let resp = list(state.clone(), Some(token.clone()), Some("2026-12-02")).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let json: serde_json::Value = serde_json::from_slice(&body(resp).await).unwrap();
+        assert_eq!(json["code"], 0);
+        let data = &json["data"];
+        assert_eq!(data["date"], "2026-12-02");
+        let items = data["list"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["time"], "10:00:03");
+        assert_eq!(
+            items[0]["url"],
+            format!("/api/play/snapshot/timed/{DEV}/{CH}/20261202100003?token={token}")
+        );
+        assert_eq!(items[1]["time"], "10:05:00");
+
+        // 列表里的 URL 能原样取回那张图
+        let resp = get_timed_snapshot_file(
+            State(state.clone()),
+            Query(SnapImageQuery {
+                token: Some(token.clone()),
+            }),
+            Path((DEV.into(), CH.into(), "20261202100003".into())),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get(header::CONTENT_TYPE).unwrap(),
+            "image/jpeg"
+        );
+        assert_eq!(body(resp).await, b"first");
+    }
+
+    #[tokio::test]
+    async fn the_token_falls_back_to_the_caller_header() {
+        let dir = scratch("header-token");
+        let (state, token) = state_with(dir.clone()).await;
+        crate::timed_snapshot::save(&dir, DEV, CH, at(2026, 12, 2, 10, 0, 3), b"x").unwrap();
+        let q = TimedSnapshotListQuery {
+            device_id: Some(DEV.into()),
+            channel_id: Some(CH.into()),
+            date: Some("2026-12-02".into()),
+            token: None,
+        };
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("access-token", token.parse().unwrap());
+        let json: serde_json::Value = serde_json::from_slice(
+            &body(list_timed_snapshots(State(state), headers, Query(q)).await).await,
+        )
+        .unwrap();
+        assert_eq!(
+            json["data"]["list"][0]["url"],
+            format!("/api/play/snapshot/timed/{DEV}/{CH}/20261202100003?token={token}")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_day_without_snapshots_is_an_empty_list_not_an_error() {
+        let (state, token) = state_with(scratch("empty")).await;
+        let resp = list(state, Some(token), Some("2026-12-02")).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let json: serde_json::Value = serde_json::from_slice(&body(resp).await).unwrap();
+        assert_eq!(json["data"]["list"].as_array().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn malformed_list_requests_are_rejected() {
+        let (state, token) = state_with(scratch("bad-list")).await;
+        for date in ["2026-12-2", "abc", "2026/12/02"] {
+            let resp = list(state.clone(), Some(token.clone()), Some(date)).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "date={date}");
+        }
+        let q = TimedSnapshotListQuery {
+            device_id: Some(" ".into()),
+            channel_id: Some(CH.into()),
+            date: None,
+            token: Some(token.clone()),
+        };
+        let resp =
+            list_timed_snapshots(State(state.clone()), axum::http::HeaderMap::new(), Query(q))
+                .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "deviceId 只有空格等于没给"
+        );
+        let q = TimedSnapshotListQuery {
+            device_id: Some(DEV.into()),
+            channel_id: None,
+            date: None,
+            token: Some(token),
+        };
+        let resp = list_timed_snapshots(State(state), axum::http::HeaderMap::new(), Query(q)).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "缺 channelId");
+    }
+
+    #[tokio::test]
+    async fn the_picture_needs_a_valid_token_and_a_well_formed_stamp() {
+        let dir = scratch("file-guard");
+        let (state, token) = state_with(dir.clone()).await;
+        crate::timed_snapshot::save(&dir, DEV, CH, at(2026, 12, 2, 10, 0, 3), b"x").unwrap();
+        let stamp = "20261202100003".to_string();
+        // `Path<T>` 没有 Clone：`.clone()` 会经 Deref 落到里面的元组上，每次重新构造
+        let path = || axum::extract::Path((DEV.to_string(), CH.to_string(), stamp.clone()));
+
+        let no_token = get_timed_snapshot_file(
+            State(state.clone()),
+            Query(SnapImageQuery { token: None }),
+            path(),
+        )
+        .await;
+        assert_eq!(no_token.status(), StatusCode::UNAUTHORIZED);
+
+        let forged = crate::auth::JwtKeys::new(b"another-secret-another-secret-1234".as_slice())
+            .create_token("admin", 60)
+            .unwrap();
+        let bad_token = get_timed_snapshot_file(
+            State(state.clone()),
+            Query(SnapImageQuery {
+                token: Some(forged),
+            }),
+            path(),
+        )
+        .await;
+        assert_eq!(
+            bad_token.status(),
+            StatusCode::UNAUTHORIZED,
+            "别的密钥签的 token 不认"
+        );
+
+        for bad in [
+            "2026120212000",
+            "../20261202",
+            "20261202/../../x",
+            "abcdefghijklmn",
+        ] {
+            let resp = get_timed_snapshot_file(
+                State(state.clone()),
+                Query(SnapImageQuery {
+                    token: Some(token.clone()),
+                }),
+                Path((DEV.to_string(), CH.to_string(), bad.to_string())),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "stamp={bad}");
+        }
+
+        let missing = get_timed_snapshot_file(
+            State(state.clone()),
+            Query(SnapImageQuery {
+                token: Some(token.clone()),
+            }),
+            Path((
+                DEV.to_string(),
+                CH.to_string(),
+                "20261202100400".to_string(),
+            )),
+        )
+        .await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND, "没抓过的时刻");
+    }
 }

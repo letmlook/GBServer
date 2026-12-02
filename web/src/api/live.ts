@@ -82,6 +82,29 @@ export function snapshotKey(deviceId: string, channelId: string): string {
   return `${deviceId}_${channelId}`
 }
 
+/** 一张录像计划的定时截图（`GET /api/play/snapshot/timed/list` 的列表项） */
+export interface TimedSnapshot {
+  /** 当天时刻 `HH:mm:ss`（本地时间） */
+  time: string
+  /** 图片地址，形如 `/api/play/snapshot/timed/{d}/{c}/{YYYYMMDDHHMMSS}?token=...`，可直接放进 `<img src>` */
+  url: string
+}
+
+/**
+ * 按天列出某通道的定时截图。
+ *
+ * 录像计划开了「定时截图」后，后端在录像进行期间定时从流里取一帧存盘；
+ * 这里按天读回来（当天没有就是空列表，不是报错）。
+ * `date` 是 `YYYY-MM-DD`（本地时间），缺省为今天。
+ */
+export function listTimedSnapshots(params: { deviceId: string; channelId: string; date?: string }) {
+  return request<ApiResult<{ deviceId: string; channelId: string; date: string; list: TimedSnapshot[] }>>({
+    method: 'get',
+    url: '/play/snapshot/timed/list',
+    params
+  })
+}
+
 export function getSsrc(deviceId: string, channelId: string) {
   return request<ApiResult<{ ssrc: string }>>({
     method: 'get',

@@ -131,6 +131,88 @@ struct ActiveRecording {
     stream: String,
     media_server_id: String,
     started_at: chrono::DateTime<Utc>,
+    /// 所属计划开了「定时截图」：录像进行期间每隔一段时间取一帧存盘
+    /// （`server.timed_snapshot_interval_secs`，文件在 `{snapshot_dir}/timed/`）。
+    snap: bool,
+    /// 下一次该取帧的时刻。启动时就是「现在」—— `startRecord` 已成功说明流
+    /// 在 ZLM 里注册好了；抓取失败则只推迟 `SNAPSHOT_RETRY_DELAY` 再试。
+    next_snap_at: chrono::DateTime<Utc>,
+}
+
+impl ActiveRecording {
+    /// 录像刚起来时登记的那一行：`app` 恒为 `rtp`（国标流在 ZLM 里的 app），
+    /// 定时截图跟随所属计划的开关，第一帧不用等 —— `startRecord` 已经成功，
+    /// 说明流在 ZLM 里注册好了。
+    fn started(
+        channel: &DueChannel,
+        stream: String,
+        media_server_id: String,
+        at: chrono::DateTime<Utc>,
+    ) -> Self {
+        Self {
+            channel_id: channel.id,
+            device_id: channel.device_id.clone(),
+            gb_channel_id: channel.gb_channel_id.clone(),
+            plan_id: channel.plan_id,
+            app: "rtp".to_string(),
+            stream,
+            media_server_id,
+            started_at: at,
+            snap: channel.snap,
+            next_snap_at: at,
+        }
+    }
+}
+
+/// 本轮命中计划的通道。`gb_device_channel.record_plan_id` 只指向一个计划，
+/// 所以同一通道只会在它自己的计划下出现一次。
+#[derive(Debug, Clone)]
+struct DueChannel {
+    /// 通道主键（`gb_device_channel.id`），也是 `active_recordings` 的键
+    id: i64,
+    device_id: String,
+    gb_channel_id: String,
+    plan_id: i32,
+    media_server_id: Option<String>,
+    /// 所属计划是否开了定时截图
+    snap: bool,
+}
+
+/// 定时截图的两个参数：落在哪个目录、隔多少秒取一帧。
+#[derive(Debug, Clone)]
+pub struct TimedSnapshotSettings {
+    pub dir: std::path::PathBuf,
+    pub interval_secs: u64,
+}
+
+/// 抓取失败后隔这么久再试（调度器一分钟一轮，实际落在下一轮）。
+const SNAPSHOT_RETRY_DELAY_SECS: i64 = 60;
+
+/// 同一轮里最多同时取帧的路数：`getSnap` 在流里没有关键帧时会等到超时
+/// （10 秒），路多了不能让它们排成一条长队。
+const MAX_CONCURRENT_SNAPSHOTS: usize = 4;
+
+/// 这一路现在该不该取帧。
+fn snapshot_due(recording: &ActiveRecording, now: chrono::DateTime<Utc>) -> bool {
+    recording.snap && now >= recording.next_snap_at
+}
+
+/// 该节点的 RTSP 端口；`gb_media_server` 里没有这一行时用 554 ——
+/// 与 `handlers/device_query.rs::media_server_ports` 同一口径。
+async fn rtsp_port(pool: &Pool, host: &str) -> u16 {
+    const DEFAULT_RTSP: u16 = 554;
+    match crate::db::media_server::list_media_servers(pool).await {
+        Ok(list) => list
+            .into_iter()
+            .find(|m| m.ip.as_deref() == Some(host))
+            .and_then(|row| row.rtsp_port)
+            .and_then(|p| u16::try_from(p).ok())
+            .unwrap_or(DEFAULT_RTSP),
+        Err(e) => {
+            tracing::warn!("读取媒体服务器端口配置失败: {}", e);
+            DEFAULT_RTSP
+        }
+    }
 }
 
 pub struct RecordPlanScheduler {
@@ -149,6 +231,8 @@ pub struct RecordPlanScheduler {
     sip_server: Option<Arc<crate::sip::SipServer>>,
     /// 立即执行一次 tick 的唤醒源（见 [`wake_record_plan_scheduler`]）
     tick_now: Arc<Notify>,
+    /// 定时截图的目录与间隔；没设置时即使计划开了 `snap` 也不取帧
+    timed_snapshots: Option<Arc<TimedSnapshotSettings>>,
 }
 
 impl RecordPlanScheduler {
@@ -161,7 +245,13 @@ impl RecordPlanScheduler {
             state_store: None,
             sip_server: None,
             tick_now: waker(),
+            timed_snapshots: None,
         }
+    }
+
+    /// 注入定时截图的目录与间隔（`server.snapshot_dir` / `server.timed_snapshot_interval_secs`）。
+    pub fn set_timed_snapshots(&mut self, settings: TimedSnapshotSettings) {
+        self.timed_snapshots = Some(Arc::new(settings));
     }
 
     /// 注入 SIP 服务端（用于按需拉起设备流后再录像）。
@@ -244,13 +334,14 @@ impl RecordPlanScheduler {
 
         let plans = record_plan::list_paged(&self.pool, 1, 1000, None).await?;
 
-        let mut channels_to_record: Vec<(i64, String, String, i32, Option<String>)> = Vec::new();
+        let mut channels_to_record: Vec<DueChannel> = Vec::new();
 
         for plan in &plans {
             let items = record_plan::list_items(&self.pool, plan.id as i64).await?;
             if !schedule_matches(&items, current_weekday, current_minutes) {
                 continue;
             }
+            let snap = plan.snap.unwrap_or(false);
 
             #[derive(sqlx::FromRow)]
             struct ChannelRow {
@@ -282,23 +373,24 @@ impl RecordPlanScheduler {
                 let device_id = ch.device_id.unwrap_or_default();
                 let gb_channel_id = ch.gb_device_id.unwrap_or_default();
                 if !device_id.is_empty() && !gb_channel_id.is_empty() {
-                    channels_to_record.push((
-                        ch.id,
+                    channels_to_record.push(DueChannel {
+                        id: ch.id,
                         device_id,
                         gb_channel_id,
-                        plan.id,
-                        ch.media_server_id,
-                    ));
+                        plan_id: plan.id,
+                        media_server_id: ch.media_server_id,
+                        snap,
+                    });
                 }
             }
         }
 
         // 只在持读锁期间做集合差，实际 ZLM 调用放在锁外逐个执行
-        let to_start: Vec<(i64, String, String, i32, Option<String>)> = {
+        let to_start: Vec<DueChannel> = {
             let active = self.active_recordings.read().await;
             channels_to_record
                 .iter()
-                .filter(|(cid, _, _, _, _)| !active.contains_key(cid))
+                .filter(|ch| !active.contains_key(&ch.id))
                 .cloned()
                 .collect()
         };
@@ -313,8 +405,11 @@ impl RecordPlanScheduler {
         use futures_util::stream::StreamExt;
         const MAX_CONCURRENT_CHANNELS: usize = 8;
         futures_util::stream::iter(to_start)
-            .for_each_concurrent(MAX_CONCURRENT_CHANNELS, |(channel_id, device_id, gb_channel_id, plan_id, ms_id)| async move {
-            let Some((resolved_ms_id, zlm)) = self.resolve_client(ms_id.as_deref()) else {
+            .for_each_concurrent(MAX_CONCURRENT_CHANNELS, |ch| async move {
+            let channel_id = ch.id;
+            let device_id = ch.device_id.clone();
+            let gb_channel_id = ch.gb_channel_id.clone();
+            let Some((resolved_ms_id, zlm)) = self.resolve_client(ch.media_server_id.as_deref()) else {
                 return;
             };
             let app = "rtp";
@@ -388,16 +483,13 @@ impl RecordPlanScheduler {
                         "RecordPlanScheduler: started MP4 recording for channel {} stream {}/{} (node {})",
                         channel_id, app, stream, resolved_ms_id
                     );
-                    let recording = ActiveRecording {
-                        channel_id,
-                        device_id: device_id.clone(),
-                        gb_channel_id: gb_channel_id.clone(),
-                        plan_id,
-                        app: app.to_string(),
-                        stream: stream.clone(),
-                        media_server_id: resolved_ms_id.clone(),
-                        started_at: Utc::now(),
-                    };
+                    let started_at = Utc::now();
+                    let recording = ActiveRecording::started(
+                        &ch,
+                        stream.clone(),
+                        resolved_ms_id.clone(),
+                        started_at,
+                    );
                     self.active_recordings
                         .write()
                         .await
@@ -437,9 +529,7 @@ impl RecordPlanScheduler {
         let mut active = self.active_recordings.write().await;
         let mut to_remove = Vec::new();
         for (channel_id, recording) in active.iter() {
-            let still_needed = channels_to_record
-                .iter()
-                .any(|(cid, _, _, _, _)| cid == channel_id);
+            let still_needed = channels_to_record.iter().any(|ch| ch.id == *channel_id);
             if !still_needed {
                 // 按启动时解析的节点停止，避免默认节点与实际节点不一致
                 if let Some((_, zlm)) = self.resolve_client(Some(&recording.media_server_id)) {
@@ -463,8 +553,114 @@ impl RecordPlanScheduler {
                 store.remove_active_recording(cid);
             }
         }
+        // 下面还要拿读锁（收集到期的截图），写锁先放掉
+        drop(active);
+
+        // 定时截图：开了 `snap` 的计划，录像进行期间按间隔从流里取一帧。
+        // 没注入目录与间隔时不做（计划里的开关照常存库，只是不取帧）。
+        if let Some(ref settings) = self.timed_snapshots {
+            let dir = settings.dir.clone();
+            let interval_secs = settings.interval_secs;
+            self.snapshot_pass(Utc::now(), interval_secs, &|recording| {
+                let dir = dir.clone();
+                async move {
+                    let Some((_, zlm)) = self.resolve_client(Some(&recording.media_server_id))
+                    else {
+                        return Err(anyhow::anyhow!(
+                            "节点 {} 不在客户端表中",
+                            recording.media_server_id
+                        ));
+                    };
+                    let port = rtsp_port(&self.pool, &zlm.ip).await;
+                    let url = format!(
+                        "rtsp://{}:{}/{}/{}",
+                        zlm.ip, port, recording.app, recording.stream
+                    );
+                    let bytes = zlm.get_snap(&url, Some(10.0)).await?;
+                    // JPEG SOI 校验（与 `capture_snapshot` 同一判断）：ZLM 异常时
+                    // 可能回一小段错误页，别把垃圾写进截图目录。
+                    if bytes.len() < 2 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+                        return Err(anyhow::anyhow!("ZLM 返回的不是 JPEG 数据"));
+                    }
+                    let saved = crate::timed_snapshot::save(
+                        &dir,
+                        &recording.device_id,
+                        &recording.gb_channel_id,
+                        chrono::Local::now(),
+                        &bytes,
+                    )?;
+                    tracing::info!(
+                        "RecordPlanScheduler: 定时截图 {}（计划 {}）→ {}",
+                        recording.stream,
+                        recording.plan_id,
+                        saved.path.display()
+                    );
+                    Ok(())
+                }
+            })
+            .await;
+        }
 
         Ok(())
+    }
+
+    /// 给到期的录像各取一帧，返回成功的路数。取帧函数是注入的（测试里数
+    /// 调用次数）；成功后下一次在 `interval_secs` 之后，失败则在
+    /// `SNAPSHOT_RETRY_DELAY_SECS` 之后。
+    async fn snapshot_pass<F, Fut>(
+        &self,
+        now: chrono::DateTime<Utc>,
+        interval_secs: u64,
+        capture: &F,
+    ) -> usize
+    where
+        F: Fn(ActiveRecording) -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<()>>,
+    {
+        use futures_util::stream::StreamExt;
+
+        let due: Vec<ActiveRecording> = {
+            let active = self.active_recordings.read().await;
+            active
+                .values()
+                .filter(|r| snapshot_due(r, now))
+                .cloned()
+                .collect()
+        };
+        let captured = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        use std::sync::atomic::Ordering;
+        futures_util::stream::iter(due)
+            .for_each_concurrent(MAX_CONCURRENT_SNAPSHOTS, |recording| {
+                let captured = captured.clone();
+                async move {
+                    let next = match capture(recording.clone()).await {
+                        Ok(()) => {
+                            captured.fetch_add(1, Ordering::SeqCst);
+                            now + chrono::TimeDelta::seconds(interval_secs as i64)
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                "RecordPlanScheduler: 定时截图失败 {}（{} 秒后重试）: {}",
+                                recording.stream,
+                                SNAPSHOT_RETRY_DELAY_SECS,
+                                e
+                            );
+                            now + chrono::TimeDelta::seconds(SNAPSHOT_RETRY_DELAY_SECS)
+                        }
+                    };
+                    // 取帧期间这路录像可能已经停了；停了的不再登记下一次
+                    if let Some(active) = self
+                        .active_recordings
+                        .write()
+                        .await
+                        .get_mut(&recording.channel_id)
+                    {
+                        active.next_snap_at = next;
+                    }
+                }
+            })
+            .await;
+        captured.load(Ordering::SeqCst)
     }
 }
 
@@ -763,5 +959,241 @@ mod recording_gate_tests {
             3,
             "「流还没注册」必须继续重试（B2 的修复不能被误伤）"
         );
+    }
+}
+
+#[cfg(test)]
+mod timed_snapshot_tests {
+    use super::*;
+    use chrono::TimeZone;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    fn scheduler() -> RecordPlanScheduler {
+        RecordPlanScheduler::new(
+            Pool::Sqlite(sqlx::SqlitePool::connect_lazy("sqlite::memory:").unwrap()),
+            None,
+        )
+    }
+
+    fn utc(secs: i64) -> chrono::DateTime<Utc> {
+        Utc.timestamp_opt(secs, 0).unwrap()
+    }
+
+    fn recording(
+        channel_id: i64,
+        snap: bool,
+        next_snap_at: chrono::DateTime<Utc>,
+    ) -> ActiveRecording {
+        ActiveRecording {
+            channel_id,
+            device_id: format!("3402000000132000000{channel_id:02}"),
+            gb_channel_id: format!("3402000000131000000{channel_id:02}"),
+            plan_id: 7,
+            app: "rtp".into(),
+            stream: format!("dev{channel_id}_ch{channel_id}"),
+            media_server_id: "auto".into(),
+            started_at: next_snap_at,
+            snap,
+            next_snap_at,
+        }
+    }
+
+    /// 取帧函数：数调用次数；`fail` 为真时模拟 ZLM 没等到关键帧。
+    fn counting(
+        calls: Arc<AtomicUsize>,
+        fail: Arc<AtomicBool>,
+    ) -> impl Fn(ActiveRecording) -> std::future::Ready<anyhow::Result<()>> {
+        move |_recording| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(if fail.load(Ordering::SeqCst) {
+                Err(anyhow::anyhow!("no keyframe"))
+            } else {
+                Ok(())
+            })
+        }
+    }
+
+    async fn insert(scheduler: &RecordPlanScheduler, recording: ActiveRecording) {
+        scheduler
+            .active_recordings
+            .write()
+            .await
+            .insert(recording.channel_id, recording);
+    }
+
+    async fn next_snap_at(
+        scheduler: &RecordPlanScheduler,
+        channel_id: i64,
+    ) -> Option<chrono::DateTime<Utc>> {
+        scheduler
+            .active_recordings
+            .read()
+            .await
+            .get(&channel_id)
+            .map(|r| r.next_snap_at)
+    }
+
+    /// **回归**：`snap` 开关此前只存库、没人读 —— 开关关着的计划永远不该取帧。
+    #[tokio::test]
+    async fn a_recording_without_snap_is_never_captured() {
+        let scheduler = scheduler();
+        insert(
+            &scheduler,
+            recording(1, false, utc(0) - chrono::TimeDelta::hours(3)),
+        )
+        .await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let captured = scheduler
+            .snapshot_pass(
+                utc(10_000),
+                300,
+                &counting(calls.clone(), Arc::new(AtomicBool::new(false))),
+            )
+            .await;
+        assert_eq!((captured, calls.load(Ordering::SeqCst)), (0, 0));
+    }
+
+    /// 开了 `snap` 且到期的录像取一帧，下一帧在**配置的间隔**之后 ——
+    /// 期间再调度也不重复（间隔用 120 而不是默认值，钉住用的是传进来的那个）。
+    #[tokio::test]
+    async fn a_due_recording_is_captured_once_per_interval() {
+        let scheduler = scheduler();
+        insert(&scheduler, recording(1, true, utc(9_999))).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let capture = counting(calls.clone(), Arc::new(AtomicBool::new(false)));
+
+        assert_eq!(scheduler.snapshot_pass(utc(10_000), 120, &capture).await, 1);
+        assert_eq!(next_snap_at(&scheduler, 1).await, Some(utc(10_120)));
+        assert_eq!(scheduler.snapshot_pass(utc(10_119), 120, &capture).await, 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "间隔之内不重复取");
+        assert_eq!(scheduler.snapshot_pass(utc(10_120), 120, &capture).await, 1);
+        assert_eq!(next_snap_at(&scheduler, 1).await, Some(utc(10_240)));
+    }
+
+    fn due_channel(snap: bool) -> DueChannel {
+        DueChannel {
+            id: 11,
+            device_id: "34020000001320000001".into(),
+            gb_channel_id: "34020000001310000001".into(),
+            plan_id: 7,
+            media_server_id: None,
+            snap,
+        }
+    }
+
+    /// 计划里的开关要一路带到活动录像上：这是「调度器读 snap」的接缝。
+    #[test]
+    fn a_started_recording_follows_its_plan_and_is_due_at_once() {
+        let at = utc(5_000);
+        let on = ActiveRecording::started(&due_channel(true), "dev_ch".into(), "auto".into(), at);
+        assert!(on.snap, "计划开了截图");
+        assert!(snapshot_due(&on, at), "录像一起来就该取第一帧");
+        assert_eq!((on.channel_id, on.plan_id, on.app.as_str()), (11, 7, "rtp"));
+
+        let off = ActiveRecording::started(&due_channel(false), "dev_ch".into(), "auto".into(), at);
+        assert!(!off.snap, "计划没开截图");
+        assert!(!snapshot_due(&off, at + chrono::TimeDelta::hours(5)));
+    }
+
+    #[tokio::test]
+    async fn a_recording_that_is_not_yet_due_is_left_alone() {
+        let scheduler = scheduler();
+        insert(&scheduler, recording(1, true, utc(10_001))).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        assert_eq!(
+            scheduler
+                .snapshot_pass(
+                    utc(10_000),
+                    300,
+                    &counting(calls.clone(), Arc::new(AtomicBool::new(false)))
+                )
+                .await,
+            0
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// ZLM 没等到关键帧不算录像失败：下一分钟再试，成功后才回到正常间隔。
+    #[tokio::test]
+    async fn a_failed_capture_is_retried_after_the_retry_delay() {
+        let scheduler = scheduler();
+        insert(&scheduler, recording(1, true, utc(9_999))).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fail = Arc::new(AtomicBool::new(true));
+        let capture = counting(calls.clone(), fail.clone());
+
+        assert_eq!(scheduler.snapshot_pass(utc(10_000), 300, &capture).await, 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "取过一次");
+        assert_eq!(
+            next_snap_at(&scheduler, 1).await,
+            Some(utc(10_060)),
+            "一分钟后再试"
+        );
+        assert_eq!(scheduler.snapshot_pass(utc(10_059), 300, &capture).await, 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        fail.store(false, Ordering::SeqCst);
+        assert_eq!(scheduler.snapshot_pass(utc(10_060), 300, &capture).await, 1);
+        assert_eq!(
+            next_snap_at(&scheduler, 1).await,
+            Some(utc(10_360)),
+            "成功后回到正常间隔"
+        );
+    }
+
+    /// 取帧期间计划时段结束、录像被停掉：不能再把它「登记」回活动表。
+    #[tokio::test]
+    async fn a_recording_stopped_during_capture_is_not_rescheduled() {
+        let scheduler = scheduler();
+        insert(&scheduler, recording(1, true, utc(9_999))).await;
+        let stopped = scheduler.active_recordings.clone();
+        let captured = scheduler
+            .snapshot_pass(utc(10_000), 300, &move |_recording| {
+                let stopped = stopped.clone();
+                async move {
+                    stopped.write().await.remove(&1);
+                    Ok(())
+                }
+            })
+            .await;
+        assert_eq!(captured, 1);
+        assert!(
+            next_snap_at(&scheduler, 1).await.is_none(),
+            "停掉的录像不该回到活动表"
+        );
+    }
+
+    #[tokio::test]
+    async fn every_due_recording_is_captured() {
+        let scheduler = scheduler();
+        for (id, snap, due_at) in [
+            (1, true, 9_000),
+            (2, true, 10_000),
+            (3, false, 9_000),
+            (4, true, 10_001),
+        ] {
+            insert(&scheduler, recording(id, snap, utc(due_at))).await;
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        assert_eq!(
+            scheduler
+                .snapshot_pass(
+                    utc(10_000),
+                    300,
+                    &counting(calls.clone(), Arc::new(AtomicBool::new(false)))
+                )
+                .await,
+            2,
+            "到期的两路；没开 snap 的和还没到期的都不取"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// 库里查不到节点（或查询失败）时退回 554，不让截图因为端口配置缺失而整条失败。
+    #[tokio::test]
+    async fn an_unknown_node_falls_back_to_the_default_rtsp_port() {
+        let pool = Pool::Sqlite(sqlx::SqlitePool::connect_lazy("sqlite::memory:").unwrap());
+        assert_eq!(rtsp_port(&pool, "192.168.1.10").await, 554);
     }
 }

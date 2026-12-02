@@ -81,9 +81,22 @@ pub struct ServerConfig {
     /// 容器内挂载点不同（但共享卷）的部署。默认不启用。
     #[serde(default)]
     pub record_root: Option<String>,
+    /// 录像计划「定时截图」的间隔（秒）。调度器一分钟一轮，实际取帧落在
+    /// 「不早于这个秒数的下一轮」。默认 300；配置值夹到 10 秒 … 1 天。
+    #[serde(default)]
+    pub timed_snapshot_interval_secs: Option<u64>,
+    /// 定时截图的保留天数（从今天往前数，含今天），由日志保留清理任务按
+    /// `log.cleanup_interval_hours` 的节奏清理。0 = 不清理。默认 30。
+    #[serde(default)]
+    pub timed_snapshot_retention_days: Option<u32>,
 }
 
 impl ServerConfig {
+    /// 定时截图默认 5 分钟一帧
+    pub const DEFAULT_TIMED_SNAPSHOT_INTERVAL_SECS: u64 = 300;
+    /// 定时截图默认保留 30 天
+    pub const DEFAULT_TIMED_SNAPSHOT_RETENTION_DAYS: u32 = 30;
+
     /// ZIP 打包产物目录（解析默认值）
     pub fn effective_download_dir(&self) -> std::path::PathBuf {
         std::path::PathBuf::from(
@@ -100,6 +113,20 @@ impl ServerConfig {
                 .clone()
                 .unwrap_or_else(|| "./data/snapshots".to_string()),
         )
+    }
+
+    /// 定时截图间隔（秒）：没配用默认值，配了也夹到 10 秒 … 1 天 ——
+    /// 比 10 秒还密没有意义（调度器一分钟才看一次），超过一天等于关掉却还占着开关。
+    pub fn effective_timed_snapshot_interval_secs(&self) -> u64 {
+        self.timed_snapshot_interval_secs
+            .unwrap_or(Self::DEFAULT_TIMED_SNAPSHOT_INTERVAL_SECS)
+            .clamp(10, 86_400)
+    }
+
+    /// 定时截图保留天数；0 表示不清理
+    pub fn effective_timed_snapshot_retention_days(&self) -> u32 {
+        self.timed_snapshot_retention_days
+            .unwrap_or(Self::DEFAULT_TIMED_SNAPSHOT_RETENTION_DAYS)
     }
 }
 
@@ -342,6 +369,43 @@ mod sip_config_tests {
                 .any(|line| line.trim() == "require_registered_invite = true"),
             "the shipped configuration must keep the INVITE gate on"
         );
+    }
+}
+
+#[cfg(test)]
+mod server_config_tests {
+    use super::ServerConfig;
+
+    fn server(json: serde_json::Value) -> ServerConfig {
+        serde_json::from_value(json).expect("server configuration should parse")
+    }
+
+    /// 旧配置文件里没有定时截图这两项：默认 5 分钟一帧、保留 30 天。
+    #[test]
+    fn timed_snapshot_settings_have_defaults() {
+        let cfg = server(serde_json::json!({ "port": 18080 }));
+        assert_eq!(cfg.effective_timed_snapshot_interval_secs(), 300);
+        assert_eq!(cfg.effective_timed_snapshot_retention_days(), 30);
+    }
+
+    /// 间隔夹到 10 秒 … 1 天（调度器一分钟才看一次，比 10 秒更密没有意义）；
+    /// 保留 0 天表示不清理，原样保留。
+    #[test]
+    fn timed_snapshot_interval_is_clamped_and_zero_retention_is_kept() {
+        let cfg = server(serde_json::json!({
+            "port": 18080,
+            "timed_snapshot_interval_secs": 1,
+            "timed_snapshot_retention_days": 0,
+        }));
+        assert_eq!(cfg.effective_timed_snapshot_interval_secs(), 10);
+        assert_eq!(cfg.effective_timed_snapshot_retention_days(), 0);
+
+        let cfg = server(serde_json::json!({ "port": 18080, "timed_snapshot_interval_secs": 120 }));
+        assert_eq!(cfg.effective_timed_snapshot_interval_secs(), 120);
+
+        let cfg =
+            server(serde_json::json!({ "port": 18080, "timed_snapshot_interval_secs": u64::MAX }));
+        assert_eq!(cfg.effective_timed_snapshot_interval_secs(), 86_400);
     }
 }
 

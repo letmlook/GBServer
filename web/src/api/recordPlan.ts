@@ -24,7 +24,7 @@ export interface RecordPlanItem {
 export interface RecordPlan {
   id?: number
   name?: string
-  /** 是否开启定时截图（保留了该字段，但服务端目前未接线） */
+  /** 是否开启定时截图：录像进行期间后端按 `server.timed_snapshot_interval_secs` 取一帧存盘，在回放页按天浏览 */
   snap?: boolean
   /** 关联通道数（服务端聚合返回） */
   channelCount?: number

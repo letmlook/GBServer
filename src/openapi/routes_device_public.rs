@@ -13,6 +13,9 @@ use super::{DocumentedRoutes, RoutesAccumulator};
 pub fn routes() -> DocumentedRoutes {
     let mut acc = RoutesAccumulator::default();
     acc.add(routes!(crate::handlers::device_query::get_snapshot_file));
+    acc.add(routes!(
+        crate::handlers::device_query::get_timed_snapshot_file
+    ));
 
     acc.finish()
 }

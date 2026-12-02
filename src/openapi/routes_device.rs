@@ -72,6 +72,7 @@ pub fn routes() -> DocumentedRoutes {
     acc.add(routes!(crate::handlers::device_query::get_play_url));
     acc.add(routes!(crate::handlers::device_query::get_ssrc));
     acc.add(routes!(crate::handlers::device_query::list_snapshots));
+    acc.add(routes!(crate::handlers::device_query::list_timed_snapshots));
     acc.add(routes!(crate::handlers::device_query::snap_path));
     acc.add(routes!(crate::handlers::device_query::snap_query));
     acc.add(routes!(crate::handlers::device_query::ssrc_query));

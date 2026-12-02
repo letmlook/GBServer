@@ -77,6 +77,45 @@
         </el-card>
       </el-col>
     </el-row>
+
+    <!-- 录像计划的定时截图：按天列出（随「检索」一起刷新，日期可单独改） -->
+    <el-card class="snap-card" v-loading="snapLoading">
+      <template #header>
+        <div class="snap-header">
+          <span>定时截图 · {{ snapDate }} 共 {{ snapshots.length }} 张</span>
+          <el-date-picker
+            v-model="snapDate"
+            type="date"
+            value-format="YYYY-MM-DD"
+            :clearable="false"
+            size="small"
+            style="width: 150px"
+            @change="loadSnapshots"
+          />
+        </div>
+      </template>
+      <div v-if="snapChannel" class="snap-sub mono">{{ snapChannel }}</div>
+      <el-empty
+        v-if="!snapLoading && snapshots.length === 0"
+        :image-size="60"
+        description="这一天没有定时截图（录像计划需开启「定时截图」）"
+      />
+      <div v-else class="snap-grid">
+        <div v-for="snap in snapshots" :key="snap.url" class="snap-item" @click="openSnap(snap)">
+          <img :src="snap.url" :alt="snap.time" loading="lazy" />
+          <span class="snap-time mono">{{ snap.time }}</span>
+        </div>
+      </div>
+    </el-card>
+
+    <el-dialog
+      v-model="snapPreviewOpen"
+      :title="snapPreview ? `${snapDate} ${snapPreview.time}` : ''"
+      width="860px"
+      @closed="snapPreview = null"
+    >
+      <img v-if="snapPreview" :src="snapPreview.url" class="snap-preview" :alt="snapPreview.time" />
+    </el-dialog>
   </div>
 </template>
 
@@ -93,6 +132,7 @@ import {
   speedPlayback,
   queryGbRecord
 } from '@/api/playback'
+import { listTimedSnapshots, type TimedSnapshot } from '@/api/live'
 
 const loading = ref(false)
 const playerLoading = ref(false)
@@ -224,6 +264,53 @@ async function onQuery() {
   } finally {
     loading.value = false
   }
+  // 截图卡片跟着检索刷新，日期用自己的（默认今天）
+  await loadSnapshots()
+}
+
+// ---- 定时截图卡片 ----
+const snapLoading = ref(false)
+const snapshots = ref<TimedSnapshot[]>([])
+const snapDate = ref(localDateText())
+const snapChannel = ref('')
+const snapPreviewOpen = ref(false)
+const snapPreview = ref<TimedSnapshot | null>(null)
+
+/** `YYYY-MM-DD`（本地时间的日历日；缺省今天）—— 与后端截图目录的日期同一口径 */
+function localDateText(date?: Date): string {
+  const d = date ?? new Date()
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+}
+
+async function loadSnapshots() {
+  const { deviceId, channelId } = form
+  if (!deviceId || !channelId) {
+    snapshots.value = []
+    snapChannel.value = ''
+    return
+  }
+  const date = snapDate.value
+  snapLoading.value = true
+  try {
+    const res = await listTimedSnapshots({ deviceId, channelId, date })
+    // 请求期间用户可能又改了日期：只认仍然对得上的那一次
+    if (snapDate.value !== date) return
+    snapshots.value = res.data?.list ?? []
+    snapChannel.value = `${deviceId} / ${channelId}`
+  } catch {
+    if (snapDate.value === date) {
+      snapshots.value = []
+      snapChannel.value = `${deviceId} / ${channelId}`
+    }
+  } finally {
+    snapLoading.value = false
+  }
+}
+
+function openSnap(snap: TimedSnapshot) {
+  snapPreview.value = snap
+  snapPreviewOpen.value = true
 }
 
 /** 与后端 SDP 时间解析一致：无时区的日期按 UTC 解释。 */
@@ -356,4 +443,12 @@ onBeforeUnmount(leavePlaybackPage)
 .seek { margin-top: 8px; }
 .play-url { margin-top: 6px; color: var(--el-text-color-secondary); font-size: var(--text-sm); word-break: break-all; }
 .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: var(--text-sm); }
+.snap-card { margin-top: 12px; }
+.snap-header { display: flex; justify-content: space-between; align-items: center; }
+.snap-sub { color: var(--el-text-color-secondary); margin-bottom: 8px; }
+.snap-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 10px; max-height: 420px; overflow-y: auto; }
+.snap-item { cursor: zoom-in; border: 1px solid var(--el-border-color-lighter); border-radius: 6px; overflow: hidden; background: #000; }
+.snap-item img { display: block; width: 100%; aspect-ratio: 16/9; object-fit: contain; }
+.snap-time { display: block; padding: 2px 6px; background: var(--el-fill-color-light); color: var(--el-text-color-regular); text-align: center; }
+.snap-preview { display: block; width: 100%; aspect-ratio: 16/9; object-fit: contain; background: #000; }
 </style>
