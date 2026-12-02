@@ -155,6 +155,14 @@ impl DeviceCommander {
         self.pending.pending_count()
     }
 
+    /// 等待中的请求表。`ResponseRouter` 按设备、SN、命令类型完成等待项时要用
+    /// **同一个**实例（`handle_message` 里与本 commander 共用的就是它）。
+    /// 只有测试直接拿它（`SipServer` 自己持有同一份），生产代码不走这里。
+    #[cfg(test)]
+    pub(crate) fn pending_requests(&self) -> Arc<PendingRequestManager> {
+        self.pending.clone()
+    }
+
     /// 下发失败时立即移除请求，避免后到回执命中旧等待项。
     pub fn cancel_pending(&self, req: &PendingRequest) -> bool {
         self.pending.cancel(&req.call_id)

@@ -34,6 +34,9 @@ pub enum PendingCmdType {
     MobilePosition,
     /// 查询设备当前报警（`<Query><CmdType>Alarm</CmdType>`，A.2.4.4）
     Alarm,
+    /// 查询通道的预置位列表（`<Query><CmdType>PresetQuery</CmdType>`）；
+    /// 应答里带若干 `<PresetsInfo>`
+    PresetQuery,
     /// 通用 SIP MESSAGE
     GenericMessage,
 }
@@ -49,6 +52,7 @@ impl PendingCmdType {
             PendingCmdType::RecordInfo => "RecordInfo",
             PendingCmdType::MobilePosition => "MobilePosition",
             PendingCmdType::Alarm => "Alarm",
+            PendingCmdType::PresetQuery => "PresetQuery",
             PendingCmdType::GenericMessage => "Message",
         }
     }
@@ -870,6 +874,7 @@ impl ResponseRouter {
             "MobilePosition" => Some(PendingCmdType::MobilePosition),
             // 设备对报警查询的应答同样是 `Response/CmdType=Alarm`
             "Alarm" => Some(PendingCmdType::Alarm),
+            "PresetQuery" => Some(PendingCmdType::PresetQuery),
             _ => None,
         };
 
@@ -886,6 +891,15 @@ impl ResponseRouter {
                 };
                 if req.cmd_type != pt {
                     return None;
+                }
+                // 预置位查询的应答里 `DeviceID` 是被查询的**通道**：同一台设备
+                // 两个通道先后查询、SN 撞上时，不能让甲通道的应答完成乙通道的等待。
+                if pt == PendingCmdType::PresetQuery {
+                    if let Some(expected) = req.expected_target.as_deref() {
+                        if extract_tag(body, "DeviceID") != Some(expected) {
+                            return None;
+                        }
+                    }
                 }
                 if matches!(
                     pt,

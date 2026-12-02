@@ -3418,10 +3418,14 @@ impl SipServer {
                     .await?;
                     return Ok(());
                 }
-                Some("DeviceControl") | Some("DeviceConfig") | Some("ConfigDownload")
+                Some("DeviceControl")
+                | Some("DeviceConfig")
+                | Some("ConfigDownload")
+                | Some("PresetQuery")
                     if body_is_response =>
                 {
-                    // PendingResponseRouter 已按设备、命令类型和 SN 处理结果。
+                    // PendingResponseRouter 已按设备、命令类型和 SN 处理结果
+                    // （预置位查询还核对应答里的 DeviceID 是不是被查询的通道）。
                     // MESSAGE 本身仍需 200 OK，且不要落入未知报文日志。
                     ack_message!();
                 }
@@ -6991,6 +6995,44 @@ f=v/1/96/1/2/1/1/0
 </Query>"#,
             sn,
             quick_xml::escape::escape(target_id)
+        );
+
+        self.send_message_to_device(
+            device_id,
+            SipMethod::Message,
+            Some(&body),
+            Some("Application/MANSCDP+xml"),
+        )
+        .await
+    }
+
+    /// 发送「预置位查询」（GB/T 28181：`<Query><CmdType>PresetQuery</CmdType>`）。
+    ///
+    /// `DeviceID` 填**被查询的通道**；设备用同一 SN 回一份带若干 `<PresetsInfo>` 的
+    /// MESSAGE，`PendingResponseRouter` 按 `CmdType=PresetQuery` + SN + 通道命中
+    /// `register_channel_query_with_receiver(.., PendingCmdType::PresetQuery)` 登记的
+    /// 等待方。`sn` 必须与登记 pending 时是同一个值（语义同
+    /// [`Self::send_device_info_query`]）。
+    pub async fn send_preset_query(
+        &self,
+        device_id: &str,
+        channel_id: &str,
+        sn: u32,
+    ) -> Result<()> {
+        let sn = if sn == 0 {
+            chrono::Utc::now().timestamp() as u32
+        } else {
+            sn
+        };
+        let body = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<Query>
+<CmdType>PresetQuery</CmdType>
+<SN>{}</SN>
+<DeviceID>{}</DeviceID>
+</Query>"#,
+            sn,
+            quick_xml::escape::escape(channel_id)
         );
 
         self.send_message_to_device(

@@ -94,6 +94,11 @@ class DeviceConfig:
     # 目录应答里声明的总包数（0 = 按实际分页数）。
     # 设成比实际发包数更大的值，可验证平台侧"分页不完整"的超时收尾。
     catalog_sum_num_override: int = 0
+    # 「预置位查询」应答里返回的预置位个数（0 = 一个都没有）。真实设备按国标
+    # 回 PresetQuery 应答，带 SumNum 与若干 PresetsInfo。
+    preset_count: int = 2
+    # PresetQuery 应答延迟（毫秒），用于验证平台的等待预算
+    preset_query_delay_ms: int = 0
     # 收到 PLAY INVITE 后是否**真的推 RTP/PS**到平台宣告的收流端口。
     # 关掉时只做信令，平台会一直等媒体（用于单独验证信令链路的场景）。
     send_rtp: bool = False
@@ -1121,6 +1126,8 @@ class SipDeviceMock:
             await self._reply_mobile_position(msg, addr)
         elif "<CmdType>ConfigDownload</CmdType>" in body:
             await self._reply_config_download(msg, addr)
+        elif "<CmdType>PresetQuery</CmdType>" in body:
+            await self._reply_preset_query(msg, addr)
         elif "<CmdType>RecordInfo</CmdType>" in body:
             await self._reply_record_info(msg, addr)
         elif "<CmdType>Alarm</CmdType>" in body:
@@ -1353,6 +1360,57 @@ class SipDeviceMock:
             await asyncio.sleep(self.config_result_delay_ms / 1000)
         self.transport.sendto(payload.encode(), addr)
         log.info("ConfigDownload(%s) 应答已发送 sn=%s", config_type, sn)
+
+    async def _reply_preset_query(self, msg: str, addr: tuple):
+        """应答「预置位查询」（GB/T 28181 的 PresetQuery）。
+
+        应答里 `DeviceID` 是**被查询的通道**（不是设备），`SN` 回显查询的 SN，
+        `SumNum` 等于 PresetsInfo 的个数；`--preset-count` 控制个数（0 = 没有）。
+
+        与真实设备一致：先对这条 MESSAGE 回 `200 OK`，再单独发一条 MESSAGE 应答。
+        不回 200 OK 的话平台会按 RFC 3261 的非 INVITE 定时器重传查询（实测 8 秒内 5 次）。
+        """
+        await self._reply_empty_ok(msg, addr)
+        body_in = msg.split("\r\n\r\n", 1)[1] if "\r\n\r\n" in msg else ""
+        sn = self._extract_xml_value(body_in, "SN") or "1"
+        target = self._extract_xml_value(body_in, "DeviceID") or self.cfg.device_id
+        call_id = self._extract_header(msg, "Call-ID", "")
+        cseq = self.state.next_cseq()
+        realm = realm_from_device_id(self.cfg.device_id)
+        local = self.transport.get_extra_info("sockname")
+        items = "".join(
+            f"<PresetsInfo><PresetNum>{n}</PresetNum>"
+            f"<PresetName>预置位{n}</PresetName><PresetStatus>0</PresetStatus></PresetsInfo>\r\n"
+            for n in range(1, self.cfg.preset_count + 1)
+        )
+        body = (
+            '<?xml version="1.0" encoding="UTF-8"?>\r\n'
+            '<Response>\r\n'
+            '<CmdType>PresetQuery</CmdType>\r\n'
+            f'<SN>{sn}</SN>\r\n'
+            f'<DeviceID>{target}</DeviceID>\r\n'
+            '<Result>OK</Result>\r\n'
+            f'<SumNum>{self.cfg.preset_count}</SumNum>\r\n'
+            f'{items}'
+            '</Response>\r\n'
+        )
+        branch = make_branch()
+        payload = (
+            f"MESSAGE sip:{realm}@{self.server_addr[0]}:{self.server_addr[1]} {SIP_VERSION}\r\n"
+            f"Via: {SIP_VERSION}/UDP {local[0]}:{local[1]};rport;branch={branch}\r\n"
+            f"From: <sip:{self.cfg.device_id}@{realm}>;tag={uuid.uuid4().hex[:8]}\r\n"
+            f"To: <sip:{realm}@{realm}>\r\n"
+            f"Call-ID: {call_id}\r\n"
+            f"CSeq: {cseq} MESSAGE\r\n"
+            f"Content-Type: Application/MANSCDP+XML\r\n"
+            f"Content-Length: {len(body.encode())}\r\n"
+            f"\r\n{body}"
+        )
+        if self.cfg.preset_query_delay_ms:
+            await asyncio.sleep(self.cfg.preset_query_delay_ms / 1000)
+        self.transport.sendto(payload.encode(), addr)
+        log.info("PresetQuery 应答已发送 sn=%s target=%s presets=%d",
+                 sn, target, self.cfg.preset_count)
 
     async def _reply_alarm_query(self, msg: str, addr: tuple):
         """应答「设备当前报警查询」，返回两条报警（覆盖解析与过滤验证）。"""
@@ -1972,6 +2030,10 @@ def main():
                         help="发送同一设备层回执的次数，用于重复回执测试")
     parser.add_argument("--config-result-delay-ms", type=int, default=0,
                         help="ConfigDownload 回执延迟，11000 可测试 15 秒等待预算")
+    parser.add_argument("--preset-count", type=int, default=2,
+                        help="PresetQuery 应答里的预置位个数（0 = 一个都没有）")
+    parser.add_argument("--preset-query-delay-ms", type=int, default=0,
+                        help="PresetQuery 应答延迟的毫秒数，可测试平台的等待预算")
     args = parser.parse_args()
 
     if args.control_result_delay_ms < 0 or args.config_result_delay_ms < 0 or not 1 <= args.control_result_repeats <= 3:
@@ -1998,6 +2060,8 @@ def main():
         invite_status=args.invite_status,
     )
 
+    cfg.preset_count = args.preset_count
+    cfg.preset_query_delay_ms = args.preset_query_delay_ms
     cfg.send_rtp = args.send_rtp
     cfg.rtp_stop_file = args.rtp_stop_file
     cfg.keep_rtp_after_bye = args.keep_rtp_after_bye

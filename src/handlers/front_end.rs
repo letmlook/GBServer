@@ -567,7 +567,77 @@ pub async fn focus(
 }
 
 // ========== Preset ==========
-/// GET /api/front-end/preset/query/{device_id}/{channel_device_id}
+/// 预置位查询的等待预算（秒）。列表类操作不宜让页面久等：默认 5 秒，夹在 1 … 15。
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+pub struct PresetListQuery {
+    #[serde(alias = "timeoutSecs")]
+    pub timeout_secs: Option<u64>,
+}
+
+/// 从 PresetQuery 的应答里取出预置位列表。
+///
+/// 设备的应答形如：
+///
+/// ```xml
+/// <Response><CmdType>PresetQuery</CmdType><SN>7</SN><DeviceID>3402…</DeviceID>
+/// <Result>OK</Result><SumNum>2</SumNum>
+/// <PresetsInfo><PresetNum>1</PresetNum><PresetName>东门</PresetName></PresetsInfo>
+/// <PresetsInfo><PresetNum>2</PresetNum><PresetName>西门</PresetName></PresetsInfo></Response>
+/// ```
+///
+/// 只认 `PresetNum` 在 1 … 255 的条目（设置 / 调用 / 删除三处也只收这个范围）；
+/// 没有 `PresetName` 的给空串。
+pub fn parse_presets_info(xml: &str) -> serde_json::Value {
+    use crate::sip::gb28181::xml_parser::XmlParser;
+    const CLOSE: &str = "</PresetsInfo>";
+    let mut out: Vec<serde_json::Value> = Vec::new();
+    let mut rest = xml;
+    while let Some(start) = rest.find("<PresetsInfo") {
+        let after = &rest[start + "<PresetsInfo".len()..];
+        // 兼容 `<PresetsInfo>` 与带属性的 `<PresetsInfo Num="1">`
+        let Some(open_end) = after.find('>') else {
+            break;
+        };
+        let inner = &after[open_end + 1..];
+        let Some(end) = inner.find(CLOSE) else {
+            break;
+        };
+        let item = &inner[..end];
+        let valid_number = |text: Option<String>| {
+            text.and_then(|v| v.trim().parse::<u32>().ok())
+                .filter(|n| (1..=255).contains(n))
+        };
+        if let Some(num) = valid_number(XmlParser::find_first_element(item, "PresetNum")) {
+            out.push(serde_json::json!({
+                "presetId": num,
+                "presetName": XmlParser::find_first_element(item, "PresetName").unwrap_or_default(),
+            }));
+        }
+        rest = &inner[end + CLOSE.len()..];
+    }
+    serde_json::Value::Array(out)
+}
+
+fn preset_query_unsent(msg: &str) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "code": 0,
+        "data": [],
+        "msg": msg,
+        "sipSent": false,
+        "deviceResult": {"status": "not_sent"},
+    }))
+}
+
+/// GET /api/front-end/preset/query/{device_id}/{channel_device_id}?timeoutSecs=5
+///
+/// 下发国标「预置位查询」并**等设备应答**，返回该通道的预置位列表。
+///
+/// 此前发的是厂商私有的 `<PTZCmd Query="PresetList"/>`，应答从来不解析，
+/// `data` 恒为 `[]` —— 页面上永远看不到预置位。
+///
+/// `data` 是 `[{presetId, presetName}]`；设备没在预算内应答时是空列表，并由
+/// `deviceResult.status` 说明原因（`confirmed` / `rejected` / `unconfirmed` /
+/// `not_sent`），与设备控制类接口同一套口径。
 #[utoipa::path(
     get,
     path = "/api/front-end/preset/query/{device_id}/{channel_device_id}",
@@ -576,11 +646,13 @@ pub async fn focus(
     params(
         ("device_id" = String, Path, description = "设备国标编号"),
         ("channel_device_id" = String, Path, description = "通道国标编号"),
+        PresetListQuery,
     ),
     responses(
-        (status = 200, description = "下发预置位查询命令（设备不在线时也返回空列表）",
+        (status = 200, description = "预置位列表与设备应答状态",
          body = serde_json::Value,
-         example = json!({"code":0,"data":[],"msg":"预置位查询命令已发送"})),
+         example = json!({"code":0,"msg":"成功","data":[{"presetId":1,"presetName":"预置位1"}],
+                          "sipSent":true,"deviceResult":{"status":"confirmed"}})),
         (status = 401, description = "未鉴权"),
     ),
     security(("access_token" = [])),
@@ -588,32 +660,71 @@ pub async fn focus(
 pub async fn preset_query(
     State(state): State<AppState>,
     Path((device_id, channel_device_id)): Path<(String, String)>,
+    Query(q): Query<PresetListQuery>,
 ) -> Json<serde_json::Value> {
     tracing::info!(
         "Preset query: device={}, channel={}",
         device_id,
         channel_device_id
     );
+    let timeout_secs = q.timeout_secs.unwrap_or(5).clamp(1, 15);
 
-    let body = r#"<PTZCmd Query="PresetList"/>"#.to_string();
-    match send_via_sip(
-        &state,
+    let Some(ref sip_server) = state.sip_server else {
+        return preset_query_unsent("SIP 服务未启动");
+    };
+    let server = &**sip_server;
+    // 与 `send_via_sip` 同口径：设备须已注册、在线且有信令地址
+    let registered = server
+        .device_manager()
+        .get(&device_id)
+        .await
+        .map(|device| device.online && device.addr.is_some())
+        .unwrap_or(false);
+    if !registered {
+        return preset_query_unsent("设备不在线或未注册");
+    }
+
+    // SN「登记用哪个、发出就用哪个、设备回显也就是哪个」—— Call-ID 对不上时
+    // 唯一的关联依据
+    let sn = crate::sip::server::next_sip_command_sn();
+    let commander = server.device_commander();
+    let (req, rx) = commander.register_channel_query_with_receiver(
         &device_id,
         &channel_device_id,
-        "DeviceControl",
-        &body,
-    )
-    .await
+        sn,
+        crate::sip::gb28181::PendingCmdType::PresetQuery,
+    );
+    if let Err(e) = server
+        .send_preset_query(&device_id, &channel_device_id, sn)
+        .await
     {
-        Ok(()) => Json(serde_json::json!({
-            "code": 0,
-            "data": [],
-            "msg": "预置位查询命令已发送"
-        })),
+        commander.cancel_pending(&req);
+        return preset_query_unsent(&format!("预置位查询发送失败: {}", e));
+    }
+
+    match commander.await_response(req, rx, timeout_secs).await {
+        Ok(xml) => {
+            let presets = parse_presets_info(&xml);
+            // MANSCDP 的 Result 只有 OK / ERROR（个别设备不带 Result 也照常给列表）
+            let confirmed = !matches!(
+                crate::sip::gb28181::xml_parser::XmlParser::find_first_element(&xml, "Result")
+                    .as_deref(),
+                Some("ERROR")
+            );
+            Json(serde_json::json!({
+                "code": 0,
+                "data": presets,
+                "msg": if confirmed { "成功" } else { "设备返回错误" },
+                "sipSent": true,
+                "deviceResult": {"status": if confirmed { "confirmed" } else { "rejected" }},
+            }))
+        }
         Err(_) => Json(serde_json::json!({
             "code": 0,
             "data": [],
-            "msg": "设备不在线，返回空列表"
+            "msg": format!("设备未在 {timeout_secs} 秒内应答预置位查询"),
+            "sipSent": true,
+            "deviceResult": {"status": "unconfirmed"},
         })),
     }
 }
@@ -1646,5 +1757,285 @@ mod front_end_query_alias_tests {
 
         let q: WiperQuery = serde_json::from_value(serde_json::json!({"cmd": "off"})).unwrap();
         assert_eq!(q.command.as_deref(), Some("off"));
+    }
+}
+
+#[cfg(test)]
+mod preset_query_tests {
+    use super::*;
+    use crate::sip::gb28181::{PendingCmdType, ResponseRouter, XmlParser};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::net::UdpSocket;
+
+    const DEV: &str = "34020000001320000001";
+    const CH: &str = "34020000001310000001";
+
+    /// 一份标准的 PresetQuery 应答（设备回给平台的 MESSAGE 正文）。
+    fn answer(sn: u32, target: &str, result: &str, presets: &[(u32, &str)]) -> String {
+        let items: String = presets
+            .iter()
+            .map(|(num, name)| {
+                format!("<PresetsInfo><PresetNum>{num}</PresetNum><PresetName>{name}</PresetName></PresetsInfo>")
+            })
+            .collect();
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<Response><CmdType>PresetQuery</CmdType><SN>{sn}</SN><DeviceID>{target}</DeviceID>
+<Result>{result}</Result><SumNum>{}</SumNum>{items}</Response>"#,
+            presets.len()
+        )
+    }
+
+    #[test]
+    fn parses_presets_in_document_order() {
+        let xml = answer(7, CH, "OK", &[(1, "东门"), (2, "西门")]);
+        assert_eq!(
+            parse_presets_info(&xml),
+            serde_json::json!([
+                {"presetId": 1, "presetName": "东门"},
+                {"presetId": 2, "presetName": "西门"},
+            ])
+        );
+    }
+
+    /// 带属性的 `<PresetsInfo Num="1">`、没有名字的条目、XML 实体都要认。
+    #[test]
+    fn accepts_attributes_entities_and_nameless_entries() {
+        let xml = r#"<Response><Result>OK</Result>
+<PresetsInfo Num="1"><PresetNum> 3 </PresetNum><PresetName>A&amp;B</PresetName></PresetsInfo>
+<PresetsInfo><PresetNum>4</PresetNum></PresetsInfo></Response>"#;
+        assert_eq!(
+            parse_presets_info(xml),
+            serde_json::json!([
+                {"presetId": 3, "presetName": "A&B"},
+                {"presetId": 4, "presetName": ""},
+            ])
+        );
+    }
+
+    /// 预置位设置 / 调用 / 删除只收 1 … 255，列表里同样只认这个范围。
+    #[test]
+    fn skips_entries_with_unusable_numbers() {
+        let xml = r#"<Response><Result>OK</Result>
+<PresetsInfo><PresetNum>0</PresetNum><PresetName>零</PresetName></PresetsInfo>
+<PresetsInfo><PresetNum>256</PresetNum><PresetName>溢出</PresetName></PresetsInfo>
+<PresetsInfo><PresetNum>x</PresetNum><PresetName>非数字</PresetName></PresetsInfo>
+<PresetsInfo><PresetName>没有编号</PresetName></PresetsInfo>
+<PresetsInfo><PresetNum>255</PresetNum><PresetName>最后一个</PresetName></PresetsInfo></Response>"#;
+        assert_eq!(
+            parse_presets_info(xml),
+            serde_json::json!([{"presetId": 255, "presetName": "最后一个"}])
+        );
+        assert_eq!(
+            parse_presets_info("<Response><Result>OK</Result></Response>"),
+            serde_json::json!([])
+        );
+        assert_eq!(parse_presets_info(""), serde_json::json!([]));
+    }
+
+    /// 起一台「假设备」：一个 UDP socket 充当设备的信令地址，平台上跑着
+    /// 真的 SIP 服务端，查询经 UDP 真的发到这个 socket。
+    struct Rig {
+        state: AppState,
+        sip: Arc<crate::sip::SipServer>,
+        device: Arc<UdpSocket>,
+    }
+
+    async fn rig() -> Rig {
+        let mut state = crate::test_support::app_state().await;
+        let device = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let sip = Arc::new(crate::sip::SipServer::new(
+            crate::config::SipConfig::default(),
+            state.pool.clone(),
+            None,
+        ));
+        *sip.socket().write().await = Some(Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()));
+        sip.device_manager()
+            .register(DEV, device.local_addr().unwrap())
+            .await;
+        let server = sip.clone();
+        tokio::spawn(async move {
+            let _ = server.run().await;
+        });
+        state.sip_server = Some(sip.clone());
+        Rig { state, sip, device }
+    }
+
+    fn spawn_query(
+        state: AppState,
+        timeout_secs: u64,
+    ) -> tokio::task::JoinHandle<Json<serde_json::Value>> {
+        tokio::spawn(async move {
+            preset_query(
+                State(state),
+                Path((DEV.to_string(), CH.to_string())),
+                Query(PresetListQuery {
+                    timeout_secs: Some(timeout_secs),
+                }),
+            )
+            .await
+        })
+    }
+
+    /// 读到平台发来的那条查询，返回它的 SN。
+    async fn read_query(device: &UdpSocket) -> (String, u32) {
+        let mut buf = vec![0u8; 4096];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(5), device.recv_from(&mut buf))
+            .await
+            .expect("平台应在 5 秒内发出预置位查询")
+            .unwrap();
+        let text = String::from_utf8_lossy(&buf[..n]).to_string();
+        let sn = XmlParser::find_first_element(&text, "SN")
+            .expect("查询里要有 SN")
+            .parse()
+            .unwrap();
+        (text, sn)
+    }
+
+    /// **回归**：此前发的是厂商私有的 `<PTZCmd Query="PresetList"/>`，应答从不解析，
+    /// `data` 恒为空。现在发国标 PresetQuery，并把设备应答里的列表返回给调用方。
+    #[tokio::test]
+    async fn the_device_answer_becomes_the_preset_list() {
+        let Rig { state, sip, device } = rig().await;
+        let commander = sip.device_commander();
+        let router = ResponseRouter::new(commander.pending_requests());
+        let handler = spawn_query(state, 5);
+
+        let (query, sn) = read_query(&device).await;
+        assert!(query.contains("<CmdType>PresetQuery</CmdType>"), "{query}");
+        assert!(
+            query.contains(&format!("<DeviceID>{CH}</DeviceID>")),
+            "DeviceID 填被查询的通道，不是设备"
+        );
+        assert!(!query.contains("PresetList"), "不再是厂商私有的查询");
+        assert_eq!(commander.pending_count(), 1, "发出前已登记等待项");
+
+        router.route_message_response_with_device(
+            &answer(sn, CH, "OK", &[(1, "东门"), (2, "西门")]),
+            "msg_device_answer",
+            DEV,
+        );
+        let json = handler.await.unwrap().0;
+        assert_eq!(json["code"], 0);
+        assert_eq!(json["sipSent"], true);
+        assert_eq!(json["deviceResult"]["status"], "confirmed");
+        assert_eq!(
+            json["data"],
+            serde_json::json!([{"presetId": 1, "presetName": "东门"}, {"presetId": 2, "presetName": "西门"}])
+        );
+        assert_eq!(commander.pending_count(), 0, "应答后等待项已移除");
+    }
+
+    /// 同一台设备另一个通道的应答（SN 相同）不能完成本通道的等待。
+    #[tokio::test]
+    async fn an_answer_for_another_channel_does_not_complete_the_query() {
+        let Rig { state, sip, device } = rig().await;
+        let commander = sip.device_commander();
+        let router = ResponseRouter::new(commander.pending_requests());
+        let handler = spawn_query(state, 5);
+        let (_, sn) = read_query(&device).await;
+
+        let other = answer(sn, "34020000001310000002", "OK", &[(9, "别的通道")]);
+        assert!(
+            router
+                .route_message_response_with_device(&other, "msg_other", DEV)
+                .is_none(),
+            "DeviceID 不是被查询的通道：路由不认"
+        );
+        assert_eq!(commander.pending_count(), 1, "等待项还在");
+        assert!(!handler.is_finished(), "handler 还在等");
+
+        router.route_message_response_with_device(
+            &answer(sn, CH, "OK", &[(1, "本通道")]),
+            "msg_mine",
+            DEV,
+        );
+        let json = handler.await.unwrap().0;
+        assert_eq!(json["data"][0]["presetName"], "本通道");
+    }
+
+    /// 设备回 `Result=ERROR`：列表为空，状态是 `rejected`，不是「没应答」。
+    #[tokio::test]
+    async fn a_device_error_is_reported_as_rejected() {
+        let Rig { state, sip, device } = rig().await;
+        let commander = sip.device_commander();
+        let router = ResponseRouter::new(commander.pending_requests());
+        let handler = spawn_query(state, 5);
+        let (_, sn) = read_query(&device).await;
+        router.route_message_response_with_device(&answer(sn, CH, "ERROR", &[]), "e", DEV);
+        let json = handler.await.unwrap().0;
+        assert_eq!(json["deviceResult"]["status"], "rejected");
+        assert_eq!(json["data"], serde_json::json!([]));
+        assert_eq!(json["code"], 0, "契约不变：仍是 code 0 + 空列表");
+    }
+
+    /// 设备不应答：等满预算后回空列表 + `unconfirmed`，不把「没等到」说成「没有预置位」。
+    #[tokio::test]
+    async fn a_silent_device_is_unconfirmed_after_the_budget() {
+        let Rig { state, sip, device } = rig().await;
+        let started = std::time::Instant::now();
+        let handler = spawn_query(state, 1);
+        let _ = read_query(&device).await;
+        let json = handler.await.unwrap().0;
+        assert_eq!(json["deviceResult"]["status"], "unconfirmed");
+        assert_eq!(json["data"], serde_json::json!([]));
+        assert!(
+            json["msg"].as_str().unwrap().contains("1 秒"),
+            "{}",
+            json["msg"]
+        );
+        assert!(
+            started.elapsed() >= Duration::from_secs(1),
+            "至少等满了预算"
+        );
+        assert_eq!(
+            sip.device_commander().pending_count(),
+            0,
+            "超时后等待项已移除"
+        );
+    }
+
+    /// 等待预算夹在 1 … 15 秒：传 0 也至少等 1 秒（不是立刻放弃）。
+    #[tokio::test]
+    async fn a_zero_budget_is_clamped_to_one_second() {
+        let Rig { state, sip, device } = rig().await;
+        let handler = spawn_query(state, 0);
+        let _ = read_query(&device).await;
+        let started = std::time::Instant::now();
+        let json = handler.await.unwrap().0;
+        assert_eq!(json["deviceResult"]["status"], "unconfirmed");
+        assert!(
+            json["msg"].as_str().unwrap().contains("1 秒"),
+            "{}",
+            json["msg"]
+        );
+        assert!(started.elapsed() >= Duration::from_millis(900));
+        assert_eq!(sip.device_commander().pending_count(), 0);
+    }
+
+    /// 设备离线：不发查询、不登记等待项，状态 `not_sent`。
+    #[tokio::test]
+    async fn an_offline_device_is_not_sent() {
+        let mut state = crate::test_support::app_state().await;
+        let sip = Arc::new(crate::sip::SipServer::new(
+            crate::config::SipConfig::default(),
+            state.pool.clone(),
+            None,
+        ));
+        *sip.socket().write().await = Some(Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()));
+        state.sip_server = Some(sip.clone());
+        let json = preset_query(
+            State(state),
+            Path((DEV.to_string(), CH.to_string())),
+            Query(PresetListQuery { timeout_secs: None }),
+        )
+        .await
+        .0;
+        assert_eq!(json["deviceResult"]["status"], "not_sent");
+        assert_eq!(json["sipSent"], false);
+        assert_eq!(json["data"], serde_json::json!([]));
+        assert_eq!(sip.device_commander().pending_count(), 0);
+        let _ = PendingCmdType::PresetQuery.cmd_type_str();
     }
 }
