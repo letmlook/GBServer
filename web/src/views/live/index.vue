@@ -68,7 +68,7 @@
           </div>
           <div v-else>
             <!-- 通道信息条：只显示通道名 / 国标 ID / 播放状态。
-                 云台与对讲已从本页移除 —— 云台在「通道播放」对话框里提供。 -->
+                 云台与对讲都在「通道播放」对话框里提供。 -->
             <div class="player-bar">
               <div class="player-bar__left">
                 <span class="player-title">{{ currentChannel.name }}</span>

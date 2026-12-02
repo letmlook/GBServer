@@ -289,6 +289,14 @@
               </el-button-group>
             </div>
           </div>
+
+          <!-- 语音对讲：麦克风 → WebSocket → 后端 G.711A/RTP → 设备。
+               TalkPanel 组件早就写好了，却一直没有页面挂载它（直播页把对讲移走后
+               没有落到这里），界面上根本用不了对讲。 -->
+          <div class="ptz-talk">
+            <span class="ptz-lens__label">对讲</span>
+            <TalkPanel :device-id="channel?.deviceId ?? ''" :channel-id="channel?.channelId ?? ''" />
+          </div>
         </section>
       </div>
 
@@ -372,6 +380,7 @@ import {
   ZoomIn,
   ZoomOut
 } from '@element-plus/icons-vue'
+import TalkPanel from '@/components/TalkPanel/index.vue'
 
 // 4 个斜向箭头：Element Plus icons 没现成的，自绘 SVG 当 :icon 用。
 // viewBox=0 0 24 24 与 Element Plus 的 chevron 保持一致。
@@ -1483,6 +1492,14 @@ async function onSnap() {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--border-subtle);
+}
+/* 语音对讲一行：标签列宽与上面的变倍 / 聚焦 / 光圈对齐 */
+.ptz-talk {
+  display: grid;
+  grid-template-columns: 56px 1fr;
+  align-items: center;
   padding-top: 10px;
   border-top: 1px dashed var(--border-subtle);
 }
