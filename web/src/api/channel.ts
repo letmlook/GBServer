@@ -143,3 +143,25 @@ export interface Channel {
   createTime?: string
   updateTime?: string
 }
+
+export function setChannelAssignment(
+  kind: 'group' | 'region',
+  operation: 'add' | 'delete',
+  data: ({ channel_ids: number[] } | { device_ids: string[] }) & {
+    civil_code?: string; parent_id?: number; business_group?: string
+  }
+) {
+  return request<ApiResult<{ affected: number }>>({
+    method: 'post',
+    url: `/common/channel/${kind}/${"device_ids" in data ? "device/" : ""}${operation}`,
+    data
+  })
+}
+
+export function getChannelAnomalies(kind: 'civilCode' | 'parent', page: number, count: number) {
+  return request<ApiResult<{ list: Channel[]; total: number }>>({
+    method: 'get',
+    url: `/common/channel/${kind}/unusual/list`,
+    params: { page, count }
+  })
+}

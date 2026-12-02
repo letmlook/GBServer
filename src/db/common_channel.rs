@@ -1,5 +1,5 @@
 use crate::db::device::{DeviceChannel, DEVICE_CHANNEL_SELECT_COLUMNS, NOT_CATALOG_REGION};
-use crate::db::Pool;
+use crate::db::{Dialect, Pool};
 
 pub async fn get_by_id(pool: &Pool, id: i64) -> sqlx::Result<Option<DeviceChannel>> {
     // `{}` = 运行期拼进去的列名；`?` = 占位符 —— 占位符形态由 **pool 自己的
@@ -231,14 +231,55 @@ pub async fn add(pool: &Pool, f: &ChannelWriteFields<'_>, now: &str) -> sqlx::Re
     Ok(id)
 }
 
+fn invalid_civil_code(dialect: Dialect) -> &'static str {
+    match dialect {
+        Dialect::Postgres => "(civil_code IS NULL OR civil_code !~ '^([0-9]{6}|[0-9]{8})$')",
+        Dialect::MySql => "(civil_code IS NULL OR NOT (civil_code REGEXP '^([0-9]{6}|[0-9]{8})$'))",
+        Dialect::Sqlite => {
+            "(civil_code IS NULL OR LENGTH(civil_code) NOT IN (6, 8) OR civil_code GLOB '*[^0-9]*')"
+        }
+    }
+}
+
+fn invalid_parent(dialect: Dialect) -> String {
+    let group_id = match dialect {
+        // Compare decimal IDs byte-for-byte even when the connection uses a different collation.
+        Dialect::MySql => "CAST(g.id AS BINARY)",
+        _ => "CAST(g.id AS TEXT)",
+    };
+    let parent = "gb_device_channel.parent_id";
+    format!(
+        "({parent} IS NULL OR {parent} IN ('', '0') OR (
+            {parent} <> COALESCE(gb_device_channel.device_id, '')
+            AND NOT EXISTS (
+                SELECT 1 FROM gb_device_channel p
+                WHERE p.device_id = gb_device_channel.device_id
+                  AND p.gb_device_id = {parent} AND p.id <> gb_device_channel.id
+            )
+            AND NOT EXISTS (
+                SELECT 1 FROM gb_catalog_region r
+                WHERE r.device_id = gb_device_channel.device_id AND r.region_id = {parent}
+            )
+            AND NOT EXISTS (
+                SELECT 1 FROM gb_common_group g
+                WHERE g.device_id = {parent} OR {group_id} = {parent}
+            )
+            AND NOT EXISTS (
+                SELECT 1 FROM gb_common_region r WHERE r.device_id = {parent}
+            )
+        ))"
+    )
+}
+
 pub async fn get_unusual_civilcode(
     pool: &Pool,
     page: u32,
     count: u32,
 ) -> sqlx::Result<Vec<DeviceChannel>> {
     let offset = crate::pagination::offset(page, count);
+    let invalid = invalid_civil_code(pool.dialect());
     let sql = pool
-        .sql(&format!("SELECT {{}} FROM gb_device_channel WHERE (civil_code IS NULL OR civil_code = '') AND {NOT_CATALOG_REGION} ORDER BY id LIMIT ? OFFSET ?"))
+        .sql(&format!("SELECT {{}} FROM gb_device_channel WHERE {invalid} AND {NOT_CATALOG_REGION} ORDER BY id LIMIT ? OFFSET ?"))
         .replace("{}", DEVICE_CHANNEL_SELECT_COLUMNS);
     return crate::dispatch!(pool, |p| {
         sqlx::query_as::<_, DeviceChannel>(&sql)
@@ -249,8 +290,11 @@ pub async fn get_unusual_civilcode(
 }
 
 pub async fn count_unusual_civilcode(pool: &Pool) -> sqlx::Result<i64> {
+    let invalid = invalid_civil_code(pool.dialect());
     let sql = pool
-        .sql(&format!("SELECT COUNT(*) FROM gb_device_channel WHERE (civil_code IS NULL OR civil_code = '') AND {NOT_CATALOG_REGION}"))
+        .sql(&format!(
+            "SELECT COUNT(*) FROM gb_device_channel WHERE {invalid} AND {NOT_CATALOG_REGION}"
+        ))
         .into_owned();
     return crate::dispatch!(pool, |p| {
         sqlx::query_scalar::<_, i64>(&sql).fetch_one(p)
@@ -275,8 +319,9 @@ pub async fn get_unusual_parent(
     count: u32,
 ) -> sqlx::Result<Vec<DeviceChannel>> {
     let offset = crate::pagination::offset(page, count);
+    let invalid = invalid_parent(pool.dialect());
     let sql = pool
-        .sql(&format!("SELECT {{}} FROM gb_device_channel WHERE (parent_id IS NULL OR parent_id = '0') AND {NOT_CATALOG_REGION} ORDER BY id LIMIT ? OFFSET ?"))
+        .sql(&format!("SELECT {{}} FROM gb_device_channel WHERE {invalid} AND {NOT_CATALOG_REGION} ORDER BY id LIMIT ? OFFSET ?"))
         .replace("{}", DEVICE_CHANNEL_SELECT_COLUMNS);
     return crate::dispatch!(pool, |p| {
         sqlx::query_as::<_, DeviceChannel>(&sql)
@@ -287,8 +332,11 @@ pub async fn get_unusual_parent(
 }
 
 pub async fn count_unusual_parent(pool: &Pool) -> sqlx::Result<i64> {
+    let invalid = invalid_parent(pool.dialect());
     let sql = pool
-        .sql(&format!("SELECT COUNT(*) FROM gb_device_channel WHERE (parent_id IS NULL OR parent_id = '0') AND {NOT_CATALOG_REGION}"))
+        .sql(&format!(
+            "SELECT COUNT(*) FROM gb_device_channel WHERE {invalid} AND {NOT_CATALOG_REGION}"
+        ))
         .into_owned();
     return crate::dispatch!(pool, |p| {
         sqlx::query_scalar::<_, i64>(&sql).fetch_one(p)

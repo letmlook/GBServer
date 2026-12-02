@@ -1814,7 +1814,7 @@ pub struct BasicParamQuery {
 pub(crate) fn build_basic_param_set_element(q: &BasicParamQuery) -> String {
     let mut xml = String::from("<BasicParam>");
     if let Some(v) = q.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        xml.push_str(&format!("\n<Name>{}</Name>", v));
+        xml.push_str(&format!("\n<Name>{}</Name>", quick_xml::escape::escape(v)));
     }
     if let Some(v) = q
         .expiration
@@ -1872,7 +1872,10 @@ pub(crate) fn build_video_param_set_element(q: &VideoParamOptQuery) -> String {
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        xml.push_str(&format!("\n<Resolution>{}</Resolution>", v));
+        xml.push_str(&format!(
+            "\n<Resolution>{}</Resolution>",
+            quick_xml::escape::escape(v)
+        ));
     }
     if let Some(v) = q
         .download_speed
@@ -1880,7 +1883,10 @@ pub(crate) fn build_video_param_set_element(q: &VideoParamOptQuery) -> String {
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        xml.push_str(&format!("\n<DownloadSpeed>{}</DownloadSpeed>", v));
+        xml.push_str(&format!(
+            "\n<DownloadSpeed>{}</DownloadSpeed>",
+            quick_xml::escape::escape(v)
+        ));
     }
     xml.push_str("\n</VideoParamOpt>");
     xml

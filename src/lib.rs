@@ -456,6 +456,7 @@ async fn init_db_tables(pool: &db::Pool) -> anyhow::Result<()> {
 
     // ---- 阶段 6：**补齐/纠正列宽与列类型**（幂等，绝不删数据） ----
     // 必须放在建表之后：全新库上这些列建出来就已经是目标类型。
+    db::platform::ensure_catalog_gb_id(pool).await?;
     ensure_pg_column_types(pool).await?;
     ensure_mysql_column_types(pool).await?;
     db::seq_sync::sync_serial_sequences(pool).await?;
@@ -615,6 +616,7 @@ async fn ensure_sqlite_upgrade_tables(pool: &db::Pool) -> anyhow::Result<()> {
         )"#,
         r#"CREATE TABLE IF NOT EXISTS gb_platform_catalog (
             id             INTEGER PRIMARY KEY AUTOINCREMENT,
+            gb_id          VARCHAR(20),
             name           VARCHAR(255),
             parent         VARCHAR(255),
             civil_code     VARCHAR(50),

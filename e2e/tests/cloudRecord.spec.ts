@@ -15,6 +15,7 @@
  * 用例自行创建录像计划，只允许在没有在线通道时跳过。
  */
 
+import { readFile } from 'node:fs/promises';
 import { test, expect, type APIRequestContext, type Page } from '@playwright/test';
 import { checkRuntimeHealth, type RuntimeDependency } from '../test-helpers/runtime-health';
 import { apiPath } from '../test-helpers/api-path';
@@ -241,6 +242,23 @@ test.describe.serial('Cloud record page (/cloudRecord)', () => {
     expect(proxied.status()).toBeGreaterThanOrEqual(200);
     expect(proxied.status()).toBeLessThan(300);
     expect((await proxied.body()).length).toBeGreaterThan(0);
+  });
+
+  test('打包下载：浏览器取得本轮录像的 ZIP 文件', async ({ page }) => {
+    if (!recordedId) test.skip(true, '前置用例没有在线通道');
+    await gotoCloudRecord(page);
+    const row = recordRow(page, recordedId!);
+    await row.locator('.el-checkbox__input').click();
+    const response = page.waitForResponse((r) => r.url().includes('/cloud/record/download/zip'));
+    const downloaded = page.waitForEvent('download');
+    await page.getByRole('button', { name: '打包下载' }).click();
+    const zipped = await response;
+    expect(new URL(zipped.url()).searchParams.get('ids')).toBe(String(recordedId));
+    expect((await zipped.json()).data.fileCount).toBe(1);
+    const file = await downloaded;
+    expect(file.suggestedFilename()).toMatch(/\.zip$/);
+    const path = await file.path();
+    expect((await readFile(path)).subarray(0, 4)).toEqual(Buffer.from([0x50, 0x4B, 0x03, 0x04]));
   });
 
   test('删除：走 DELETE + body ids，并真的从列表移除', async ({ page, request }) => {

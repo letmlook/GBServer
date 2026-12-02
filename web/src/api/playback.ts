@@ -71,7 +71,7 @@ export function speedPlayback(streamId: string, speed: number | string) {
 }
 
 export function queryGbRecord(params: { deviceId: string; channelId: string; startTime?: string; endTime?: string }) {
-  return request<ApiResult<{ total: number; list: RecordItem[] }>>({
+  return request<ApiResult<{ total: number; list: RecordItem[]; source?: string }>>({
     method: 'get',
     url: `/gb_record/query/${params.deviceId}/${params.channelId}`,
     params: { startTime: params.startTime, endTime: params.endTime }
@@ -92,4 +92,51 @@ export interface RecordItem {
   secrecy?: number
   type?: string
   downloadUrl?: string
+}
+
+export interface RecordDownload {
+  streamId: string
+  status?: string
+  progress?: number
+  fileName?: string
+  downloadUrl?: string | null
+  msg?: string
+}
+
+function recordDownloadPath(action: string, deviceId: string, channelId: string, streamId?: string) {
+  const segments = [action, deviceId, channelId]
+  if (streamId) segments.push(streamId)
+  return `/gb_record/download/${segments.map(encodeURIComponent).join('/')}`
+}
+
+export function startRecordDownload(record: RecordItem) {
+  return request<ApiResult<RecordDownload>>({
+    method: 'get',
+    url: recordDownloadPath('start', record.deviceId, record.channelId),
+    params: { startTime: record.startTime, endTime: record.endTime }
+  })
+}
+
+export function getRecordDownload(record: RecordItem, streamId: string) {
+  return request<ApiResult<RecordDownload>>({
+    method: 'get',
+    url: recordDownloadPath('progress', record.deviceId, record.channelId, streamId)
+  })
+}
+
+export function stopRecordDownload(record: RecordItem, streamId: string) {
+  return request<ApiResult>({
+    method: 'get',
+    url: recordDownloadPath('stop', record.deviceId, record.channelId, streamId)
+  })
+}
+
+export function fetchRecordDownloadFile(streamId: string, signal: AbortSignal) {
+  return request<Blob>({
+    method: 'get',
+    url: `/gb_record/download/file/${encodeURIComponent(streamId)}`,
+    responseType: 'blob',
+    timeout: 0,
+    signal
+  })
 }

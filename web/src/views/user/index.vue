@@ -13,6 +13,7 @@
         />
         <el-button @click="onSearch">搜索</el-button>
         <el-button @click="loadData">刷新</el-button>
+        <el-button v-if="isAdmin" @click="roleVisible = true">角色管理</el-button>
         <el-button v-if="isAdmin" type="primary" :icon="Plus" @click="onAdd">新增用户</el-button>
       </div>
     </div>
@@ -81,6 +82,7 @@
       />
     </el-card>
 
+    <role-dialog v-if="isAdmin" v-model="roleVisible" :roles="roles" :loading="rolesLoading" @refresh="loadRoles" />
     <user-add-dialog v-model="addVisible" :roles="roles" @saved="loadData" />
     <user-edit-dialog v-model="editVisible" :row="editTarget" :roles="roles" @saved="loadData" />
 
@@ -135,12 +137,15 @@ import {
 } from '@/api/user'
 import UserAddDialog from './AddDialog.vue'
 import UserEditDialog from './EditDialog.vue'
+import RoleDialog from './RoleDialog.vue'
 
 const loading = ref(false)
 /** 身份确认前不渲染表格，避免非管理员先看到一次 403 报错。 */
 const authChecked = ref(false)
 const rows = ref<any[]>([])
 const roles = ref<{ id: number; name: string }[]>([])
+const roleVisible = ref(false)
+const rolesLoading = ref(false)
 const addVisible = ref(false)
 const editVisible = ref(false)
 const editTarget = ref<any>(null)
@@ -297,6 +302,18 @@ async function onDelete(row: any) {
   }
 }
 
+async function loadRoles() {
+  if (rolesLoading.value) return
+  rolesLoading.value = true
+  try {
+    roles.value = (await getRoleAll()).data ?? []
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '加载角色失败')
+  } finally {
+    rolesLoading.value = false
+  }
+}
+
 onMounted(async () => {
   // 先认人再拉列表：决定整页是否可访问、以及操作列展示哪些按钮。
   try {
@@ -312,11 +329,7 @@ onMounted(async () => {
 
   if (!isAdmin.value) return
 
-  await loadData()
-
-  getRoleAll()
-    .then((r) => (roles.value = (r.data as any[]) ?? []))
-    .catch(() => {})
+  await Promise.all([loadData(), loadRoles()])
 })
 </script>
 

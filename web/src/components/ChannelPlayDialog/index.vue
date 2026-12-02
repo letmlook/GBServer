@@ -97,7 +97,7 @@
                行与行之间列宽独立计算 + 外层 flex 居中产生累积偏移，
                视觉上右边对不齐。合成单个 grid 后 9 个格子由同一套
                grid-template 定义，严格对齐。 -->
-          <div class="ptz-dpad">
+          <div class="ptz-dpad" v-loading="ptzLookupPending">
             <el-button
               circle
               size="large"
@@ -224,7 +224,7 @@
           </div>
 
           <!-- 镜头控制：放大/缩小 / 焦距± / 光圈±  三个分组 -->
-          <div class="ptz-lens">
+          <div class="ptz-lens" v-loading="ptzLookupPending">
             <div class="ptz-lens__group">
               <span class="ptz-lens__label">变倍</span>
               <el-button-group size="default">
@@ -290,6 +290,8 @@
             </div>
           </div>
 
+          <el-button v-if="channel" text @click="ptzPanelOpen = true">云台扩展</el-button>
+
           <!-- 语音对讲：麦克风 → WebSocket → 后端 G.711A/RTP → 设备。
                TalkPanel 组件早就写好了，却一直没有页面挂载它（直播页把对讲移走后
                没有落到这里），界面上根本用不了对讲。 -->
@@ -299,6 +301,10 @@
           </div>
         </section>
       </div>
+
+      <el-dialog v-model="ptzPanelOpen" title="云台扩展" width="min(680px, 95vw)" append-to-body destroy-on-close>
+        <PtzPanel v-if="channel" :channel="channel" />
+      </el-dialog>
 
       <!-- 第二行：协议地址，跨满全宽 -->
       <section class="play-dialog__panel play-dialog__panel--urls">
@@ -455,15 +461,17 @@ import {
   captureSnap,
   listSnapshots,
   postWebrtcPlay,
-  sendPtz as sendPtzApi,
   snapshotKey,
   startPlay,
   stopPlay,
   type PlayStartResult
 } from '@/api/live'
 import { createShare, sharePageUrl } from '@/api/share'
+import PtzPanel from './PtzPanel.vue'
+import { resolveChannelControlId, sendChannelControl } from '@/api/channelControl'
 
 interface Channel {
+  id?: number
   deviceId: string
   channelId: string
   name?: string
@@ -524,6 +532,8 @@ const PTZ_SPEED_MIN = 1
 const PTZ_SPEED_MAX = 7
 const PTZ_SPEED_DEFAULT = 4
 const ptzSpeed = ref(PTZ_SPEED_DEFAULT)
+const ptzPanelOpen = ref(false)
+const ptzLookupPending = ref(false)
 const speedMarks = computed<Record<number, string>>(() => ({
   1: '1',
   4: '4',
@@ -542,6 +552,7 @@ let webrtcPc: RTCPeerConnection | null = null
  * - startMove()/stopMove() 由 mousedown/mouseup/touchstart/touchend 触发
  */
 let ptzMoveCmd = ''
+let ptzMoveTarget: Channel | null = null
 let ptzMoveTimer: number | null = null
 const PTZ_MOVE_INTERVAL_MS = 250
 
@@ -729,9 +740,14 @@ async function onClose() {
 }
 
 watch(
-  () => props.modelValue,
-  (v) => {
-    if (!v) {
+  () => [props.modelValue, props.channel] as const,
+  ([visible, channel]) => {
+    if (visible && channel) {
+      if (ptzMoveTarget && ptzMoveTarget !== channel) stopMove()
+      void getControlId(channel).catch(() => {})
+    } else {
+
+      ptzPanelOpen.value = false
       stopMove()
       void onClose()
     }
@@ -1031,27 +1047,44 @@ async function stopChannel() {
   await stopRequest
 }
 
-async function sendPtz(cmd: string) {
-  if (!props.channel) return
+let controlLookup: { channel: Channel; id: Promise<number> } | undefined
+const lensActions: Record<string, { path: string; command: string }> = {
+  FOCUS_NEAR: { path: 'fi/focus', command: 'on' },
+  FOCUS_FAR: { path: 'fi/focus', command: 'off' },
+  IRIS_OPEN: { path: 'fi/iris', command: 'open' },
+  IRIS_CLOSE: { path: 'fi/iris', command: 'close' }
+}
+
+function getControlId(target: Channel) {
+  if (controlLookup?.channel !== target) {
+    ptzLookupPending.value = !target.id
+    const id = resolveChannelControlId(target)
+      .catch((error) => {
+        if (controlLookup?.id === id) controlLookup = undefined
+        throw error
+      })
+      .finally(() => {
+        if (!controlLookup || controlLookup.id === id) ptzLookupPending.value = false
+      })
+    controlLookup = { channel: target, id }
+  }
+  return controlLookup.id
+}
+
+async function sendPtz(cmd: string, target = props.channel) {
+  if (!target) return
   try {
-    // 三路速度都用滑块当前值；horizon/vertical/zoom 各传一份让设备的 PTZ
-    // 机芯按各轴独立解码（多数球机按同一速度执行）。
-    await sendPtzApi({
-      deviceId: props.channel.deviceId,
-      channelId: props.channel.channelId,
-      cmd,
-      speed: ptzSpeed.value,
-      horizonSpeed: ptzSpeed.value,
-      verticalSpeed: ptzSpeed.value,
-      zoomSpeed: ptzSpeed.value
+    const id = await getControlId(target)
+    if (cmd !== 'STOP' && (props.channel !== target || ptzMoveCmd !== cmd)) return
+    const speed = ptzSpeed.value
+    const lens = lensActions[cmd]
+    if (lens) await sendChannelControl(id, lens.path, { command: lens.command, speed })
+    else await sendChannelControl(id, 'ptz', {
+      command: cmd, pan_speed: speed, tilt_speed: speed, zoom_speed: speed
     })
-    // 仅单次命令弹 toast；持续移动的 PTZ_MOVE_INTERVAL_MS 续发不再弹，
-    // 否则会刷屏干扰用户操作。
-    if (!ptzMoveCmd) {
-      ElMessage.success(`PTZ ${cmd} 已下发（速度 ${ptzSpeed.value}）`)
-    }
-  } catch (e: any) {
-    ElMessage.error(e?.message ?? `PTZ ${cmd} 失败`)
+    if (!ptzMoveCmd) ElMessage.success(`PTZ ${cmd} 已下发（速度 ${speed}）`)
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : `PTZ ${cmd} 失败`)
   }
 }
 
@@ -1063,7 +1096,8 @@ async function sendPtz(cmd: string) {
  * 直接覆盖 ptzMoveCmd，旧的定时器下次触发就发新方向，不需要 clearInterval。
  */
 function startMove(cmd: string) {
-  if (!props.channel) return
+  if (!props.channel || ptzLookupPending.value) return
+  ptzMoveTarget = props.channel
   ptzMoveCmd = cmd
   void sendPtz(cmd)
   if (ptzMoveTimer === null) {
@@ -1091,13 +1125,14 @@ function startMove(cmd: string) {
  * ptzMoveCmd 始终是空串 → 不发任何命令。
  */
 function stopMove() {
-  const wasMoving = ptzMoveCmd !== ''
+  const target = ptzMoveTarget
+  ptzMoveTarget = null
   ptzMoveCmd = ''
   if (ptzMoveTimer !== null) {
     window.clearInterval(ptzMoveTimer)
     ptzMoveTimer = null
   }
-  if (wasMoving && props.channel) void sendPtz('STOP')
+  if (target) void sendPtz('STOP', target)
 }
 
 /**

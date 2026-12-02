@@ -245,3 +245,64 @@ pub async fn get_all_online_platforms(pool: &Pool) -> sqlx::Result<Vec<Platform>
             .fetch_all(p)
     })
 }
+
+#[derive(Debug, Serialize, FromRow)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PlatformCatalog {
+    id: i64,
+    pub gb_id: Option<String>,
+    pub name: Option<String>,
+    #[serde(rename = "parentId")]
+    pub parent: Option<String>,
+    pub civil_code: Option<String>,
+    pub business_group: Option<String>,
+}
+
+pub(crate) async fn list_catalogs(
+    pool: &Pool,
+    platform_id: i32,
+) -> sqlx::Result<Vec<PlatformCatalog>> {
+    let sql = pool.sql(
+        "SELECT id, gb_id, name, parent, civil_code, business_group
+         FROM gb_platform_catalog WHERE platform_id = ? ORDER BY id",
+    );
+    crate::dispatch!(pool, |p| {
+        sqlx::query_as::<_, PlatformCatalog>(&sql)
+            .bind(platform_id)
+            .fetch_all(p)
+    })
+}
+
+pub(crate) async fn ensure_catalog_gb_id(pool: &Pool) -> sqlx::Result<()> {
+    let alter = "ALTER TABLE gb_platform_catalog ADD COLUMN gb_id VARCHAR(20)";
+    if let Err(original) = crate::dispatch_exec!(pool, |p| { sqlx::query(alter).execute(p) }) {
+        if crate::dispatch_exec!(pool, |p| {
+            sqlx::query("SELECT gb_id FROM gb_platform_catalog WHERE 1 = 0").execute(p)
+        })
+        .is_err()
+        {
+            return Err(original);
+        }
+    }
+    let index = match pool.dialect() {
+        crate::db::Dialect::MySql => "CREATE UNIQUE INDEX uk_platform_catalog_gb_id ON gb_platform_catalog(platform_id, gb_id)",
+        _ => "CREATE UNIQUE INDEX IF NOT EXISTS uk_platform_catalog_gb_id ON gb_platform_catalog(platform_id, gb_id)",
+    };
+    if let Err(original) = crate::dispatch_exec!(pool, |p| { sqlx::query(index).execute(p) }) {
+        if pool.dialect() != crate::db::Dialect::MySql {
+            return Err(original);
+        }
+        let count: i64 = crate::dispatch!(pool, |p| {
+            sqlx::query_scalar(
+                "SELECT COUNT(*) FROM information_schema.statistics
+                 WHERE table_schema = DATABASE() AND table_name = 'gb_platform_catalog'
+                   AND index_name = 'uk_platform_catalog_gb_id' AND non_unique = 0",
+            )
+            .fetch_one(p)
+        })?;
+        if count == 0 {
+            return Err(original);
+        }
+    }
+    Ok(())
+}

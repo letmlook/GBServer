@@ -16,6 +16,7 @@ use tokio::sync::RwLock;
 pub struct SendRtpSession {
     /// 级联会话 ID
     pub cascade_call_id: String,
+    sip_call_id: Option<String>,
     /// 上级平台 ID
     pub platform_id: String,
     /// 通道 ID
@@ -49,6 +50,7 @@ impl SendRtpSession {
     ) -> Self {
         Self {
             cascade_call_id,
+            sip_call_id: None,
             platform_id,
             channel_id,
             upstream_host,
@@ -139,6 +141,18 @@ impl SendRtpManager {
     /// 获取会话
     pub fn get(&self, cascade_call_id: &str) -> Option<SendRtpSession> {
         self.sessions.get(cascade_call_id).map(|r| r.clone())
+    }
+
+    pub(crate) fn bind_sip_dialog(&self, cascade_call_id: &str, sip_call_id: &str) {
+        if let Some(mut session) = self.sessions.get_mut(cascade_call_id) {
+            session.sip_call_id = Some(sip_call_id.to_owned());
+        }
+    }
+
+    pub(crate) fn get_by_sip_dialog(&self, call_id: &str) -> Option<SendRtpSession> {
+        self.sessions.iter().find_map(|session| {
+            (session.sip_call_id.as_deref() == Some(call_id)).then(|| session.value().clone())
+        })
     }
 
     /// 关闭会话

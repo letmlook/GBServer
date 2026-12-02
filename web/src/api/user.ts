@@ -160,3 +160,19 @@ export function getRoleAll() {
     url: '/role/all'
   })
 }
+
+export function addRole(name: string) {
+  return request<ApiResult<{ id: number; name: string }>>({
+    method: 'post',
+    url: '/role/add',
+    data: { name }
+  })
+}
+
+export function deleteRole(id: number) {
+  return request<ApiResult>({
+    method: 'delete',
+    url: '/role/delete',
+    params: { id }
+  })
+}

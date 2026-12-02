@@ -90,6 +90,13 @@ export function clearAlarms(params?: {
   })
 }
 
+export function deleteDeviceAlarms(deviceId: string) {
+  return request<ApiResult<{ deleted: number }>>({
+    method: 'delete',
+    url: `/alarm/device/${encodeURIComponent(deviceId)}`
+  })
+}
+
 export function deleteAlarm(id: number | string) {
   return request<ApiResult>({
     method: 'delete',

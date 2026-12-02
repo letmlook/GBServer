@@ -438,6 +438,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS uk_gb_platform_region_platform_id_region_id
 CREATE TABLE IF NOT EXISTS gb_platform_catalog
 (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    gb_id          VARCHAR(20),
     name           VARCHAR(255),
     parent         VARCHAR(255),
     civil_code     VARCHAR(50),
@@ -447,6 +448,7 @@ CREATE TABLE IF NOT EXISTS gb_platform_catalog
     update_time    VARCHAR(50)
 );
 CREATE INDEX IF NOT EXISTS idx_platform_catalog_platform ON gb_platform_catalog (platform_id);
+CREATE UNIQUE INDEX IF NOT EXISTS uk_platform_catalog_gb_id ON gb_platform_catalog (platform_id, gb_id);
 
 -- 系统日志（2026-09-12 新增：log_list 一直在查这张表但它从未被创建，
 -- 配合被吞掉的错误 -> GET /api/log/list 永远返回空列表）

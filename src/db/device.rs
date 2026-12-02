@@ -1234,6 +1234,55 @@ pub async fn list_all_channels(pool: &Pool) -> sqlx::Result<Vec<DeviceChannel>> 
     });
 }
 
+pub(crate) async fn list_platform_catalog_channels(
+    pool: &Pool,
+    platform_id: i32,
+) -> sqlx::Result<Vec<DeviceChannel>> {
+    let columns = DEVICE_CHANNEL_SELECT_COLUMNS
+        .split(", ")
+        .map(|column| match column {
+            "name" => {
+                "COALESCE(NULLIF(pc.custom_name, ''), gb_device_channel.name) AS name".to_owned()
+            }
+            "gb_device_id" => "COALESCE(NULLIF(pc.custom_device_id, ''), gb_device_channel.gb_device_id) AS gb_device_id".to_owned(),
+            column => format!("gb_device_channel.{column}"),
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = pool
+        .sql(&format!(
+            "SELECT {columns} FROM gb_device_channel
+             JOIN gb_platform_channel pc ON pc.device_channel_id = gb_device_channel.id
+             WHERE pc.platform_id = ? AND {NOT_CATALOG_REGION}
+             ORDER BY gb_device_channel.id"
+        ))
+        .into_owned();
+    crate::dispatch!(pool, |p| {
+        sqlx::query_as::<_, DeviceChannel>(&sql)
+            .bind(platform_id)
+            .fetch_all(p)
+    })
+}
+
+pub(crate) async fn resolve_platform_channel_alias(
+    pool: &Pool,
+    platform_id: i32,
+    alias: &str,
+) -> sqlx::Result<Option<(String, String)>> {
+    let sql = pool.sql(
+        "SELECT c.device_id, c.gb_device_id FROM gb_device_channel c
+         JOIN gb_platform_channel pc ON pc.device_channel_id = c.id
+         WHERE pc.platform_id = ? AND pc.custom_device_id = ?
+           AND c.device_id IS NOT NULL AND c.gb_device_id IS NOT NULL",
+    );
+    crate::dispatch!(pool, |p| {
+        sqlx::query_as::<_, (String, String)>(&sql)
+            .bind(platform_id)
+            .bind(alias)
+            .fetch_optional(p)
+    })
+}
+
 /// 获取所有需要目录订阅续期的在线设备
 /// 返回 (device_id, subscribe_cycle_for_catalog) 列表
 pub async fn get_devices_for_catalog_renewal(pool: &Pool) -> sqlx::Result<Vec<(String, i32)>> {

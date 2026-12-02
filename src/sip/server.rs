@@ -3106,9 +3106,9 @@ impl SipServer {
         let device_id = Self::extract_device_id(&from).unwrap_or_default();
         let sn = req
             .header("cseq")
-            .and_then(|s| s.split_whitespace().nth(1))
-            .unwrap_or("1")
-            .to_string();
+            .and_then(|s| s.split_whitespace().next())
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(1);
 
         // Phase 1.3: 路由 MESSAGE 响应到 PendingRequestManager
         // 设备发送的 MESSAGE body 中包含 <Response> 时，调用 complete() 完成等待中的请求
@@ -3137,6 +3137,7 @@ impl SipServer {
 
         if let Some(body) = &req.body {
             let cmd_type = XmlParser::get_cmd_type(body);
+            let sn = XmlParser::get_sn(body).unwrap_or(sn).to_string();
             tracing::debug!("MESSAGE from {} - CmdType: {:?}", device_id, cmd_type);
 
             // 这条 MESSAGE 是设备对**我们发出的查询**的应答，还是设备发起的查询？
@@ -3170,21 +3171,28 @@ impl SipServer {
                 }};
             }
 
-            // B2: detect upstream platform queries — when an enabled platform (registered
-            // in gb_platform by device_gb_id) sends a Catalog/Info/Status query that
-            // targets our local GB-ID, route to upstream handlers that respond with our
-            // own catalog/info/status instead of looking up the platform as a device.
-            let upstream_platform = db_platform::get_by_device_gb_id(pool, &device_id)
-                .await
-                .ok()
-                .flatten();
+            // B2: 上级平台用自己的 server_gb_id 发起请求，兼容旧的 device_gb_id 查找方式。
+            let upstream_platform = if !body_is_response
+                && matches!(
+                    cmd_type.as_deref(),
+                    Some("Catalog" | "DeviceInfo" | "DeviceStatus" | "RecordInfo")
+                ) {
+                match db_platform::get_by_server_gb_id(pool, &device_id).await? {
+                    Some(platform) => Some(platform),
+                    None => db_platform::get_by_device_gb_id(pool, &device_id).await?,
+                }
+            } else {
+                None
+            };
             let query_target =
                 XmlParser::get_device_id(body).unwrap_or_else(|| config.device_id.clone());
-            if upstream_platform.is_some() && query_target == config.device_id {
+            if let Some(platform) = upstream_platform.filter(|_| query_target == config.device_id) {
                 match cmd_type.as_deref() {
                     Some("Catalog") => {
                         return Self::handle_catalog_for_platform(
-                            &config.device_id,
+                            platform.id,
+                            config,
+                            &device_id,
                             &sn,
                             pool,
                             addr,
@@ -3586,12 +3594,15 @@ impl SipServer {
         //
         // 局限如实写在这里：UDP 上来源 IP 可以被同网段的主机伪造，这道闸门把「任意主机」
         // 收紧到「知道某台在线设备的编号、并能冒用它的地址」，不是对 INVITE 的鉴权。
-        let is_upstream = !from_device.is_empty()
-            && crate::db::platform::get_by_server_gb_id(pool, &from_device)
+        let upstream = if from_device.is_empty() {
+            None
+        } else {
+            db_platform::get_by_server_gb_id(pool, &from_device)
                 .await
                 .ok()
                 .flatten()
-                .is_some();
+        };
+        let is_upstream = upstream.is_some();
         if config.require_registered_invite && !is_upstream {
             let registered_ip =
                 Self::registered_invite_source_ip(device_manager, pool, &from_device).await;
@@ -3657,7 +3668,7 @@ impl SipServer {
         // 对方 SDP 给的是**它自己的收流地址**，我们要把本级的流推过去。
         // 必须先判定身份，否则会走进下面的"设备呼入"逻辑（去解析设备 SDP、
         // 开 RTP server），既做不成级联，还会污染设备会话表。
-        if is_upstream {
+        if let Some(upstream) = upstream {
             return Self::handle_cascade_pull_invite(
                 &req,
                 addr,
@@ -3667,6 +3678,7 @@ impl SipServer {
                 zlm_client,
                 socket,
                 send_rtp_manager,
+                upstream.id,
                 &from_device,
                 &from,
                 &to,
@@ -3999,6 +4011,7 @@ impl SipServer {
         zlm_client: &Option<Arc<ZlmClient>>,
         socket: &Arc<UdpSocket>,
         send_rtp_manager: &Arc<SendRtpManager>,
+        platform_db_id: i32,
         platform_id: &str,
         from: &str,
         to: &str,
@@ -4031,24 +4044,28 @@ impl SipServer {
             return Ok(());
         }
 
-        // 通道 → 设备（本级库里的设备-通道关系）
-        let device_id = match crate::db::device::get_channel_by_channel_id(pool, &channel_id).await
-        {
-            Ok(Some(ch)) => match ch.device_id {
-                Some(d) if !d.is_empty() => d,
-                _ => {
-                    tracing::warn!("级联 INVITE: 通道 {} 没有归属设备", channel_id);
-                    Self::send_error_response(404, "Not Found", req, addr, socket).await?;
-                    return Ok(());
-                }
-            },
-            Ok(None) => {
-                tracing::warn!("级联 INVITE: 本级不存在通道 {}", channel_id);
+        let alias =
+            db_device::resolve_platform_channel_alias(pool, platform_db_id, &channel_id).await;
+        let mapped = match alias {
+            Ok(Some(target)) => Ok(Some(target)),
+            Ok(None) => db_device::get_channel_by_channel_id(pool, &channel_id)
+                .await
+                .map(|row| row.and_then(|row| row.device_id.zip(row.gb_device_id))),
+            Err(error) => Err(error),
+        };
+        let (device_id, channel_id) = match mapped {
+            Ok(Some((device, channel))) if !device.is_empty() => (device, channel),
+            Ok(_) => {
+                tracing::warn!(
+                    "级联 INVITE: 未找到上级平台 {} 的通道 {}",
+                    platform_id,
+                    channel_id
+                );
                 Self::send_error_response(404, "Not Found", req, addr, socket).await?;
                 return Ok(());
             }
-            Err(e) => {
-                tracing::error!("级联 INVITE 查询通道 {} 失败: {}", channel_id, e);
+            Err(error) => {
+                tracing::error!("级联 INVITE 查询通道 {} 失败: {}", channel_id, error);
                 Self::send_error_response(500, "Server Internal Error", req, addr, socket).await?;
                 return Ok(());
             }
@@ -4213,6 +4230,8 @@ impl SipServer {
             upstream_port,
             upstream_ssrc.clone(),
         );
+
+        send_rtp_manager.bind_sip_dialog(&cascade_call_id, call_id);
 
         cascade_pull_queue().lock().await.push(CascadePullRequest {
             platform_id: platform_id.to_string(),
@@ -4603,7 +4622,10 @@ impl SipServer {
         }
 
         // B3: 上级 BYE → 关闭 SendRtp 会话 + ZLM stopSendRtp
-        if let Some(session) = send_rtp_manager.get(&call_id) {
+        if let Some(session) = send_rtp_manager
+            .get(&call_id)
+            .or_else(|| send_rtp_manager.get_by_sip_dialog(&call_id))
+        {
             if session.active {
                 if let Some(zlm) = zlm_client.as_ref() {
                     let channel_id = session.channel_id.clone();
@@ -4631,7 +4653,7 @@ impl SipServer {
                         );
                     });
                 }
-                send_rtp_manager.close(&call_id);
+                send_rtp_manager.close(&session.cascade_call_id);
                 tracing::info!(
                     "B3 cascade BYE: closed SendRtp session for platform={} channel={}",
                     session.platform_id,
@@ -9956,41 +9978,6 @@ f=v/1/96/1/2/1/1/0
         device_id: &str,
         content: Option<&str>,
     ) -> Result<()> {
-        let platform = crate::db::platform::get_by_server_gb_id(&self.pool, platform_gb_id)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("Platform {} not found", platform_gb_id))?;
-
-        let server_ip = platform
-            .server_ip
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Platform IP not set"))?;
-        let server_port = platform.server_port.unwrap_or(5060) as u16;
-
-        let call_id = format!(
-            "plat_msg_{}_{}",
-            platform_gb_id,
-            chrono::Utc::now().timestamp_millis()
-        );
-        let branch = generate_branch();
-        let cseq = cseq_header(1, "MESSAGE").to_string();
-
-        let via = format!(
-            "SIP/2.0/UDP {}:{};branch={};rport",
-            self.config.ip, self.config.port, branch
-        );
-        let from = format!(
-            "<sip:{}@{}:{}>;tag={}",
-            self.config.device_id,
-            self.config.ip,
-            self.config.port,
-            generate_tag()
-        );
-        let to = format!("<sip:{}@{}:{}>", platform_gb_id, server_ip, server_port);
-        let contact = format!(
-            "<sip:{}@{}:{}>",
-            self.config.device_id, self.config.ip, self.config.port
-        );
-
         let body = if let Some(c) = content {
             format!(
                 r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -10013,6 +10000,51 @@ f=v/1/96/1/2/1/1/0
             )
         };
 
+        self.send_platform_xml(platform_gb_id, cmd_type, &body)
+            .await
+    }
+
+    async fn send_platform_xml(
+        &self,
+        platform_gb_id: &str,
+        cmd_type: &str,
+        body: &str,
+    ) -> Result<()> {
+        let platform = crate::db::platform::get_by_server_gb_id(&self.pool, platform_gb_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("Platform {} not found", platform_gb_id))?;
+
+        let server_ip = platform
+            .server_ip
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Platform IP not set"))?;
+        let server_port = platform.server_port.unwrap_or(5060) as u16;
+
+        let call_id = format!(
+            "plat_msg_{}_{}",
+            platform_gb_id,
+            uuid::Uuid::new_v4().simple()
+        );
+        let branch = generate_branch();
+        let cseq = cseq_header(1, "MESSAGE").to_string();
+
+        let via = format!(
+            "SIP/2.0/UDP {}:{};branch={};rport",
+            self.config.ip, self.config.port, branch
+        );
+        let from = format!(
+            "<sip:{}@{}:{}>;tag={}",
+            self.config.device_id,
+            self.config.ip,
+            self.config.port,
+            generate_tag()
+        );
+        let to = format!("<sip:{}@{}:{}>", platform_gb_id, server_ip, server_port);
+        let contact = format!(
+            "<sip:{}@{}:{}>",
+            self.config.device_id, self.config.ip, self.config.port
+        );
+
         let headers: Vec<(&str, &str)> = vec![
             ("Via", &via),
             ("From", &from),
@@ -10026,7 +10058,7 @@ f=v/1/96/1/2/1/1/0
 
         let addr: std::net::SocketAddr = format!("{}:{}", server_ip, server_port).parse()?;
         let uri = format!("sip:{}@{}:{}", platform_gb_id, server_ip, server_port);
-        let message = Parser::generate_request("MESSAGE", &uri, &headers, Some(&body));
+        let message = Parser::generate_request("MESSAGE", &uri, &headers, Some(body));
 
         self.send_request_to(addr, &message).await?;
         tracing::info!(
@@ -10199,61 +10231,20 @@ f=v/1/96/1/2/1/1/0
     pub async fn send_platform_catalog(&self, platform_gb_id: &str) -> Result<()> {
         let sn = chrono::Utc::now().timestamp();
 
-        let channels = crate::db::device::list_all_channels(&self.pool).await?;
+        let Some(platform) = db_platform::get_by_server_gb_id(&self.pool, platform_gb_id).await?
+        else {
+            anyhow::bail!("上级平台不存在: {platform_gb_id}");
+        };
+        let channels = load_upstream_catalog(&self.pool, platform.id).await?;
 
-        let mut items = String::new();
-        for channel in channels.iter().take(100) {
-            let channel_id = channel.gb_device_id.as_deref().unwrap_or("");
-            let name = channel.name.as_deref().unwrap_or("");
-            let has_audio = channel.has_audio.unwrap_or(false);
-            let has_audio_str = if has_audio { "true" } else { "false" };
-            let status = if channel.status.as_deref().unwrap_or("off") == "on" {
-                "ON"
-            } else {
-                "OFF"
-            };
-            let longitude = channel.longitude.unwrap_or(0.0);
-            let latitude = channel.latitude.unwrap_or(0.0);
-
-            items.push_str(&format!(
-                r#"<Item>
-<DeviceID>{}</DeviceID>
-<Name>{}</Name>
-<HasAudio>{}</HasAudio>
-<Status>{}</Status>
-<Longitude>{}</Longitude>
-<Latitude>{}</Latitude>
-</Item>"#,
-                channel_id, name, has_audio_str, status, longitude, latitude
-            ));
+        let pages = upstream_catalog_pages(&channels, |page| {
+            build_upstream_catalog_notify(sn, &self.config.device_id, channels.len(), page)
+        })?;
+        for body in pages {
+            self.send_platform_xml(platform_gb_id, "Catalog", &body)
+                .await?;
         }
-
-        let body = format!(
-            r#"<?xml version="1.0" encoding="UTF-8"?>
-<Notify>
-<CmdType>Catalog</CmdType>
-<SN>{}</SN>
-<DeviceID>{}</DeviceID>
-<SumNum>{}</SumNum>
-<DeviceList Num="{}">
-{}
-</DeviceList>
-</Notify>"#,
-            sn,
-            self.config.device_id,
-            channels.len(),
-            channels.len().min(100),
-            items
-        );
-
-        self.send_platform_message(
-            platform_gb_id,
-            "Notify",
-            sn,
-            &self.config.device_id,
-            Some(&body),
-        )
-        .await
+        Ok(())
     }
 
     fn extract_tag_from_header(header: &str) -> Option<String> {
@@ -10267,9 +10258,11 @@ f=v/1/96/1/2/1/1/0
     } // ---------------------------------------------------------------------
       // B2: Upstream platform MESSAGE handlers (call pure helpers)
       // ---------------------------------------------------------------------
-    /// 上级平台 Catalog 查询 → 返回本级所有设备的全部通道
+    /// 上级平台 Catalog 查询 → 返回分配给该平台的通道
     async fn handle_catalog_for_platform(
-        local_device_id: &str,
+        platform_id: i32,
+        config: &SipConfig,
+        upstream_id: &str,
         sn: &str,
         pool: &Pool,
         addr: SocketAddr,
@@ -10280,26 +10273,61 @@ f=v/1/96/1/2/1/1/0
         cseq: &str,
         socket: &Arc<UdpSocket>,
     ) -> Result<()> {
-        tracing::info!(
-            "Upstream Catalog query → responding with full local catalog for {}",
-            local_device_id
-        );
-        let channels = db_device::list_all_channels(pool).await.unwrap_or_default();
-        let response_body = build_upstream_catalog_response(sn, local_device_id, &channels);
-        let response = Parser::generate_response(
-            200,
-            "OK",
-            &[
-                ("Via", via),
-                ("From", from),
-                ("To", to),
-                ("Call-ID", call_id),
-                ("CSeq", cseq),
-                ("Content-Type", "Application/MANSCDP+xml"),
-            ],
-            Some(&response_body),
-        );
+        let channels = load_upstream_catalog(pool, platform_id).await?;
+        let response_body = build_upstream_catalog_response(sn, &config.device_id, &channels);
+        let headers = [
+            ("Via", via),
+            ("From", from),
+            ("To", to),
+            ("Call-ID", call_id),
+            ("CSeq", cseq),
+            ("Content-Type", "Application/MANSCDP+xml"),
+        ];
+        if response_body.len() <= UPSTREAM_CATALOG_UDP_BODY_LIMIT
+            || matches!(Self::transport_from_via(via), Some("TCP" | "TLS"))
+        {
+            let response = Parser::generate_response(200, "OK", &headers, Some(&response_body));
+            return Self::send_response(socket, addr, &response).await;
+        }
+
+        let pages = upstream_catalog_pages(&channels, |page| {
+            build_upstream_catalog_response_page(sn, &config.device_id, channels.len(), page)
+        })?;
+        let response = Parser::generate_response(200, "OK", &headers[..5], None);
         Self::send_response(socket, addr, &response).await?;
+        let uri = format!("sip:{upstream_id}@{addr}");
+        let local_from = format!(
+            "<sip:{}@{}:{}>;tag={}",
+            config.device_id,
+            config.ip,
+            config.port,
+            generate_tag()
+        );
+        let remote_to = format!("<{uri}>");
+        for body in pages {
+            let via = format!(
+                "SIP/2.0/UDP {}:{};branch={};rport",
+                config.ip,
+                config.port,
+                generate_branch()
+            );
+            let call = uuid::Uuid::new_v4().to_string();
+            let request = Parser::generate_request(
+                "MESSAGE",
+                &uri,
+                &[
+                    ("Via", &via),
+                    ("From", &local_from),
+                    ("To", &remote_to),
+                    ("Call-ID", &call),
+                    ("CSeq", "1 MESSAGE"),
+                    ("Max-Forwards", "70"),
+                    ("Content-Type", "Application/MANSCDP+xml"),
+                ],
+                Some(&body),
+            );
+            socket.send_to(request.as_bytes(), addr).await?;
+        }
         Ok(())
     }
 
@@ -11090,23 +11118,166 @@ async fn send_subscribe_internal(
     Ok(())
 }
 
+async fn load_upstream_catalog(
+    pool: &Pool,
+    platform_id: i32,
+) -> sqlx::Result<Vec<crate::db::DeviceChannel>> {
+    let mut items: Vec<_> = db_platform::list_catalogs(pool, platform_id)
+        .await?
+        .into_iter()
+        .filter_map(|node| {
+            let gb_id = node.gb_id?;
+            Some(crate::db::DeviceChannel {
+                gb_device_id: Some(gb_id),
+                name: node.name,
+                parent_id: node
+                    .parent
+                    .filter(|value| !value.is_empty() && value != "0"),
+                civil_code: node.civil_code,
+                parental: Some(1),
+                status: Some("ON".to_owned()),
+                ..Default::default()
+            })
+        })
+        .collect();
+    items.extend(db_device::list_platform_catalog_channels(pool, platform_id).await?);
+    Ok(items)
+}
+
+fn upstream_catalog_hierarchy(item: &crate::db::DeviceChannel, local_device_id: &str) -> String {
+    let parent = item.parent_id.as_deref().unwrap_or(local_device_id);
+    let mut xml = format!("<ParentID>{}</ParentID>", quick_xml::escape::escape(parent));
+    if let Some(parental) = item.parental {
+        xml.push_str(&format!("<Parental>{parental}</Parental>"));
+    }
+    if let Some(code) = item.civil_code.as_deref().filter(|code| !code.is_empty()) {
+        xml.push_str(&format!(
+            "<CivilCode>{}</CivilCode>",
+            quick_xml::escape::escape(code)
+        ));
+    }
+    xml
+}
+
+// macOS 默认 UDP 发送上限为 9216 字节，给 SIP 消息头预留空间。
+const UPSTREAM_CATALOG_UDP_BODY_LIMIT: usize = 7 * 1024;
+
+fn upstream_catalog_pages(
+    channels: &[crate::db::DeviceChannel],
+    render: impl Fn(&[crate::db::DeviceChannel]) -> String,
+) -> Result<Vec<String>> {
+    if channels.is_empty() {
+        return Ok(vec![render(channels)]);
+    }
+
+    let mut pages = Vec::new();
+    let mut pending: Vec<_> = channels.chunks(32).rev().collect();
+    while let Some(page) = pending.pop() {
+        let body = render(page);
+        if body.len() <= UPSTREAM_CATALOG_UDP_BODY_LIMIT {
+            pages.push(body);
+        } else if page.len() > 1 {
+            let (first, second) = page.split_at(page.len() / 2);
+            pending.push(second);
+            pending.push(first);
+        } else {
+            anyhow::bail!("级联目录单项超过 UDP 消息长度限制");
+        }
+    }
+    Ok(pages)
+}
+
+fn build_upstream_catalog_notify(
+    sn: i64,
+    device_id: &str,
+    total: usize,
+    page: &[crate::db::DeviceChannel],
+) -> String {
+    let mut items = String::new();
+    for channel in page {
+        let channel_id = channel.gb_device_id.as_deref().unwrap_or("");
+        let name = channel.name.as_deref().unwrap_or("");
+        let has_audio = channel.has_audio.unwrap_or(false);
+        let has_audio_str = if has_audio { "true" } else { "false" };
+        let status = if channel
+            .status
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("on"))
+        {
+            "ON"
+        } else {
+            "OFF"
+        };
+        let longitude = channel.longitude.unwrap_or(0.0);
+        let latitude = channel.latitude.unwrap_or(0.0);
+
+        items.push_str(&format!(
+            r#"<Item>
+<DeviceID>{}</DeviceID>
+<Name>{}</Name>
+<HasAudio>{}</HasAudio>
+<Status>{}</Status>
+<Longitude>{}</Longitude>
+<Latitude>{}</Latitude>
+{}
+</Item>"#,
+            quick_xml::escape::escape(channel_id),
+            quick_xml::escape::escape(name),
+            has_audio_str,
+            status,
+            longitude,
+            latitude,
+            upstream_catalog_hierarchy(channel, device_id)
+        ));
+    }
+
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<Notify>
+<CmdType>Catalog</CmdType>
+<SN>{}</SN>
+<DeviceID>{}</DeviceID>
+<SumNum>{}</SumNum>
+<DeviceList Num="{}">
+{}
+</DeviceList>
+</Notify>"#,
+        sn,
+        device_id,
+        total,
+        page.len(),
+        items
+    )
+}
+
 /// B2: Pure helper — build the upstream Catalog response body.
 pub fn build_upstream_catalog_response(
     sn: &str,
     local_device_id: &str,
     channels: &[crate::db::DeviceChannel],
 ) -> String {
+    build_upstream_catalog_response_page(sn, local_device_id, channels.len(), channels)
+}
+
+fn build_upstream_catalog_response_page(
+    sn: &str,
+    local_device_id: &str,
+    total: usize,
+    channels: &[crate::db::DeviceChannel],
+) -> String {
     let mut items = String::new();
     for ch in channels {
         let name = ch.name.as_deref().unwrap_or("未知通道");
         let gb_id = ch.gb_device_id.as_deref().unwrap_or("");
-        let parent = ch.parent_id.as_deref().unwrap_or(local_device_id);
         let status = ch.status.as_deref().unwrap_or("OFF");
         let has_audio = ch.has_audio.unwrap_or(false);
         let sub_count = ch.sub_count.unwrap_or(0);
         items.push_str(&format!(
-            "<Item><DeviceID>{}</DeviceID><Name>{}</Name><Status>{}</Status><ParentID>{}</ParentID><Online>{}</Online><SubCount>{}</SubCount><HasAudio>{}</HasAudio></Item>",
-            gb_id, name, status, parent,
+            "<Item><DeviceID>{}</DeviceID><Name>{}</Name><Status>{}</Status>{}<Online>{}</Online><SubCount>{}</SubCount><HasAudio>{}</HasAudio></Item>",
+            quick_xml::escape::escape(gb_id),
+            quick_xml::escape::escape(name),
+            quick_xml::escape::escape(status),
+            upstream_catalog_hierarchy(ch, local_device_id),
             if status == "ON" { "true" } else { "false" },
             sub_count, has_audio
         ));
@@ -11114,7 +11285,7 @@ pub fn build_upstream_catalog_response(
     let num = channels.len();
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?><Response><CmdType>Catalog</CmdType><SN>{}</SN><DeviceID>{}</DeviceID><SumNum>{}</SumNum><DeviceList Num="{}">{}</DeviceList></Response>"#,
-        sn, local_device_id, num, num, items
+        sn, local_device_id, total, num, items
     )
 }
 
@@ -14223,6 +14394,81 @@ mod upstream_message_tests {
     use super::*;
     use crate::db::DeviceChannel;
 
+    #[tokio::test]
+    async fn upstream_catalog_queries_publish_only_assigned_channels() {
+        use crate::db::platform_channel;
+
+        let state = crate::test_support::app_state().await;
+        let assigned_id: i32 = crate::dispatch!(&state.pool, |pool| {
+            sqlx::query_scalar("INSERT INTO gb_device_channel (device_id, gb_device_id, name, create_time, update_time, data_type, data_device_id) VALUES ('camera', 'assigned', 'Original', '2026-12-02', '2026-12-02', 0, 0) RETURNING id")
+                .fetch_one(pool)
+        })
+        .unwrap();
+        let _: i32 = crate::dispatch!(&state.pool, |pool| {
+            sqlx::query_scalar("INSERT INTO gb_device_channel (device_id, gb_device_id, name, create_time, update_time, data_type, data_device_id) VALUES ('camera', 'unassigned', 'Unassigned', '2026-12-02', '2026-12-02', 0, 0) RETURNING id")
+                .fetch_one(pool)
+        })
+        .unwrap();
+        platform_channel::add(&state.pool, 1, i64::from(assigned_id))
+            .await
+            .unwrap();
+        let channels = db_device::list_platform_catalog_channels(&state.pool, 1)
+            .await
+            .unwrap();
+        assert_eq!(channels.len(), 1);
+        assert_eq!(channels[0].gb_device_id.as_deref(), Some("assigned"));
+        let id: i64 = crate::dispatch!(&state.pool, |pool| {
+            sqlx::query_scalar("SELECT id FROM gb_platform_channel WHERE platform_id = 1")
+                .fetch_one(pool)
+        })
+        .unwrap();
+        platform_channel::update(&state.pool, id, Some("Custom & name"), None)
+            .await
+            .unwrap();
+        let channels = db_device::list_platform_catalog_channels(&state.pool, 1)
+            .await
+            .unwrap();
+        assert_eq!(channels[0].name.as_deref(), Some("Custom & name"));
+        let notify = build_upstream_catalog_notify(1, "platform", 101, &channels);
+        assert!(notify.contains("<SumNum>101</SumNum>"));
+        assert!(notify.contains(r#"<DeviceList Num="1">"#));
+        assert!(notify.contains("<Name>Custom &amp; name</Name>"));
+        assert!(db_device::list_platform_catalog_channels(&state.pool, 2)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn upstream_catalog_pages_fit_udp_budget_and_retain_order() {
+        let channels: Vec<_> = (0..75)
+            .map(|index| DeviceChannel {
+                gb_device_id: Some(format!("340200000013100{index:05}")),
+                name: Some("目录".repeat(100)),
+                ..Default::default()
+            })
+            .collect();
+        let pages = upstream_catalog_pages(&channels, |page| {
+            build_upstream_catalog_response_page("778", "local", channels.len(), page)
+        })
+        .unwrap();
+        assert!(pages.len() > channels.len().div_ceil(32));
+        for page in &pages {
+            assert!(page.len() <= UPSTREAM_CATALOG_UDP_BODY_LIMIT);
+            assert!(page.contains("<SN>778</SN><DeviceID>local</DeviceID><SumNum>75</SumNum>"));
+        }
+        let published_ids: Vec<_> = pages
+            .iter()
+            .flat_map(|page| page.split("<Item><DeviceID>").skip(1))
+            .map(|item| item.split_once("</DeviceID>").unwrap().0)
+            .collect();
+        let expected_ids: Vec<_> = channels
+            .iter()
+            .map(|channel| channel.gb_device_id.as_deref().unwrap())
+            .collect();
+        assert_eq!(published_ids, expected_ids);
+    }
+
     /// Catalog response uses our local GB-ID as DeviceID, SumNum matches channels len
     #[test]
     fn test_upstream_catalog_response_uses_local_device_id_and_sumnum() {
@@ -15539,6 +15785,7 @@ mod cancel_tests {
     #[tokio::test]
     async fn a_retransmitted_cascade_invite_is_answered_again_without_reopening_a_port() {
         const CHANNEL_ID: &str = "34020000001310009876";
+        const ALIAS: &str = "34020000001310009877";
         const UPSTREAM: &str = "34020000002000000001";
         let rig = Rig::start(false).await;
         crate::db::platform::add(
@@ -15560,13 +15807,25 @@ mod cancel_tests {
                 .execute(p)
         })
         .unwrap();
+        crate::dispatch_exec!(&rig.state.pool, |pool| {
+            sqlx::query(
+                "INSERT INTO gb_platform_channel (platform_id, device_channel_id, custom_device_id)
+                 SELECT p.id, c.id, ? FROM gb_platform p CROSS JOIN gb_device_channel c
+                 WHERE p.server_gb_id = ? AND c.gb_device_id = ?",
+            )
+            .bind(ALIAS)
+            .bind(UPSTREAM)
+            .bind(CHANNEL_ID)
+            .execute(pool)
+        })
+        .unwrap();
         let body = "v=0\r\no=34020000002000000001 0 0 IN IP4 127.0.0.1\r\ns=Play\r\n\
                     c=IN IP4 127.0.0.1\r\nt=0 0\r\nm=video 30000 RTP/AVP 96\r\ny=0200000001\r\n";
         let text = format!(
-            "INVITE sip:{CHANNEL_ID}@127.0.0.1 SIP/2.0\r\nVia: {}\r\n\
+            "INVITE sip:{ALIAS}@127.0.0.1 SIP/2.0\r\nVia: {}\r\n\
              From: <sip:{UPSTREAM}@upstream>;tag=upstream\r\nTo: <sip:{DEVICE}@platform>\r\n\
              Call-ID: cascade-again\r\nCSeq: 1 INVITE\r\nContact: <sip:{UPSTREAM}@upstream:15062>\r\n\
-             Subject: {CHANNEL_ID}:0200000001,34020000002000000099:0\r\n\
+             Subject: {ALIAS}:0200000001,34020000002000000099:0\r\n\
              Content-Type: application/SDP\r\nMax-Forwards: 70\r\nContent-Length: {}\r\n\r\n{}",
             via(BRANCH),
             body.len(),
@@ -15590,6 +15849,8 @@ mod cancel_tests {
             assert_eq!(codes(&responses), expected);
         }
         assert_eq!(rig.opens(), 1);
+        let dialog = send_rtp.get_by_sip_dialog("cascade-again").unwrap();
+        assert_eq!(dialog.channel_id, CHANNEL_ID);
         assert!(send_rtp
             .get(&format!("cascade_{UPSTREAM}_{CHANNEL_ID}"))
             .is_some());

@@ -686,13 +686,15 @@ CREATE INDEX idx_jt_route_phone ON gb_jt_route (phone_number);
 -- 平台目录（2026-09-12 新增，原因同 PostgreSQL 注释）
 create table IF NOT EXISTS gb_platform_catalog (
     id             bigint auto_increment primary key COMMENT '主键ID',
+    gb_id          VARCHAR(20),
     name           varchar(255) COMMENT '目录名称',
     parent         varchar(255) COMMENT '父节点',
     civil_code     varchar(50) COMMENT '行政区划编码',
     business_group varchar(255) COMMENT '业务分组',
     platform_id    integer COMMENT '平台ID',
     create_time    varchar(50) COMMENT '创建时间',
-    update_time    varchar(50) COMMENT '更新时间'
+    update_time    varchar(50) COMMENT '更新时间',
+    CONSTRAINT uk_platform_catalog_gb_id UNIQUE (platform_id, gb_id)
 );
 CREATE INDEX idx_platform_catalog_platform ON gb_platform_catalog (platform_id);
 

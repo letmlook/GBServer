@@ -181,37 +181,6 @@ export function queryStreams(params: { page?: number; count?: number; query?: st
   })
 }
 
-/**
- * 云台控制命令：LEFT/RIGHT/UP/DOWN/STOP/ZOOM_IN/ZOOM_OUT/FOCUS_NEAR/FOCUS_FAR/IRIS_OPEN/IRIS_CLOSE
- * 通过后端 SIP MESSAGE DeviceControl 下发到 GB28181 通道
- */
-export function sendPtz(params: {
-  deviceId: string
-  channelId: string
-  /** UP/DOWN/LEFT/RIGHT/STOP/ZOOM_IN/ZOOM_OUT */
-  cmd: string
-  /** 单一速度（0-255），三个方向共用；需要分别控制时用下面的可选参数 */
-  speed?: number
-  horizonSpeed?: number
-  verticalSpeed?: number
-  zoomSpeed?: number
-}) {
-  const speed = params.speed ?? 50
-  return request<ApiResult>({
-    method: 'get',
-    url: `/front-end/ptz/${params.deviceId}/${params.channelId}`,
-    // 参数名必须与后端一致：command + 三个 *Speed。
-    // 早期发的是 `cmd`/`speed`，后端一个都绑不上 —— 命令变成"无动作"，
-    // 接口却返回成功，云台按钮点了没反应。
-    params: {
-      command: params.cmd,
-      horizonSpeed: params.horizonSpeed ?? speed,
-      verticalSpeed: params.verticalSpeed ?? speed,
-      zoomSpeed: params.zoomSpeed ?? speed
-    }
-  })
-}
-
 export interface StreamChannel {
   deviceId: string
   channelId: string

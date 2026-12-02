@@ -103,3 +103,69 @@ test.describe.serial('Channel page (/channel)', () => {
     await expect(page.locator('tr', { hasText: newName })).toHaveCount(0, { timeout: 10_000 });
   });
 });
+
+test('通道归属支持指定区划及移出区划', async ({ page }) => {
+  const channel = { id: 817, channelId: '34020000001310000817', name: '归属验收通道' }
+  const mutations: unknown[] = []
+  await page.route('**/common/channel/list?*', (route) => route.fulfill({
+    json: { code: 0, data: { list: [channel], total: 1 } }
+  }))
+  await page.route('**/region/tree/list', (route) => route.fulfill({
+    json: { code: 0, data: [{ id: 5, name: '验收区划', civilCode: '340200' }] }
+  }))
+  await page.route('**/group/tree/list', (route) => route.fulfill({ json: { code: 0, data: [] } }))
+  await page.route(/\/common\/channel\/region\/(add|delete)$/, (route) => {
+    mutations.push(route.request().postDataJSON())
+    return route.fulfill({ json: { code: 0, data: { affected: 1 } } })
+  })
+  await page.goto('/#/channel')
+  await page.getByRole('row').filter({ hasText: channel.name }).getByRole('button', { name: '归属' }).click()
+  const dialog = page.getByRole('dialog', { name: '通道归属' })
+  await dialog.getByRole('combobox', { name: '行政区划' }).click()
+  await page.getByRole('option', { name: /验收区划/ }).click()
+  await dialog.getByRole('button', { name: '加入区划' }).click()
+  await expect.poll(() => mutations.length).toBe(1)
+  await dialog.getByRole('button', { name: '移出区划' }).click()
+  await page.locator('.el-message-box').getByRole('button', { name: '确定' }).click()
+  await expect.poll(() => mutations.length).toBe(2)
+  expect(mutations).toEqual([
+    { channel_ids: [817], civil_code: '340200' }, { channel_ids: [817] }
+  ])
+})
+
+test('异常通道清单可修正父节点', async ({ page }) => {
+  const deviceId = '34020000001320000818'
+  const channel = { id: 818, deviceId, channelId: '34020000001310000818', name: '父节点异常通道', parentId: '0' }
+  const parentId = '34020000001310000819'
+  let fixed = false
+  await page.route('**/common/channel/civilCode/unusual/list?*', (route) => route.fulfill({
+    json: { code: 0, data: { list: [], total: 0 } }
+  }))
+  await page.route('**/common/channel/parent/unusual/list?*', (route) => route.fulfill({
+    json: { code: 0, data: { list: fixed ? [] : [channel], total: fixed ? 0 : 1 } }
+  }))
+  await page.route(`**/device/query/tree/${deviceId}`, (route) => route.fulfill({
+    json: { code: 0, data: { list: [{ channelId: parentId, deviceId }] } }
+  }))
+  await page.route('**/common/channel/update', (route) => {
+    expect(route.request().postDataJSON()).toEqual({ id: 818, parentId })
+    fixed = true
+    return route.fulfill({ json: { code: 0 } })
+  })
+  await page.goto('/#/channel')
+  await page.getByRole('button', { name: '归属异常' }).click()
+  const dialog = page.getByRole('dialog', { name: '通道归属异常' })
+  await dialog.getByRole('tab', { name: '父节点异常' }).click()
+  const row = dialog.getByRole('row').filter({ hasText: channel.name })
+  await row.getByRole('button', { name: '修正' }).click()
+  const prompt = page.locator('.el-message-box')
+  await prompt.getByRole('textbox').fill('34020000001310000999')
+  await prompt.getByRole('button', { name: '确定' }).click()
+  await expect(page.getByText('所属设备中没有该父节点')).toBeVisible()
+  expect(fixed).toBe(false)
+  await row.getByRole('button', { name: '修正' }).click()
+  await prompt.getByRole('textbox').fill(parentId)
+  await prompt.getByRole('button', { name: '确定' }).click()
+  await expect(row).toHaveCount(0)
+  expect(fixed).toBe(true)
+})

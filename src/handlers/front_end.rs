@@ -160,7 +160,7 @@ fn build_wiper_xml(command: &str) -> String {
     build_wiper_cmd(aux_is_on(command)).pipe_ptz_xml()
 }
 
-fn build_scan_xml(cmd: &str, scan_id: u32, speed: u8) -> String {
+pub(super) fn build_scan_xml(cmd: &str, scan_id: u32, speed: u8) -> String {
     let action = match cmd {
         "setSpeed" => ScanAction::SetSpeed,
         "setLeft" => ScanAction::SetLeft,
@@ -171,7 +171,13 @@ fn build_scan_xml(cmd: &str, scan_id: u32, speed: u8) -> String {
     build_scan_cmd(action, (scan_id & 0xff) as u8, speed).pipe_ptz_xml()
 }
 
-fn build_cruise_xml(cmd: &str, cruise_id: u32, preset_id: u32, speed: u8, time: u32) -> String {
+pub(super) fn build_cruise_xml(
+    cmd: &str,
+    cruise_id: u32,
+    preset_id: u32,
+    speed: u8,
+    time: u32,
+) -> String {
     let action = match cmd {
         "deletePoint" => TourAction::DeletePoint,
         "speed" => TourAction::SetSpeed,

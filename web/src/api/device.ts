@@ -227,6 +227,13 @@ export function queryDeviceTree(deviceId: string, params: DeviceQueryParams & { 
   })
 }
 
+export function querySubChannels(deviceId: string, parentId: string) {
+  return request<ApiResult<{ total: number; list: ChannelRecord[] }>>({
+    method: 'get',
+    url: `/device/query/sub_channels/${encodeURIComponent(deviceId)}/${encodeURIComponent(parentId)}/channels`
+  })
+}
+
 export interface DeviceRecordControlResult {
   deviceId: string
   channelId: string

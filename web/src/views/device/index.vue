@@ -25,6 +25,8 @@
         </template>
         <template #actions>
           <el-button @click="loadData">刷新</el-button>
+          <el-button @click="showStatistics = true">设备统计</el-button>
+          <el-button @click="batchControl = true">批量控制</el-button>
           <el-button :icon="Plus" type="primary" @click="onAdd">新增设备</el-button>
         </template>
       </GbSearchForm>
@@ -108,12 +110,14 @@
             </template>
           </el-table-column>
           <el-table-column prop="channelCount" label="通道数" width="80" />
-          <el-table-column label="操作" width="490" fixed="right">
+          <el-table-column label="操作" width="610" fixed="right">
             <template #default="{ row }">
               <el-button link type="primary" @click="showChannels(row)">通道</el-button>
               <el-button link type="primary" @click="onQueryDevice(row)">查询信息</el-button>
               <el-button link type="primary" :disabled="!!syncBusy" @click="onSync(row)">同步</el-button>
               <el-button link type="primary" :disabled="!!syncBusy" @click="openRangeSync(row)">筛选同步</el-button>
+              <el-button link type="primary" @click="controlTarget = { deviceId: row.deviceId }">设备控制</el-button>
+              <el-button link type="primary" @click="configDevice = row.deviceId">设备配置</el-button>
               <el-button link type="primary" @click="onEdit(row)">编辑</el-button>
               <el-button link type="success" :disabled="!isOnline(row) || !!guardPending" @click="onGuard(row, 'SetGuard')">设防</el-button>
               <el-button link type="warning" :disabled="!isOnline(row) || !!guardPending" @click="onGuard(row, 'ResetGuard')">撤防</el-button>
@@ -148,7 +152,7 @@
         </el-tree>
       </el-card>
       <el-card class="table-card" style="margin-top: 12px">
-        <el-table table-layout="auto" :data="visibleChannels" v-loading="channelLoading" stripe border>
+        <el-table table-layout="auto" :data="channelTreeRows" row-key="channelId" v-loading="channelLoading" stripe border>
           <el-table-column label="缩略图" width="120" align="center">
             <template #default="{ row: ch }">
               <div class="thumb-cell" :class="{ 'thumb-cell--clickable': !!ch.thumb }">
@@ -174,7 +178,15 @@
           <el-table-column type="index" label="#" width="50" />
           <el-table-column prop="channelId" label="通道ID" min-width="180">
             <template #default="{ row: ch }">
-              <span class="mono">{{ ch.channelId }}</span>
+              <span :class="{ 'sub-channel-id': ch.treeDepth === 1 }">
+                <el-button v-if="ch.treeDepth === 0 && ch.parental === 1" link
+                  :aria-label="expandedParents.has(ch.channelId) ? '收起子通道' : '展开子通道'"
+                  :aria-expanded="expandedParents.has(ch.channelId)"
+                  :loading="loadingChildren.has(ch.channelId)" @click="toggleSubChannels(ch.channelId)">
+                  {{ expandedParents.has(ch.channelId) ? '▾' : '▸' }}
+                </el-button>
+                <span class="mono">{{ ch.channelId }}</span>
+              </span>
               <el-tooltip v-if="ch.channelId === currentDeviceId" content="设备自身目录项，是否支持播放取决于设备" placement="top">
                 <el-tag size="small" type="info">设备自身</el-tag>
               </el-tooltip>
@@ -223,11 +235,17 @@
               <el-button link type="primary" @click="openPlay(currentDeviceId, ch)">播放</el-button>
               <el-button link type="primary" @click="onSnapChannel(ch)">抓图</el-button>
               <el-button link type="primary" @click="onQueryChannel(ch)">查询信息</el-button>
+              <el-button link type="primary" @click="controlTarget = { deviceId: currentDeviceId, channelId: ch.channelId }">控制</el-button>
             </template>
           </el-table-column>
         </el-table>
       </el-card>
     </div>
+
+    <control-dialog v-if="controlTarget || batchControl" :device-id="controlTarget?.deviceId"
+      :channel="controlTarget?.channelId" :batch="batchControl" @close="closeControl" />
+    <statistics-dialog v-if="showStatistics" @close="showStatistics = false" />
+    <config-dialog v-if="configDevice" :device-id="configDevice" @close="configDevice = ''" />
 
     <el-dialog v-model="channelQueryVisible" :title="channelQueryIsDevice ? '设备信息与状态' : '通道实时查询'" width="560px">
       <div v-loading="channelQueryLoading">
@@ -286,6 +304,8 @@ import {
   setGuard,
   resetGuard,
   queryDeviceTree,
+  querySubChannels,
+  type ChannelRecord,
   queryCatalogRegions,
   type CatalogRegion,
   queryChannelLive,
@@ -299,12 +319,19 @@ import { captureSnap, listSnapshots, snapshotKey } from '@/api/live'
 import GbSearchForm from '@/components/GbSearchForm/index.vue'
 import GbDateTimeRange from '@/components/GbDateTimeRange/index.vue'
 import DeviceEditDialog from './EditDialog.vue'
+import ConfigDialog from './ConfigDialog.vue'
+import ControlDialog from './ControlDialog.vue'
+import StatisticsDialog from './StatisticsDialog.vue'
 import SnapPreview from '@/components/SnapPreview/index.vue'
 import ChannelPlayDialog from '@/components/ChannelPlayDialog/index.vue'
 import { buildRegionTree, visibleCatalogChannels } from './regionTree'
 
 const loading = ref(false)
 const guardPending = ref('')
+const configDevice = ref('')
+const showStatistics = ref(false)
+const batchControl = ref(false)
+const controlTarget = ref<{ deviceId: string; channelId?: string } | null>(null)
 const channelLoading = ref(false)
 const syncBusy = ref('')
 const rangeSyncVisible = ref(false)
@@ -312,11 +339,35 @@ const rangeSyncDevice = ref('')
 const rangeSyncDates = ref<[Date, Date] | null>(null)
 const rangeSyncTarget = ref('')
 const rows = ref<any[]>([])
-const channels = ref<any[]>([])
+type DisplayChannel = ChannelRecord & { thumb?: string }
+const channels = ref<DisplayChannel[]>([])
+const expandedParents = ref(new Set<string>())
+const loadingChildren = ref(new Set<string>())
+const childrenByParent = ref(new Map<string, DisplayChannel[]>())
+let channelTreeGeneration = 0
 const regions = ref<CatalogRegion[]>([])
 // Preserve legacy rows in storage, while keeping migrated region entries out
 // of the playable channel table.
 const visibleChannels = computed(() => visibleCatalogChannels(channels.value, regions.value))
+const channelTreeRows = computed(() => {
+  const visible = visibleChannels.value
+  const byId = new Map(visible.map((channel) => [channel.channelId, channel]))
+  const result = []
+  for (const channel of visible) {
+    const parent = channel.parentId && byId.get(channel.parentId)
+    if (channel.parental !== 1 && parent && parent !== channel && parent.parental === 1) continue
+    result.push({ ...channel, treeDepth: 0 })
+    if (expandedParents.value.has(channel.channelId)) {
+      for (const child of childrenByParent.value.get(channel.channelId) ?? []) {
+        // Parent records already have a root entry, including cyclic data.
+        if (child.channelId !== channel.channelId && byId.get(child.channelId)?.parental !== 1) {
+          result.push({ ...child, treeDepth: 1 })
+        }
+      }
+    }
+  }
+  return result
+})
 const regionTree = computed(() => buildRegionTree(regions.value, channels.value.filter((channel) => !/^(?:\d{2}|\d{4}|\d{6}|\d{8})$/.test(String(channel.channelId ?? ''))), currentDeviceId.value))
 const channelQueryVisible = ref(false)
 const channelQueryLoading = ref(false)
@@ -398,7 +449,7 @@ const snapVisible = ref(false)
 const snapItems = ref<{ deviceId: string; channelId: string; name: string; snapUrl: string; time: number }[]>([])
 
 const playVisible = ref(false)
-const playingChannel = ref<{ deviceId: string; channelId: string; name: string } | null>(null)
+const playingChannel = ref<{ id?: number; deviceId: string; channelId: string; name: string } | null>(null)
 
 /**
  * 流模式可选值。
@@ -607,6 +658,11 @@ function formatAddress(v: unknown): string {
   return s
 }
 
+function closeControl() {
+  controlTarget.value = null
+  batchControl.value = false
+}
+
 async function loadData() {
   loading.value = true
   try {
@@ -639,7 +695,37 @@ function resetQuery() {
  * 点"通道"或国标ID文字 → 进入该设备的通道二级页。
  * 这是恢复之前的交互：列表 ↔ 详情 二级切换。
  */
+async function toggleSubChannels(parentId: string) {
+  if (expandedParents.value.delete(parentId) || loadingChildren.value.has(parentId)) return
+  if (childrenByParent.value.has(parentId)) {
+    expandedParents.value.add(parentId)
+    return
+  }
+  const deviceId = currentDeviceId.value
+  const generation = channelTreeGeneration
+  loadingChildren.value.add(parentId)
+  try {
+    const { data } = await querySubChannels(deviceId, parentId)
+    if (currentDeviceId.value !== deviceId || channelTreeGeneration !== generation) return
+    const children = visibleCatalogChannels(data?.list ?? [], regions.value)
+    childrenByParent.value.set(parentId, children)
+    if (!children.length) ElMessage.info('该通道暂无子通道')
+    expandedParents.value.add(parentId)
+    void loadThumbs(childrenByParent.value.get(parentId) ?? [])
+  } catch (error) {
+    if (currentDeviceId.value === deviceId && channelTreeGeneration === generation) {
+      ElMessage.error(error instanceof Error ? error.message : '加载子通道失败')
+    }
+  } finally {
+    if (channelTreeGeneration === generation) loadingChildren.value.delete(parentId)
+  }
+}
+
 async function showChannels(row: any) {
+  const generation = ++channelTreeGeneration
+  expandedParents.value.clear()
+  loadingChildren.value.clear()
+  childrenByParent.value.clear()
   currentDeviceId.value = row.deviceId ?? ''
   const deviceId = currentDeviceId.value
   regions.value = []
@@ -650,7 +736,7 @@ async function showChannels(row: any) {
   channelLoading.value = true
   try {
     const res = await queryDeviceTree(deviceId, {})
-    if (currentDeviceId.value !== deviceId) return
+    if (currentDeviceId.value !== deviceId || channelTreeGeneration !== generation) return
     channels.value = res.data?.list ?? []
     // 进二级页后铺上已保存的缩略图（一次批量请求，先显示占位再替换）
     void loadThumbs(channels.value)
@@ -803,6 +889,7 @@ async function onDelete(row: any) {
  */
 function openPlay(deviceId: string, channelRow: any) {
   playingChannel.value = {
+    id: channelRow.id,
     deviceId,
     channelId: channelRow.channelId ?? channelRow.gbDeviceId ?? channelRow.deviceId,
     name: channelRow.name ?? channelRow.channelId
@@ -887,6 +974,7 @@ onUnmounted(() => {
 </script>
 
 <style scoped>
+.sub-channel-id { padding-left: 24px; }
 .device-page { padding: 16px; }
 .table-card { min-height: 400px; overflow-x: auto; }
 .pagination { margin-top: 16px; justify-content: flex-end; }

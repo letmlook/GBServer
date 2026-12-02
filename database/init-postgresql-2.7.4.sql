@@ -1094,13 +1094,15 @@ CREATE INDEX IF NOT EXISTS idx_jt_route_phone ON gb_jt_route (phone_number);
 CREATE TABLE IF NOT EXISTS gb_platform_catalog
 (
     id             bigserial PRIMARY KEY,
+    gb_id          VARCHAR(20),
     name           character varying(255),
     parent         character varying(255),
     civil_code     character varying(50),
     business_group character varying(255),
     platform_id    integer,
     create_time    character varying(50),
-    update_time    character varying(50)
+    update_time    character varying(50),
+    CONSTRAINT uk_platform_catalog_gb_id UNIQUE (platform_id, gb_id)
 );
 CREATE INDEX IF NOT EXISTS idx_platform_catalog_platform ON gb_platform_catalog (platform_id);
 

@@ -37,6 +37,11 @@
               </template>
             </el-table-column>
             <el-table-column prop="name" label="名称" min-width="120" show-overflow-tooltip />
+            <el-table-column v-if="recordSource !== 'zlm_mp4'" label="操作" fixed="right">
+              <template #default="{ row }">
+                <el-button link type="primary" @click.stop="openDownload(row as RecordItem)">下载</el-button>
+              </template>
+            </el-table-column>
           </el-table>
         </el-card>
       </el-col>
@@ -108,6 +113,8 @@
       </div>
     </el-card>
 
+    <download-dialog v-if="downloadRecord" :record="downloadRecord" @close="downloadRecord = null" />
+
     <el-dialog
       v-model="snapPreviewOpen"
       :title="snapPreview ? `${snapDate} ${snapPreview.time}` : ''"
@@ -123,6 +130,7 @@
 import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import GbDateTimeRange from '@/components/GbDateTimeRange/index.vue'
+import DownloadDialog from './DownloadDialog.vue'
 import {
   startPlayback,
   stopPlayback,
@@ -130,13 +138,17 @@ import {
   resumePlayback,
   seekPlayback,
   speedPlayback,
-  queryGbRecord
+  queryGbRecord,
+  type RecordItem
 } from '@/api/playback'
 import { listTimedSnapshots, type TimedSnapshot } from '@/api/live'
 
 const loading = ref(false)
 const playerLoading = ref(false)
-const records = ref<any[]>([])
+const records = ref<RecordItem[]>([])
+const recordSource = ref<string>()
+const downloadRecord = ref<RecordItem | null>(null)
+let recordQueryTarget = { deviceId: '', channelId: '' }
 const currentRecord = ref<any>(null)
 const currentStreamId = ref('')
 const activePlayback = ref<{ deviceId: string; channelId: string; streamId: string } | null>(null)
@@ -250,14 +262,16 @@ async function onQuery() {
     ElMessage.warning('请填写设备ID和通道ID')
     return
   }
+  const target = { deviceId: form.deviceId, channelId: form.channelId }
   loading.value = true
   try {
     const res = await queryGbRecord({
-      deviceId: form.deviceId,
-      channelId: form.channelId,
+      ...target,
       startTime: form.startTime?.toISOString(),
       endTime: form.endTime?.toISOString()
     })
+    recordQueryTarget = target
+    recordSource.value = res.data?.source
     records.value = res.data?.list ?? []
   } catch {
     records.value = []
@@ -266,6 +280,18 @@ async function onQuery() {
   }
   // 截图卡片跟着检索刷新，日期用自己的（默认今天）
   await loadSnapshots()
+}
+
+function openDownload(record: RecordItem) {
+  if (!record.startTime || !record.endTime) {
+    ElMessage.warning('该录像缺少起止时间')
+    return
+  }
+  downloadRecord.value = {
+    ...record,
+    // RecordInfo.Item.DeviceID can be the channel, so use the successful query target.
+    ...recordQueryTarget
+  }
 }
 
 // ---- 定时截图卡片 ----
@@ -417,6 +443,7 @@ async function stopCurrentPlayback() {
 }
 
 function leavePlaybackPage() {
+  downloadRecord.value = null
   if (!pageActive) return
   pageActive = false
   lifecycleGeneration++

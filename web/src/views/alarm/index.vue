@@ -51,11 +51,13 @@
             </el-tag>
           </template>
         </el-table-column>
-        <el-table-column label="操作" width="200" fixed="right">
+        <el-table-column label="操作" width="260" fixed="right">
           <template #default="{ row }">
             <el-button link type="primary" @click="onView(row)">查看</el-button>
             <el-button link type="success" :disabled="row.handled" @click="onHandle(row)">处理</el-button>
             <el-button link type="warning" @click="onClear(row)">清除</el-button>
+            <el-button v-if="row.deviceId" link type="danger" :disabled="clearingDevice"
+              @click="onClearDevice(row.deviceId)">按设备清除</el-button>
             <el-button link type="danger" @click="onDelete(row)">删除</el-button>
           </template>
         </el-table-column>
@@ -82,6 +84,7 @@ import GbDateTimeRange from '@/components/GbDateTimeRange/index.vue'
 import {
   getAlarmList,
   deleteAlarm,
+  deleteDeviceAlarms,
   deleteAlarms,
   clearAlarms,
   handleAlarm,
@@ -90,6 +93,7 @@ import {
 } from '@/api/alarm'
 
 const loading = ref(false)
+const clearingDevice = ref(false)
 const rows = ref<Alarm[]>([])
 const total = ref(0)
 const selection = ref<Alarm[]>([])
@@ -185,6 +189,27 @@ async function onClear(row: Alarm) {
     loadData()
   } catch (e: any) {
     ElMessage.error(e?.message ?? '清除失败')
+  }
+}
+
+async function onClearDevice(deviceId: string) {
+  if (clearingDevice.value) return
+  clearingDevice.value = true
+  try {
+    const confirmed = await ElMessageBox.confirm(
+      `确认清除设备 ${deviceId} 的全部告警？此操作包含当前筛选范围以外的告警。`,
+      '按设备清除',
+      { type: 'warning' }
+    ).then(() => true, () => false)
+    if (!confirmed) return
+    const result = await deleteDeviceAlarms(deviceId)
+    ElMessage.success(`已清除 ${result.data?.deleted ?? 0} 条告警`)
+    query.page = 1
+    await loadData()
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '按设备清除失败')
+  } finally {
+    clearingDevice.value = false
   }
 }
 

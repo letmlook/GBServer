@@ -31,6 +31,7 @@
         </el-form-item>
         <el-form-item class="gb-query-actions">
           <el-button @click="loadData">刷新</el-button>
+          <el-button @click="anomalyVisible = true">归属异常</el-button>
           <el-button type="primary" :icon="Plus" @click="onAdd">新增通道</el-button>
         </el-form-item>
       </el-form>
@@ -105,8 +106,9 @@
             <span v-else class="text-tertiary">-</span>
           </template>
         </el-table-column>
-        <el-table-column label="操作" width="240" fixed="right">
+        <el-table-column label="操作" width="280" fixed="right">
           <template #default="{ row }">
+            <el-button v-if="row.id" link type="primary" @click="openAssignment(row.id, row as Channel)">归属</el-button>
             <el-button link type="primary" @click="onEdit(row)">编辑</el-button>
             <el-button link type="primary" @click="onPlay(row)">播放</el-button>
             <el-button link type="primary" @click="onSnapshot(row)">抓图</el-button>
@@ -122,6 +124,9 @@
         @change="onPageChange"
       />
     </el-card>
+
+    <assignment-dialog v-if="assignment" :channel="assignment" @saved="loadData" @close="assignment = null" />
+    <anomaly-dialog v-if="anomalyVisible" @saved="loadData" @close="anomalyVisible = false" />
 
     <channel-edit-dialog
       v-model="editVisible"
@@ -159,6 +164,9 @@ import {
 import { captureSnap, listSnapshots, snapshotKey } from '@/api/live'
 import Pagination from '@/components/Pagination/index.vue'
 import ChannelEditDialog from './EditDialog.vue'
+import AssignmentDialog from './AssignmentDialog.vue'
+import AnomalyDialog from './AnomalyDialog.vue'
+import type { Channel } from '@/api/channel'
 import SnapPreview from '@/components/SnapPreview/index.vue'
 import ChannelPlayDialog from '@/components/ChannelPlayDialog/index.vue'
 
@@ -176,11 +184,13 @@ const industryList = ref<ChannelCodeType[]>([])
 const typeList = ref<ChannelCodeType[]>([])
 const networkList = ref<ChannelCodeType[]>([])
 const editVisible = ref(false)
+const assignment = ref<(Channel & { id: number }) | null>(null)
+const anomalyVisible = ref(false)
 const currentRow = ref<any>({})
 
 // 通道播放对话框状态
 const playVisible = ref(false)
-const playingChannel = ref<{ deviceId: string; channelId: string; name: string } | null>(null)
+const playingChannel = ref<{ id?: number; deviceId: string; channelId: string; name: string } | null>(null)
 
 const query = reactive({
   page: 1,
@@ -236,6 +246,10 @@ function onThumbError(row: any) {
   failedThumbs.value.add(key)
   // 清掉 URL，让模板稳定走占位分支（否则 src 不变会反复触发 error）
   row.thumb = ''
+}
+
+function openAssignment(id: number, channel: Channel) {
+  assignment.value = { ...channel, id }
 }
 
 async function loadData() {
@@ -332,6 +346,7 @@ function onEdit(row: any) {
 
 function onPlay(row: any) {
   playingChannel.value = {
+    id: row.id,
     deviceId: row.deviceId,
     channelId: row.channelId,
     name: row.name ?? row.channelId

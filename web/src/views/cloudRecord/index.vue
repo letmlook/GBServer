@@ -195,18 +195,22 @@ async function onPlay(row: CloudRecord) {
 }
 
 async function onDownload(row: CloudRecord) {
+  if (row.id) await saveZip([row.id])
+}
+
+async function saveZip(ids: number[]) {
   try {
-    const res = await downloadCloudRecordZip([row.id ?? 0])
-    const data = (res.data as any) ?? {}
-    const url: string = data.url ?? data.downloadUrl ?? ''
-    if (url) {
-      window.open(url, '_blank')
-      ElMessage.success('已开始下载 ZIP')
-    } else {
-      ElMessage.warning('后端未返回 ZIP URL，请检查 ZLM 存储配置')
+    const { data } = await downloadCloudRecordZip(ids)
+    if (!data?.url) {
+      ElMessage.warning('后端未返回 ZIP URL')
+      return
     }
-  } catch (e: any) {
-    ElMessage.error(e?.message ?? 'ZIP 下载请求失败')
+    const link = document.createElement('a')
+    link.href = data.url
+    link.download = ''
+    link.click()
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : 'ZIP 下载请求失败')
   }
 }
 
@@ -228,19 +232,8 @@ async function onDelete(row: CloudRecord) {
 }
 
 async function onDownloadZip() {
-  if (selection.value.length === 0) {
-    ElMessage.warning('请先选择要下载的录像')
-    return
-  }
-  try {
-    // 必须是数字主键（后端按 i64 解析 ids）
-    const res = await downloadCloudRecordZip(selection.value.map((r) => r.id ?? 0))
-    const url = (res.data as any)?.url
-    if (url) window.open(url, '_blank')
-    else ElMessage.warning('后端未返回 ZIP URL，请检查 ZLM 存储配置')
-  } catch (e: any) {
-    ElMessage.error(e?.message ?? 'ZIP 下载请求失败')
-  }
+  const ids = selection.value.flatMap((row) => row.id ? [row.id] : [])
+  if (ids.length) await saveZip(ids)
 }
 
 onMounted(loadData)

@@ -141,12 +141,3 @@ export function deleteStreamProxy(id: number | string) {
     params: { id }
   })
 }
-
-/** `/proxy/del`：按 app+stream 删除 */
-export function deleteStreamProxyByAppStream(app: string, stream: string) {
-  return request<ApiResult>({
-    method: 'delete',
-    url: '/proxy/del',
-    params: { app, stream }
-  })
-}

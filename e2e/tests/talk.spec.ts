@@ -69,7 +69,9 @@ test('通道播放对话框里能开始并结束对讲', async ({ page, request 
 
   await page.goto('/#/channel', { waitUntil: 'domcontentloaded' });
   await page.waitForLoadState('networkidle', { timeout: 15_000 }).catch(() => {});
-  const row = page.getByRole('row', { name: new RegExp(channel.channelId) });
+  const row = page.getByRole('row').filter({
+    has: page.locator('td:nth-child(3)').getByText(channel.channelId, { exact: true })
+  });
   await expect(row).toBeVisible({ timeout: 15_000 });
   await row.getByRole('button', { name: '播放' }).click();
   const dialog = page.getByRole('dialog');

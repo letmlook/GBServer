@@ -195,6 +195,32 @@ pub async fn get_by_id(pool: &Pool, id: i64) -> sqlx::Result<Option<PlatformChan
     row
 }
 
+pub(crate) async fn update_custom_fields(
+    pool: &Pool,
+    id: i64,
+    name: Option<&str>,
+    address: Option<&str>,
+    device_id: Option<&str>,
+) -> sqlx::Result<u64> {
+    let sql = pool.sql(
+        "UPDATE gb_platform_channel
+         SET custom_name = COALESCE(?, custom_name),
+             custom_address = COALESCE(?, custom_address),
+             custom_device_id = CASE WHEN ? THEN NULLIF(?, '') ELSE custom_device_id END
+         WHERE id = ?",
+    );
+    crate::dispatch_exec!(pool, |p| {
+        sqlx::query(&sql)
+            .bind(name)
+            .bind(address)
+            .bind(device_id.is_some())
+            .bind(device_id)
+            .bind(id)
+            .execute(p)
+    })
+    .map(|result| result.rows_affected())
+}
+
 /// 更新平台通道自定义信息
 pub async fn update(
     pool: &Pool,

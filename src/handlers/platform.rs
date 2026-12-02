@@ -2021,58 +2021,22 @@ pub async fn platform_channel_custom_update(
     let custom_name = body.custom_name.as_deref().or(body.name.as_deref());
     let custom_info = body.custom_info.as_deref();
 
-    // 目标通道不存在 → 回 404（此前一律回 200「自定义通道更新成功」，是**假成功**）。
-    //
-    // **不能**直接拿 `platform_channel::update` 的返回值判存在性：那个函数在
-    // `custom_name` 与 `custom_info` **都为空**时会提前 `return Ok(0)`
-    // （「没有要改的字段」），此时通道**存在**也会拿到 0 → 会被误判成 404。
-    // 所以这里先按 id 查存在性。
-    if platform_channel::get_by_id(&state.pool, id)
+    let ch = platform_channel::get_by_id(&state.pool, id)
         .await?
-        .is_none()
-    {
-        return Err(AppError::business(
-            ErrorCode::Error404,
-            format!("通道不存在: id={id}"),
-        ));
-    }
+        .ok_or_else(|| AppError::business(ErrorCode::Error404, format!("通道不存在: id={id}")))?;
 
-    platform_channel::update(&state.pool, id, custom_name, custom_info).await?;
-    if let Some(custom_device_id) = body.custom_device_id.as_deref() {
-        crate::dispatch_exec_dialect!(
-            state.pool,
-            |p| {
-                sqlx::query("UPDATE gb_platform_channel SET custom_device_id = $1 WHERE id = $2")
-                    .bind(custom_device_id)
-                    .bind(id)
-                    .execute(p)
-            },
-            |p| {
-                sqlx::query(
-                    &state
-                        .pool
-                        .sql("UPDATE gb_platform_channel SET custom_device_id = ? WHERE id = ?"),
-                )
-                .bind(custom_device_id)
-                .bind(id)
-                .execute(p)
-            },
-            |p| {
-                sqlx::query(
-                    &state
-                        .pool
-                        .sql("UPDATE gb_platform_channel SET custom_device_id = ? WHERE id = ?"),
-                )
-                .bind(custom_device_id)
-                .bind(id)
-                .execute(p)
-            },
-        )?;
+    if custom_name.is_some() || custom_info.is_some() || body.custom_device_id.is_some() {
+        platform_channel::update_custom_fields(
+            &state.pool,
+            id,
+            custom_name,
+            custom_info,
+            body.custom_device_id.as_deref().map(str::trim),
+        )
+        .await?;
     }
-    if let Ok(Some(ch)) = platform_channel::get_by_id(&state.pool, id).await {
-        if let Some(platform_id) = ch.platform_id {
-            refresh_platform_catalog(&state, platform_id as i64).await?;
-        }
+    if let Some(platform_id) = ch.platform_id {
+        refresh_platform_catalog(&state, i64::from(platform_id)).await?;
     }
 
     Ok(Json(ApiResult::success(serde_json::json!({
@@ -2082,11 +2046,25 @@ pub async fn platform_channel_custom_update(
     }))))
 }
 
+fn catalog_gb_id(value: Option<&str>) -> Result<Option<&str>, AppError> {
+    let Some(value) = value.map(str::trim) else {
+        return Ok(None);
+    };
+    if value.len() != 20 || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(AppError::business(
+            ErrorCode::Error400,
+            "目录国标编码必须为 20 位数字",
+        ));
+    }
+    Ok(Some(value))
+}
+
 /// POST /api/platform/catalog/add (used in catalogEdit.vue, commonChannelEditDialog.vue)
 #[derive(Debug, Deserialize, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct CatalogAddBody {
     pub id: Option<i64>,
+    pub gb_id: Option<String>,
     pub name: Option<String>,
     /// 前端（含归档的 legacy 前端）提交的是 `parentId`
     #[serde(alias = "parent")]
@@ -2117,8 +2095,13 @@ pub struct CatalogAddBody {
 )]
 pub async fn catalog_add(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     JsonOrEnvelope(body): JsonOrEnvelope<CatalogAddBody>,
 ) -> Result<Json<serde_json::Value>, AppError> {
+    let gb_id = catalog_gb_id(body.gb_id.as_deref())?;
+    if gb_id.is_some() {
+        super::authz::require_admin(&state, &headers).await?;
+    }
     let name = body.name.clone().unwrap_or_default();
     let parent = body.parent_id.clone().unwrap_or_default();
     let civil_code = body.civil_code.clone().unwrap_or_default();
@@ -2140,11 +2123,12 @@ pub async fn catalog_add(
     // 此前是 `cfg!(feature = "postgres")` 的 if/else **两份手写 SQL** —— 两份必须同步改，
     // 漏改一份就在某个方言上炸；现在只有一份文本，占位符由 `pool.sql()` 统一处理。
     let sql = state.pool.sql(
-        "INSERT INTO gb_platform_catalog (name, parent, civil_code, business_group, platform_id, create_time, update_time) \
-         VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO gb_platform_catalog (gb_id, name, parent, civil_code, business_group, platform_id, create_time, update_time) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
     );
     let affected = crate::dispatch_exec!(&state.pool, |p| {
         sqlx::query(&sql)
+            .bind(gb_id)
             .bind(&name)
             .bind(&parent)
             .bind(&civil_code)
@@ -2154,7 +2138,16 @@ pub async fn catalog_add(
             .bind(&now)
             .execute(p)
     })
-    .map_err(|e| AppError::business(ErrorCode::Error500, format!("目录写入失败: {}", e)))?
+    .map_err(|error| {
+        if error
+            .as_database_error()
+            .is_some_and(|e| e.is_unique_violation())
+        {
+            AppError::business(ErrorCode::Error400, "该平台已使用此目录国标编码")
+        } else {
+            AppError::from(error)
+        }
+    })?
     .rows_affected();
 
     // 推送上级平台属尽力而为：本地已落库，推送失败只告警不失败
@@ -2174,6 +2167,7 @@ pub async fn catalog_add(
 #[serde(rename_all = "camelCase")]
 pub struct CatalogAddBodyEdit {
     pub id: Option<i64>,
+    pub gb_id: Option<String>,
     pub name: Option<String>,
     #[serde(alias = "parent")]
     pub parent_id: Option<String>,
@@ -2201,6 +2195,7 @@ pub struct CatalogAddBodyEdit {
 )]
 pub async fn catalog_edit(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     JsonOrEnvelope(body): JsonOrEnvelope<CatalogAddBodyEdit>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let id = body.id.unwrap_or(0);
@@ -2208,13 +2203,14 @@ pub async fn catalog_edit(
         // 无 id 时退化为新增（保持既有语义），但**必须传播错误**
         let add_body = CatalogAddBody {
             id: None,
+            gb_id: body.gb_id.clone(),
             name: body.name.clone(),
             parent_id: body.parent_id.clone(),
             civil_code: body.civil_code.clone(),
             business_group: body.business_group.clone(),
             platform_id: body.platform_id,
         };
-        let Json(_) = catalog_add(State(state.clone()), JsonOrEnvelope(add_body)).await?;
+        let Json(_) = catalog_add(State(state.clone()), headers, JsonOrEnvelope(add_body)).await?;
         return Ok(Json(
             serde_json::json!({ "code": 0, "msg": "目录编辑成功" }),
         ));
@@ -2222,6 +2218,10 @@ pub async fn catalog_edit(
     // 保留 Option：`unwrap_or_default()` 会把没传的字段变成**空串**，而空串不是
     // NULL —— `COALESCE(?, col)` 于是把库里已有的值清空（编辑弹窗只要没带
     // `parentId` 就把上级目录清掉）。
+    let gb_id = catalog_gb_id(body.gb_id.as_deref())?;
+    if gb_id.is_some() {
+        super::authz::require_admin(&state, &headers).await?;
+    }
     let name = body.name.clone();
     let parent = body.parent_id.clone();
     let civil_code = body.civil_code.clone();
@@ -2231,12 +2231,13 @@ pub async fn catalog_edit(
 
     // 同上：`pool.sql()` 在运行期统一改写占位符，不再手写两份 SQL。
     let sql = state.pool.sql(
-        "UPDATE gb_platform_catalog SET name = COALESCE(?, name), parent = COALESCE(?, parent), \
+        "UPDATE gb_platform_catalog SET gb_id = COALESCE(?, gb_id), name = COALESCE(?, name), parent = COALESCE(?, parent), \
          civil_code = COALESCE(?, civil_code), business_group = COALESCE(?, business_group), \
          platform_id = COALESCE(?, platform_id), update_time = ? WHERE id = ?",
     );
     let affected = crate::dispatch_exec!(&state.pool, |p| {
         sqlx::query(&sql)
+            .bind(gb_id)
             .bind(name.as_deref())
             .bind(parent.as_deref())
             .bind(civil_code.as_deref())
@@ -2246,7 +2247,16 @@ pub async fn catalog_edit(
             .bind(id)
             .execute(p)
     })
-    .map_err(|e| AppError::business(ErrorCode::Error500, format!("目录更新失败: {}", e)))?
+    .map_err(|error| {
+        if error
+            .as_database_error()
+            .is_some_and(|e| e.is_unique_violation())
+        {
+            AppError::business(ErrorCode::Error400, "该平台已使用此目录国标编码")
+        } else {
+            AppError::from(error)
+        }
+    })?
     .rows_affected();
 
     if affected == 0 {
@@ -2295,7 +2305,17 @@ pub async fn platform_info(
             let channel_count = platform_channel::count_by_platform_id(&state.pool, p.id as i64)
                 .await
                 .unwrap_or(0);
-            Json(ApiResult::success(platform_row_json(&p, channel_count)))
+            match platform_db::list_catalogs(&state.pool, p.id).await {
+                Ok(catalogs) => {
+                    let mut details = platform_row_json(&p, channel_count);
+                    details["catalogs"] = serde_json::json!(catalogs);
+                    Json(ApiResult::success(details))
+                }
+                Err(error) => {
+                    tracing::error!(platform_id = p.id, %error, "读取平台目录失败");
+                    Json(ApiResult::error("读取平台目录失败"))
+                }
+            }
         }
         Ok(None) => Json(ApiResult::error("Platform not found")),
         Err(e) => Json(ApiResult::error(format!("DB error: {}", e))),
@@ -2853,9 +2873,13 @@ mod platform_contract_tests {
         assert_eq!(add.civil_code.as_deref(), Some("340200"));
         assert_eq!(add.business_group.as_deref(), Some("1"));
 
-        let _ = catalog_add(State(state.clone()), JsonOrEnvelope(add))
-            .await
-            .unwrap();
+        let _ = catalog_add(
+            State(state.clone()),
+            axum::http::HeaderMap::new(),
+            JsonOrEnvelope(add),
+        )
+        .await
+        .unwrap();
         let catalog_id: i64 = crate::dispatch!(&state.pool, |p| {
             sqlx::query_scalar::<_, i64>("SELECT id FROM gb_platform_catalog LIMIT 1").fetch_one(p)
         })
@@ -2867,9 +2891,13 @@ mod platform_contract_tests {
         }))
         .unwrap();
         assert_eq!(edit.parent_id, None);
-        let _ = catalog_edit(State(state.clone()), JsonOrEnvelope(edit))
-            .await
-            .unwrap();
+        let _ = catalog_edit(
+            State(state.clone()),
+            axum::http::HeaderMap::new(),
+            JsonOrEnvelope(edit),
+        )
+        .await
+        .unwrap();
 
         let (name, parent, civil): (String, String, String) = crate::dispatch!(&state.pool, |p| {
             sqlx::query_as::<_, (String, String, String)>(
@@ -2884,6 +2912,14 @@ mod platform_contract_tests {
         assert_eq!(name, "目录A-改名");
         assert_eq!(parent, "0", "未提供的 parent 不能被空串覆盖");
         assert_eq!(civil, "340200", "未提供的 civil_code 不能被空串覆盖");
+        let rows = platform_db::list_catalogs(&state.pool, 7).await.unwrap();
+        let rows = serde_json::to_value(rows).unwrap();
+        assert_eq!(rows[0]["name"], "目录A-改名");
+        assert_eq!(rows[0]["parentId"], "0");
+        assert!(platform_db::list_catalogs(&state.pool, 8)
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     /// `platform/delete` 必须真的删掉行，并且**删不到时不能报成功**。

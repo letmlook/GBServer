@@ -67,6 +67,10 @@ export default defineConfig(({ mode }) => {
           // （/api/ws）都走 WS，未开启时代理会直接握手失败。
           ws: true
         },
+        '/downloads': {
+          target: env.VITE_PROXY_TARGET || 'http://127.0.0.1:18080',
+          changeOrigin: true
+        },
         '/static/snap': {
           target: env.VITE_PROXY_TARGET || 'http://127.0.0.1:18080',
           changeOrigin: true

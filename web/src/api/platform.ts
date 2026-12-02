@@ -57,6 +57,7 @@ export interface Platform {
   sendStreamIp?: string
   serverId?: string
   channelCount?: number
+  catalogs?: PlatformCatalog[]
   createTime?: string
   updateTime?: string
 }
@@ -135,9 +136,14 @@ export function getPlatformServerConfig() {
   })
 }
 
+export interface PlatformCatalog extends PlatformCatalogBody {
+  id: number
+}
+
 export interface PlatformCatalogBody {
+  gbId?: string
   name: string
-  parentId?: number | string
+  parentId?: string
   civilCode?: string
   businessGroup?: string
 }
@@ -150,10 +156,70 @@ export function addPlatformCatalog(data: PlatformCatalogBody & { platformId: num
   })
 }
 
-export function editPlatformCatalog(data: PlatformCatalogBody & { id: number | string }) {
+export function editPlatformCatalog(data: PlatformCatalogBody & { id: number; platformId?: number }) {
   return request<ApiResult>({
     method: 'post',
     url: '/platform/catalog/edit',
     data
+  })
+}
+
+export interface SharedPlatformChannel {
+  id: number
+  deviceChannelId: number
+  gbId?: string
+  gbName?: string
+  customName?: string
+  customDeviceId?: string
+}
+
+interface ChannelActionResult {
+  code?: number
+  message?: string
+  addedCount?: number
+  removedCount?: number
+  pushedCount?: number
+  errors?: string[]
+}
+
+export function getPlatformChannels(params: {
+  platformId: number
+  hasShare: 'true' | 'false'
+  page: number
+  count: number
+  query?: string
+}) {
+  return request<ApiResult<{ list: SharedPlatformChannel[]; total: number }>>({
+    method: 'get',
+    url: '/platform/channel/list',
+    params
+  })
+}
+
+export function setPlatformChannelShared(platformId: number, channelId: number, shared: boolean) {
+  return request<ApiResult<ChannelActionResult>>({
+    method: shared ? 'post' : 'delete',
+    url: shared ? '/platform/channel/add' : '/platform/channel/remove',
+    data: { platformId, channelIds: [String(channelId)] }
+  })
+}
+
+export function setPlatformDeviceShared(platformId: number, deviceId: string, shared: boolean) {
+  return request<ApiResult<ChannelActionResult>>({
+    method: 'post',
+    url: shared ? '/platform/channel/device/add' : '/platform/channel/device/remove',
+    data: { platformId, deviceIds: [deviceId] }
+  })
+}
+
+export function updatePlatformChannel(data: { id: number; customName: string; customDeviceId: string }) {
+  return request<ApiResult<ChannelActionResult>>({ method: 'post', url: '/platform/channel/custom/update', data })
+}
+
+export function pushPlatformChannel(platformId: number, channelId: string) {
+  return request<ApiResult<ChannelActionResult>>({
+    method: 'get',
+    url: '/platform/channel/push',
+    params: { platformId, channelIdList: channelId }
   })
 }

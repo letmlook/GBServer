@@ -2,12 +2,15 @@
   <div class="map-page">
     <div class="page-header">
       <div class="page-actions">
+        <el-button size="small" :aria-expanded="positionOpen" @click="togglePosition">移动位置</el-button>
         <el-radio-group v-model="coord" size="small" @change="redraw">
           <el-radio-button label="GCJ02">GCJ02</el-radio-button>
           <el-radio-button label="WGS84">WGS84</el-radio-button>
         </el-radio-group>
       </div>
     </div>
+
+    <position-panel v-if="positionOpen" @points="showPosition" />
 
     <el-row :gutter="12">
       <el-col :xs="24" :md="6">
@@ -44,6 +47,8 @@ import L from 'leaflet'
 import 'leaflet/dist/leaflet.css'
 import { getRegionTreeList, type Region } from '@/api/region'
 import { getChannelList } from '@/api/channel'
+import type { PositionPoint } from '@/api/position'
+import PositionPanel from './PositionPanel.vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 
@@ -62,6 +67,9 @@ const lastRegion = ref<Region | null>(null)
 const mapEl = ref<HTMLDivElement | null>(null)
 let map: L.Map | null = null
 let markerLayer: L.LayerGroup | null = null
+let positionLayer: L.LayerGroup | null = null
+const positionOpen = ref(false)
+let mobilePoints: PositionPoint[] = []
 
 // ---- WGS84 → GCJ02（适用于通道坐标源为 WGS84 时） ----
 const GCJ_A = 6378245.0
@@ -120,6 +128,7 @@ function ensureMap(): L.Map {
     attribution: '© <a href="https://www.amap.com" target="_blank">高德地图</a>'
   }).addTo(map)
   markerLayer = L.layerGroup().addTo(map)
+  positionLayer = L.layerGroup().addTo(map)
   map.on('zoomend', () => {
     if (map) zoom.value = map.getZoom()
   })
@@ -196,9 +205,33 @@ async function onRegionClick(node: Region) {
   }
 }
 
+function togglePosition() {
+  positionOpen.value = !positionOpen.value
+  if (!positionOpen.value) showPosition([])
+}
+
+function showPosition(items: PositionPoint[]) {
+  mobilePoints = items
+  positionLayer?.clearLayers()
+  if (!map || !positionLayer) return
+  const coords = items.flatMap((p): L.LatLngTuple[] => {
+    const xy = toMapLngLat(p.longitude ?? undefined, p.latitude ?? undefined)
+    return xy ? [[xy[1], xy[0]]] : []
+  })
+  const last = coords.at(-1)
+  if (!last) return
+  L.circleMarker(last, { radius: 7 }).addTo(positionLayer)
+  if (coords.length === 1) map.setView(last, 14)
+  else {
+    L.polyline(coords, { color: '#2563eb' }).addTo(positionLayer)
+    map.fitBounds(L.latLngBounds(coords), { padding: [40, 40], maxZoom: 16 })
+  }
+}
+
 // 用户切换坐标系时把现有 marker 按新坐标重画
 function redraw() {
   if (points.value.length > 0) renderMarkers()
+  if (mobilePoints.length > 0) showPosition(mobilePoints)
 }
 
 onMounted(async () => {
@@ -235,6 +268,7 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .map-page { padding: 16px; }
+.page-actions { display: flex; gap: 8px; }
 .page-header { display: flex; justify-content: flex-end; align-items: flex-end; margin-bottom: 12px; }
 .region-card { max-height: calc(100vh - 200px); overflow: auto; }
 .map-card { min-height: 540px; }

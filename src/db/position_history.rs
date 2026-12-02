@@ -65,21 +65,66 @@ pub async fn list_by_device_and_time(
     start: Option<&str>,
     end: Option<&str>,
 ) -> sqlx::Result<Vec<PositionHistory>> {
-    if let (Some(s), Some(e)) = (start, end) {
-        let sql = pool.sql("SELECT id, device_id, timestamp, longitude, latitude, altitude, speed, direction FROM gb_position_history WHERE device_id = ? AND timestamp >= ? AND timestamp <= ? ORDER BY timestamp ASC").into_owned();
-        return crate::dispatch!(pool, |p| {
+    // 旧数据既有 SIP 的 T 分隔，也有平台写入的空格分隔。比较前统一分隔符。
+    let time = "REPLACE(timestamp, 'T', ' ')";
+    let sql = pool
+        .sql(&format!(
+            "SELECT id, device_id, timestamp, longitude, latitude, altitude, speed, direction
+             FROM gb_position_history WHERE device_id = ? {}
+             ORDER BY {time}, id",
+            if start.is_some() && end.is_some() {
+                "AND REPLACE(timestamp, 'T', ' ') >= ? AND REPLACE(timestamp, 'T', ' ') <= ?"
+            } else {
+                ""
+            }
+        ))
+        .into_owned();
+    if let (Some(start), Some(end)) = (start, end) {
+        let start = start.replace('T', " ");
+        let end = end.replace('T', " ");
+        crate::dispatch!(pool, |p| {
             sqlx::query_as::<_, PositionHistory>(&sql)
                 .bind(device_id)
-                .bind(s)
-                .bind(e)
+                .bind(&start)
+                .bind(&end)
                 .fetch_all(p)
-        });
+        })
     } else {
-        let sql = pool.sql("SELECT id, device_id, timestamp, longitude, latitude, altitude, speed, direction FROM gb_position_history WHERE device_id = ? ORDER BY timestamp ASC").into_owned();
-        return crate::dispatch!(pool, |p| {
+        crate::dispatch!(pool, |p| {
             sqlx::query_as::<_, PositionHistory>(&sql)
                 .bind(device_id)
                 .fetch_all(p)
-        });
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn history_range_includes_both_wire_and_database_timestamps() {
+        let state = crate::test_support::app_state().await;
+        ensure_table(&state.pool).await.unwrap();
+        for time in [
+            "2026-12-02T12:00:00",
+            "2026-12-02 12:30:00",
+            "2026-12-03T12:00:00",
+        ] {
+            insert_position(&state.pool, "device", time, 116.4, 39.9, 0.0, 0.0, 0.0)
+                .await
+                .unwrap();
+        }
+        let rows = list_by_device_and_time(
+            &state.pool,
+            "device",
+            Some("2026-12-02 11:00:00"),
+            Some("2026-12-02 13:00:00"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].timestamp, "2026-12-02T12:00:00");
+        assert_eq!(rows[1].timestamp, "2026-12-02 12:30:00");
     }
 }

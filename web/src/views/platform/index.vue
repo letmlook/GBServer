@@ -44,8 +44,9 @@
         <el-table-column label="心跳周期" width="100">
           <template #default="{ row }">{{ row.keepTimeout ?? '-' }} s</template>
         </el-table-column>
-        <el-table-column label="操作" width="220" fixed="right">
+        <el-table-column label="操作" width="260" fixed="right">
           <template #default="{ row }">
+            <el-button v-if="row.id" link type="primary" @click="openChannels(row.id)">目录与通道</el-button>
             <el-button link type="primary" @click="onEdit(row)">编辑</el-button>
             <el-button link type="warning" @click="onExit(row)">注销</el-button>
             <el-button link type="danger" @click="onDelete(row)">删除</el-button>
@@ -54,6 +55,7 @@
       </el-table>
     </el-card>
 
+    <channel-dialog v-if="channelPlatformId" v-model="channelVisible" :platform-id="channelPlatformId" @changed="loadData" />
     <platform-edit-dialog v-model="editVisible" :platform="currentRow" @saved="loadData" />
   </div>
 </template>
@@ -64,10 +66,13 @@ import { Plus } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { getPlatformList, deletePlatform, platformExit, type Platform } from '@/api/platform'
 import PlatformEditDialog from './EditDialog.vue'
+import ChannelDialog from './ChannelDialog.vue'
 
 const loading = ref(false)
 const rows = ref<Platform[]>([])
 const editVisible = ref(false)
+const channelVisible = ref(false)
+const channelPlatformId = ref<number>()
 const currentRow = ref<Partial<Platform>>({})
 
 async function loadData() {
@@ -78,6 +83,11 @@ async function loadData() {
   } finally {
     loading.value = false
   }
+}
+
+function openChannels(id: number) {
+  channelPlatformId.value = id
+  channelVisible.value = true
 }
 
 function onAdd() {

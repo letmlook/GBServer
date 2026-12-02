@@ -120,3 +120,91 @@ test.describe.serial('Platform page (/platform)', () => {
     await expect(page.locator('tr', { hasText: GB_ID })).toHaveCount(0, { timeout: 10_000 });
   });
 });
+
+test('在上级平台分配通道后重开可回显，并可取消共享', async ({ page }) => {
+  const platform = { id: 912, name: '目录验收平台', serverGBId: '34020000002000000912' }
+  const channel = { deviceChannelId: 321, id: 654, gbId: '34020000001310000321', gbName: '共享验收通道' }
+  const actions: unknown[] = []
+  let shared = false
+  await page.route('**/platform/query?*', (route) => route.fulfill({
+    json: { code: 0, data: { list: [platform], total: 1 } }
+  }))
+  await page.route('**/platform/info/912', (route) => route.fulfill({ json: { code: 0, data: platform } }))
+  await page.route('**/platform/channel/list?*', (route) => {
+    const params = new URL(route.request().url()).searchParams
+    expect(params.get('platformId')).toBe('912')
+    const list = (params.get('hasShare') === 'true') === shared ? [channel] : []
+    return route.fulfill({ json: { code: 0, data: { list, total: list.length } } })
+  })
+  await page.route(/\/platform\/channel\/(add|remove)$/, (route) => {
+    const request = route.request()
+    actions.push([request.method(), request.postDataJSON()])
+    shared = request.method() === 'POST'
+    return route.fulfill({ json: {
+      code: 0, data: shared ? { addedCount: 1 } : { removedCount: 1 }
+    } })
+  })
+
+  await gotoPlatform(page)
+  const open = page.getByRole('button', { name: '目录与通道' })
+  await open.click()
+  const dialog = page.getByRole('dialog', { name: '目录与通道' })
+  await dialog.getByRole('tab', { name: '可分配通道' }).click()
+  const candidate = dialog.getByRole('row').filter({ hasText: channel.gbName })
+  await candidate.getByRole('button', { name: '共享', exact: true }).click()
+  await expect(candidate).toHaveCount(0)
+  await dialog.getByRole('button', { name: '关闭', exact: true }).click()
+
+  await open.click()
+  const assigned = dialog.getByRole('row').filter({ hasText: channel.gbName })
+  await expect(assigned).toBeVisible()
+  await assigned.getByRole('button', { name: '取消共享' }).click()
+  await page.locator('.el-message-box').getByRole('button', { name: '确定' }).click()
+  await expect(assigned).toHaveCount(0)
+  expect(actions).toEqual([
+    ['POST', { platformId: 912, channelIds: ['321'] }],
+    ['DELETE', { platformId: 912, channelIds: ['321'] }]
+  ])
+})
+
+test('平台目录新增与编辑后，从详情接口重新读取', async ({ page }) => {
+  const platform = { id: 813, name: '目录维护验收', serverGBId: '34020000002000000813' }
+  const expected = { platformId: 813, gbId: '34020000002150000813', name: '新目录', parentId: '0', civilCode: '340200', businessGroup: '' }
+  let catalogs: { id: number; name: string; parentId: string; civilCode: string; businessGroup: string }[] = []
+  await page.route('**/platform/query?*', (route) => route.fulfill({
+    json: { code: 0, data: { list: [platform], total: 1 } }
+  }))
+  await page.route('**/platform/channel/list?*', (route) => route.fulfill({
+    json: { code: 0, data: { list: [], total: 0 } }
+  }))
+  await page.route('**/platform/info/813', (route) => route.fulfill({
+    json: { code: 0, data: { ...platform, catalogs } }
+  }))
+  await page.route(/\/platform\/catalog\/(add|edit)$/, (route) => {
+    const body = route.request().postDataJSON()
+    const editing = route.request().url().endsWith('/edit')
+    expect(body).toEqual(editing ? { ...expected, id: 712, name: '已更新目录' } : expected)
+    catalogs = [{ ...body, id: 712 }]
+    return route.fulfill({ json: { code: 0, affected: 1 } })
+  })
+  await gotoPlatform(page)
+  const open = page.getByRole('button', { name: '目录与通道' })
+  await open.click()
+  const dialog = page.getByRole('dialog', { name: '目录与通道' })
+  await dialog.getByRole('tab', { name: '目录维护' }).click()
+  await dialog.getByRole('button', { name: '新增目录' }).click()
+  const form = page.getByRole('dialog', { name: '新增目录' })
+  await form.getByPlaceholder('20 位目录国标编码').fill(expected.gbId)
+  await form.getByPlaceholder('目录名称').fill('新目录')
+  await form.getByPlaceholder('父节点编码').fill('0')
+  await form.getByPlaceholder('行政区划编码').fill('340200')
+  await form.getByRole('button', { name: '保存' }).click()
+  const saved = dialog.getByRole('row').filter({ hasText: '新目录' })
+  await expect(saved).toBeVisible()
+  await saved.getByRole('button', { name: '编辑' }).click()
+  const edit = page.getByRole('dialog', { name: '编辑目录' })
+  await expect(edit.getByPlaceholder('父节点编码')).toHaveValue('0')
+  await edit.getByPlaceholder('目录名称').fill('已更新目录')
+  await edit.getByRole('button', { name: '保存' }).click()
+  await expect(dialog.getByRole('row').filter({ hasText: '已更新目录' })).toBeVisible()
+})

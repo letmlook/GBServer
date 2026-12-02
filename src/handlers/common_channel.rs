@@ -2004,10 +2004,17 @@ pub async fn front_end_ptz(
     Query(q): Query<CommonChannelPtzQuery>,
 ) -> Json<serde_json::Value> {
     let channel_id = q.channel_id.unwrap_or(0);
-    let command = q.command.clone().unwrap_or_default();
-    if crate::sip::gb28181::front_end_control::PtzAction::parse(&command).is_none() {
-        return Json(serde_json::json!({ "code": 1, "msg": "不支持的云台命令" }));
-    }
+    use crate::sip::gb28181::front_end_control::{build_ptz_cmd, build_ptz_cmd_raw, PtzAction};
+
+    let command = q.command.unwrap_or_default();
+    let direction = match command.trim().to_ascii_uppercase().as_str() {
+        "UP_LEFT" => Some(0x0A),
+        "UP_RIGHT" => Some(0x09),
+        "DOWN_LEFT" => Some(0x06),
+        "DOWN_RIGHT" => Some(0x05),
+        _ => None,
+    };
+    let action = PtzAction::parse(&command);
     let speeds = [q.pan_speed, q.tilt_speed, q.zoom_speed];
     if speeds
         .iter()
@@ -2017,8 +2024,8 @@ pub async fn front_end_ptz(
         return Json(serde_json::json!({ "code": 1, "msg": "云台速度必须在 0-255 之间" }));
     }
     let h_speed = q.pan_speed.unwrap_or(1) as u8;
-    let v_speed = q.tilt_speed.unwrap_or(1) as u8;
-    let z_speed = q.zoom_speed.unwrap_or(1) as u8;
+    let v_speed = q.tilt_speed.or(q.pan_speed).unwrap_or(1) as u8;
+    let z_speed = q.zoom_speed.or(q.pan_speed).unwrap_or(1) as u8;
 
     tracing::info!(
         "commonChannel PTZ: channel_id={}, cmd={}",
@@ -2026,7 +2033,19 @@ pub async fn front_end_ptz(
         command
     );
 
-    let body = build_ptz_xml(&command, h_speed, v_speed, z_speed);
+    let wire_command = if let Some(code) = direction {
+        build_ptz_cmd_raw(code, h_speed.max(1), v_speed.max(1), 0)
+    } else if let Some(action) = action {
+        let speed = match action {
+            PtzAction::Up | PtzAction::Down => v_speed,
+            PtzAction::ZoomIn | PtzAction::ZoomOut => z_speed,
+            _ => h_speed,
+        };
+        build_ptz_cmd(action, speed)
+    } else {
+        return Json(serde_json::json!({ "code": 1, "msg": "不支持的云台命令" }));
+    };
+    let body = format!("<PTZCmd>{wire_command}</PTZCmd>");
     lookup_channel_and_send(&state, channel_id, |_| {
         (
             "DeviceControl".to_string(),
@@ -2086,6 +2105,30 @@ mod ptz_validation_tests {
         assert!(checked_preset_index(Some(-1)).is_err());
         assert!(checked_preset_index(Some(256)).is_err());
         assert_eq!(checked_preset_index(Some(255)).unwrap(), 255);
+    }
+
+    #[test]
+    fn standard_sequences_reuse_the_shared_wire_encoding() {
+        use crate::sip::gb28181::front_end_control::{
+            build_scan_cmd, build_tour_cmd, ScanAction, TourAction,
+        };
+
+        assert_eq!(
+            standard_cruise_xml("speed", 1, 2, 30, 0),
+            Some(format!(
+                "<PTZCmd>{}</PTZCmd>",
+                build_tour_cmd(TourAction::SetSpeed, 1, 2, 30)
+            ))
+        );
+        assert_eq!(
+            standard_scan_xml("setLeft", 3, 0),
+            Some(format!(
+                "<PTZCmd>{}</PTZCmd>",
+                build_scan_cmd(ScanAction::SetLeft, 3, 0)
+            ))
+        );
+        assert!(standard_cruise_xml("time", 1, 2, 0, 65536).is_none());
+        assert!(standard_scan_xml("start", -1, 0).is_none());
     }
 
     #[tokio::test]
@@ -2344,6 +2387,7 @@ pub async fn front_end_focus(
 #[derive(Debug, Deserialize, utoipa::IntoParams)]
 pub struct PresetQueryQ {
     pub channel_id: Option<i64>,
+    pub wait_result: Option<bool>,
 }
 
 #[utoipa::path(
@@ -2366,6 +2410,34 @@ pub async fn front_end_preset_query(
 ) -> Json<serde_json::Value> {
     let channel_id = q.channel_id.unwrap_or(0);
     tracing::info!("commonChannel preset query: channel_id={}", channel_id);
+    if q.wait_result == Some(true) {
+        let channel = match common_channel::get_by_id(&state.pool, channel_id).await {
+            Ok(Some(channel)) => channel,
+            Ok(None) => return Json(serde_json::json!({ "code": 1, "msg": "通道不存在" })),
+            Err(error) => {
+                tracing::error!(channel_id, %error, "读取预置位查询通道失败");
+                return Json(serde_json::json!({ "code": 1, "msg": "读取通道失败" }));
+            }
+        };
+        let (Some(device_id), Some(gb_id)) = (channel.device_id, channel.gb_device_id) else {
+            return Json(serde_json::json!({ "code": 1, "msg": "缺少国标设备或通道标识" }));
+        };
+        let Json(result) = super::front_end::preset_query(
+            State(state),
+            axum::extract::Path((device_id, gb_id)),
+            Query(super::front_end::PresetListQuery { timeout_secs: None }),
+        )
+        .await;
+        return Json(serde_json::json!({
+            "code": result["code"],
+            "msg": result["msg"],
+            "data": {
+                "presets": result["data"],
+                "sipSent": result["sipSent"],
+                "deviceResult": result["deviceResult"]
+            }
+        }));
+    }
     let body = r#"<PTZCmd Query="PresetList"/>"#.to_string();
     lookup_channel_and_send(&state, channel_id, |_| {
         (
@@ -2516,6 +2588,34 @@ pub async fn front_end_preset_delete(
     .await
 }
 
+fn invalid_sequence_parameter() -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "code": 1, "msg": "巡航或扫描参数超出报文允许范围" }))
+}
+
+fn standard_cruise_xml(
+    action: &str,
+    tour_id: i32,
+    preset_id: i32,
+    speed: i32,
+    time: i32,
+) -> Option<String> {
+    Some(super::front_end::build_cruise_xml(
+        action,
+        u8::try_from(tour_id).ok()?.into(),
+        u8::try_from(preset_id).ok()?.into(),
+        u8::try_from(speed).ok()?,
+        u16::try_from(time).ok()?.into(),
+    ))
+}
+
+fn standard_scan_xml(action: &str, scan_id: i32, speed: i32) -> Option<String> {
+    Some(super::front_end::build_scan_xml(
+        action,
+        u8::try_from(scan_id).ok()?.into(),
+        u8::try_from(speed).ok()?,
+    ))
+}
+
 // ========== 巡航 ==========
 /// GET /api/common/channel/front-end/tour/point/add
 #[derive(Debug, Deserialize, utoipa::IntoParams)]
@@ -2523,6 +2623,8 @@ pub struct TourPointAddQ {
     pub channel_id: Option<i64>,
     pub tour_id: Option<i32>,
     pub preset_id: Option<i32>,
+    /// Opt in to the shared 8-byte PTZ encoding for this command.
+    pub standard: Option<bool>,
 }
 
 #[utoipa::path(
@@ -2546,10 +2648,17 @@ pub async fn front_end_tour_point_add(
     let channel_id = q.channel_id.unwrap_or(0);
     let tour_id = q.tour_id.unwrap_or(0);
     let preset_id = q.preset_id.unwrap_or(0);
-    let body = format!(
-        r#"<CruiseCmd id="{}" preset="{}" action="add" />"#,
-        tour_id, preset_id
-    );
+    let body = if q.standard == Some(true) {
+        match standard_cruise_xml("addPoint", tour_id, preset_id, 0, 0) {
+            Some(xml) => xml,
+            None => return invalid_sequence_parameter(),
+        }
+    } else {
+        format!(
+            r#"<CruiseCmd id="{}" preset="{}" action="add" />"#,
+            tour_id, preset_id
+        )
+    };
     tracing::info!(
         "commonChannel tour point add: channel_id={}, tour_id={}",
         channel_id,
@@ -2571,6 +2680,8 @@ pub struct TourPointDeleteQ {
     pub channel_id: Option<i64>,
     pub tour_id: Option<i32>,
     pub preset_id: Option<i32>,
+    /// Opt in to the shared 8-byte PTZ encoding for this command.
+    pub standard: Option<bool>,
 }
 
 #[utoipa::path(
@@ -2594,10 +2705,17 @@ pub async fn front_end_tour_point_delete(
     let channel_id = q.channel_id.unwrap_or(0);
     let tour_id = q.tour_id.unwrap_or(0);
     let preset_id = q.preset_id.unwrap_or(0);
-    let body = format!(
-        r#"<CruiseCmd id="{}" preset="{}" action="delete" />"#,
-        tour_id, preset_id
-    );
+    let body = if q.standard == Some(true) {
+        match standard_cruise_xml("deletePoint", tour_id, preset_id, 0, 0) {
+            Some(xml) => xml,
+            None => return invalid_sequence_parameter(),
+        }
+    } else {
+        format!(
+            r#"<CruiseCmd id="{}" preset="{}" action="delete" />"#,
+            tour_id, preset_id
+        )
+    };
     tracing::info!(
         "commonChannel tour point delete: channel_id={}, tour_id={}",
         channel_id,
@@ -2620,6 +2738,8 @@ pub struct TourSpeedQ {
     pub tour_id: Option<i32>,
     pub preset_id: Option<i32>,
     pub speed: Option<i32>,
+    /// Opt in to the shared 8-byte PTZ encoding for this command.
+    pub standard: Option<bool>,
 }
 
 #[utoipa::path(
@@ -2643,7 +2763,14 @@ pub async fn front_end_tour_speed(
     let channel_id = q.channel_id.unwrap_or(0);
     let tour_id = q.tour_id.unwrap_or(0);
     let speed = q.speed.unwrap_or(1);
-    let body = format!(r#"<CruiseSpeed id="{}" speed="{}" />"#, tour_id, speed);
+    let body = if q.standard == Some(true) {
+        match standard_cruise_xml("speed", tour_id, q.preset_id.unwrap_or(0), speed, 0) {
+            Some(xml) => xml,
+            None => return invalid_sequence_parameter(),
+        }
+    } else {
+        format!(r#"<CruiseSpeed id="{}" speed="{}" />"#, tour_id, speed)
+    };
     tracing::info!(
         "commonChannel tour speed: channel_id={}, tour_id={}",
         channel_id,
@@ -2666,6 +2793,8 @@ pub struct TourTimeQ {
     pub tour_id: Option<i32>,
     pub preset_id: Option<i32>,
     pub time: Option<i32>,
+    /// Opt in to the shared 8-byte PTZ encoding for this command.
+    pub standard: Option<bool>,
 }
 
 #[utoipa::path(
@@ -2689,7 +2818,14 @@ pub async fn front_end_tour_time(
     let channel_id = q.channel_id.unwrap_or(0);
     let tour_id = q.tour_id.unwrap_or(0);
     let time = q.time.unwrap_or(10);
-    let body = format!(r#"<CruiseTime id="{}" time="{}" />"#, tour_id, time);
+    let body = if q.standard == Some(true) {
+        match standard_cruise_xml("time", tour_id, q.preset_id.unwrap_or(0), 0, time) {
+            Some(xml) => xml,
+            None => return invalid_sequence_parameter(),
+        }
+    } else {
+        format!(r#"<CruiseTime id="{}" time="{}" />"#, tour_id, time)
+    };
     tracing::info!(
         "commonChannel tour time: channel_id={}, tour_id={}",
         channel_id,
@@ -2710,6 +2846,8 @@ pub async fn front_end_tour_time(
 pub struct TourStartQ {
     pub channel_id: Option<i64>,
     pub tour_id: Option<i32>,
+    /// Opt in to the shared 8-byte PTZ encoding for this command.
+    pub standard: Option<bool>,
 }
 
 #[utoipa::path(
@@ -2732,7 +2870,14 @@ pub async fn front_end_tour_start(
 ) -> Json<serde_json::Value> {
     let channel_id = q.channel_id.unwrap_or(0);
     let tour_id = q.tour_id.unwrap_or(0);
-    let body = format!(r#"<CruiseCmd id="{}" action="start" />"#, tour_id);
+    let body = if q.standard == Some(true) {
+        match standard_cruise_xml("start", tour_id, 0, 0, 0) {
+            Some(xml) => xml,
+            None => return invalid_sequence_parameter(),
+        }
+    } else {
+        format!(r#"<CruiseCmd id="{}" action="start" />"#, tour_id)
+    };
     tracing::info!(
         "commonChannel tour start: channel_id={}, tour_id={}",
         channel_id,
@@ -2753,6 +2898,8 @@ pub async fn front_end_tour_start(
 pub struct TourStopQ {
     pub channel_id: Option<i64>,
     pub tour_id: Option<i32>,
+    /// Opt in to the shared 8-byte PTZ encoding for this command.
+    pub standard: Option<bool>,
 }
 
 #[utoipa::path(
@@ -2775,7 +2922,14 @@ pub async fn front_end_tour_stop(
 ) -> Json<serde_json::Value> {
     let channel_id = q.channel_id.unwrap_or(0);
     let tour_id = q.tour_id.unwrap_or(0);
-    let body = format!(r#"<CruiseCmd id="{}" action="stop" />"#, tour_id);
+    let body = if q.standard == Some(true) {
+        match standard_cruise_xml("stop", tour_id, 0, 0, 0) {
+            Some(xml) => xml,
+            None => return invalid_sequence_parameter(),
+        }
+    } else {
+        format!(r#"<CruiseCmd id="{}" action="stop" />"#, tour_id)
+    };
     tracing::info!(
         "commonChannel tour stop: channel_id={}, tour_id={}",
         channel_id,
@@ -2798,6 +2952,8 @@ pub struct ScanSpeedQ {
     pub channel_id: Option<i64>,
     pub scan_id: Option<i32>,
     pub speed: Option<i32>,
+    /// Opt in to the shared 8-byte PTZ encoding for this command.
+    pub standard: Option<bool>,
 }
 
 #[utoipa::path(
@@ -2821,7 +2977,14 @@ pub async fn front_end_scan_set_speed(
     let channel_id = q.channel_id.unwrap_or(0);
     let scan_id = q.scan_id.unwrap_or(0);
     let speed = q.speed.unwrap_or(1);
-    let body = format!(r#"<ScanSpeed id="{}" speed="{}" />"#, scan_id, speed);
+    let body = if q.standard == Some(true) {
+        match standard_scan_xml("setSpeed", scan_id, speed) {
+            Some(xml) => xml,
+            None => return invalid_sequence_parameter(),
+        }
+    } else {
+        format!(r#"<ScanSpeed id="{}" speed="{}" />"#, scan_id, speed)
+    };
     tracing::info!(
         "commonChannel scan speed: channel_id={}, scan_id={}",
         channel_id,
@@ -2842,6 +3005,8 @@ pub async fn front_end_scan_set_speed(
 pub struct ScanLeftQ {
     pub channel_id: Option<i64>,
     pub scan_id: Option<i32>,
+    /// Opt in to the shared 8-byte PTZ encoding for this command.
+    pub standard: Option<bool>,
 }
 
 #[utoipa::path(
@@ -2864,7 +3029,14 @@ pub async fn front_end_scan_set_left(
 ) -> Json<serde_json::Value> {
     let channel_id = q.channel_id.unwrap_or(0);
     let scan_id = q.scan_id.unwrap_or(0);
-    let body = format!(r#"<ScanSet id="{}" type="left" />"#, scan_id);
+    let body = if q.standard == Some(true) {
+        match standard_scan_xml("setLeft", scan_id, 0) {
+            Some(xml) => xml,
+            None => return invalid_sequence_parameter(),
+        }
+    } else {
+        format!(r#"<ScanSet id="{}" type="left" />"#, scan_id)
+    };
     tracing::info!(
         "commonChannel scan left: channel_id={}, scan_id={}",
         channel_id,
@@ -2885,6 +3057,8 @@ pub async fn front_end_scan_set_left(
 pub struct ScanRightQ {
     pub channel_id: Option<i64>,
     pub scan_id: Option<i32>,
+    /// Opt in to the shared 8-byte PTZ encoding for this command.
+    pub standard: Option<bool>,
 }
 
 #[utoipa::path(
@@ -2907,7 +3081,14 @@ pub async fn front_end_scan_set_right(
 ) -> Json<serde_json::Value> {
     let channel_id = q.channel_id.unwrap_or(0);
     let scan_id = q.scan_id.unwrap_or(0);
-    let body = format!(r#"<ScanSet id="{}" type="right" />"#, scan_id);
+    let body = if q.standard == Some(true) {
+        match standard_scan_xml("setRight", scan_id, 0) {
+            Some(xml) => xml,
+            None => return invalid_sequence_parameter(),
+        }
+    } else {
+        format!(r#"<ScanSet id="{}" type="right" />"#, scan_id)
+    };
     tracing::info!(
         "commonChannel scan right: channel_id={}, scan_id={}",
         channel_id,
@@ -2928,6 +3109,8 @@ pub async fn front_end_scan_set_right(
 pub struct ScanStartQ {
     pub channel_id: Option<i64>,
     pub scan_id: Option<i32>,
+    /// Opt in to the shared 8-byte PTZ encoding for this command.
+    pub standard: Option<bool>,
 }
 
 #[utoipa::path(
@@ -2950,7 +3133,14 @@ pub async fn front_end_scan_start(
 ) -> Json<serde_json::Value> {
     let channel_id = q.channel_id.unwrap_or(0);
     let scan_id = q.scan_id.unwrap_or(0);
-    let body = format!(r#"<ScanCmd id="{}" action="start" />"#, scan_id);
+    let body = if q.standard == Some(true) {
+        match standard_scan_xml("start", scan_id, 0) {
+            Some(xml) => xml,
+            None => return invalid_sequence_parameter(),
+        }
+    } else {
+        format!(r#"<ScanCmd id="{}" action="start" />"#, scan_id)
+    };
     tracing::info!(
         "commonChannel scan start: channel_id={}, scan_id={}",
         channel_id,
@@ -2971,6 +3161,8 @@ pub async fn front_end_scan_start(
 pub struct ScanStopQ {
     pub channel_id: Option<i64>,
     pub scan_id: Option<i32>,
+    /// Opt in to the shared 8-byte PTZ encoding for this command.
+    pub standard: Option<bool>,
 }
 
 #[utoipa::path(
@@ -2993,7 +3185,14 @@ pub async fn front_end_scan_stop(
 ) -> Json<serde_json::Value> {
     let channel_id = q.channel_id.unwrap_or(0);
     let scan_id = q.scan_id.unwrap_or(0);
-    let body = format!(r#"<ScanCmd id="{}" action="stop" />"#, scan_id);
+    let body = if q.standard == Some(true) {
+        match standard_scan_xml("stop", scan_id, 0) {
+            Some(xml) => xml,
+            None => return invalid_sequence_parameter(),
+        }
+    } else {
+        format!(r#"<ScanCmd id="{}" action="stop" />"#, scan_id)
+    };
     tracing::info!(
         "commonChannel scan stop: channel_id={}, scan_id={}",
         channel_id,
