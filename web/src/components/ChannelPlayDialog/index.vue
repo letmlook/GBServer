@@ -329,6 +329,31 @@
             </el-tooltip>
           </li>
         </ul>
+        <!-- 分享：生成免登录的临时播放链接（公开端点，落地页凭 token 播放） -->
+        <div class="share-row">
+          <span class="gb-chip gb-chip--primary">分享</span>
+          <el-input
+            :model-value="shareUrl"
+            readonly
+            size="small"
+            class="url-row__input"
+            placeholder="生成免登录的临时播放链接"
+            @focus="selectAll($event)"
+          >
+            <template #append>
+              <el-dropdown trigger="click" @command="makeShare">
+                <el-button size="small">生成链接</el-button>
+                <template #dropdown>
+                  <el-dropdown-menu>
+                    <el-dropdown-item :command="3600">1 小时内有效</el-dropdown-item>
+                    <el-dropdown-item :command="21600">6 小时内有效</el-dropdown-item>
+                    <el-dropdown-item :command="86400">24 小时内有效</el-dropdown-item>
+                  </el-dropdown-menu>
+                </template>
+              </el-dropdown>
+            </template>
+          </el-input>
+        </div>
       </section>
     </div>
   </el-dialog>
@@ -427,6 +452,7 @@ import {
   stopPlay,
   type PlayStartResult
 } from '@/api/live'
+import { createShare, sharePageUrl } from '@/api/share'
 
 interface Channel {
   deviceId: string
@@ -600,6 +626,24 @@ function protocolMeta(key: ProtocolKey): ProtocolOption | undefined {
 function selectAll(ev: FocusEvent) {
   const t = ev.target as HTMLInputElement | null
   t?.select()
+}
+
+/** 最近一次生成的分享链接（只展示，真实 token 只在生成时出现一次） */
+const shareUrl = ref('')
+
+/** 生成免登录的分享链接并复制；`ttl` 是有效期（秒），下拉里给三档。 */
+async function makeShare(ttl: number) {
+  const target = props.channel
+  if (!target?.deviceId || !target.channelId) return
+  try {
+    const res = await createShare({ deviceId: target.deviceId, channelId: target.channelId, ttl })
+    const data = res.data
+    if (!data?.token) throw new Error(res.msg || '未返回分享 token')
+    shareUrl.value = sharePageUrl(data.token)
+    await copyUrl(shareUrl.value, `分享链接（${ttl / 3600} 小时内有效）`)
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : '生成分享链接失败')
+  }
 }
 
 async function copyUrl(url: string, label: string) {
@@ -1250,6 +1294,13 @@ async function onSnap() {
 /* PTZ 面板：允许 D-Pad 占满内容，并让内部分块自然伸展 */
 .play-dialog__panel--ptz { min-height: 100%; }
 .play-dialog__panel--urls { padding-bottom: 16px; }
+.share-row {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+}
 .play-dialog__hint {
   display: flex; align-items: center; gap: 6px;
   color: var(--text-tertiary);

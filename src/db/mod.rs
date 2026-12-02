@@ -23,6 +23,7 @@ pub mod region;
 pub mod role;
 pub mod schema_init;
 pub mod seq_sync;
+pub mod share_token;
 pub mod stream_proxy;
 pub mod stream_push;
 mod user;

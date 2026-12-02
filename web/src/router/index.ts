@@ -14,6 +14,12 @@ const constantRoutes: RouteRecordRaw[] = [
     meta: { title: '404' }
   },
   {
+    // 分享落地页：不进后台布局、不要求登录（凭分享 token 播放）
+    path: '/share',
+    component: () => import('@/views/share/index.vue'),
+    meta: { title: '分享播放' }
+  },
+  {
     path: '/',
     component: Layout,
     redirect: '/dashboard',

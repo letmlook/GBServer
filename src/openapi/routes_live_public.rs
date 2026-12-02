@@ -15,6 +15,7 @@ pub fn routes() -> DocumentedRoutes {
     acc.add(routes!(crate::handlers::play::play_share_create));
     acc.add(routes!(crate::handlers::play::play_share_info));
     acc.add(routes!(crate::handlers::play::play_share_start));
+    acc.add(routes!(crate::handlers::play::play_share_stop));
     acc.add(routes!(crate::handlers::talk::talk_audio_ws));
 
     acc.finish()

@@ -451,6 +451,7 @@ async fn init_db_tables(pool: &db::Pool) -> anyhow::Result<()> {
     // ---- 阶段 5：**补齐缺失的表**（三种方言都要；幂等，绝不删数据） ----
     ensure_missing_tables(pool).await?;
     db::playback_recovery::ensure_table(pool).await?;
+    db::share_token::ensure_table(pool).await?;
     db::catalog_region::migrate_legacy(pool).await?;
 
     // ---- 阶段 6：**补齐/纠正列宽与列类型**（幂等，绝不删数据） ----

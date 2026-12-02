@@ -1016,39 +1016,67 @@ pub async fn broadcast_stop(
 // C6: 分享鉴权 token
 // ---------------------------------------------------------------------------
 
-use serde::{Deserialize, Serialize};
-use std::sync::{Mutex, OnceLock};
+use serde::Deserialize;
+use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct ShareToken {
-    pub token: String,
-    #[serde(alias = "deviceId")]
-    pub device_id: String,
-    #[serde(alias = "channelId")]
-    pub channel_id: String,
-    #[serde(alias = "expiresAt")]
-    pub expires_at: i64,
-}
 
 #[derive(Debug, Deserialize, IntoParams)]
 pub struct ShareCreateQuery {
+    /// 设备国标 ID（参数名 `deviceId`）
+    #[serde(alias = "deviceId")]
     pub device_id: Option<String>,
+    /// 通道国标 ID（参数名 `channelId`）
+    #[serde(alias = "channelId")]
     pub channel_id: Option<String>,
+    /// 有效期（秒，60 … 86400；缺省 3600）
     pub ttl: Option<i64>,
 }
 
-fn share_tokens_store() -> &'static Mutex<Vec<ShareToken>> {
-    static STORE: OnceLock<Mutex<Vec<ShareToken>>> = OnceLock::new();
-    STORE.get_or_init(|| Mutex::new(Vec::new()))
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// 新令牌：`share_` + 128 位随机数的十六进制。
+///
+/// 此前是「过期时刻（十六进制）+ 32 位随机数」：随机位太少，过期时刻还直接
+/// 写在令牌里。令牌是免登录播放的唯一凭据，得按凭据的强度来生成。
+fn new_share_token() -> String {
+    let bytes: [u8; 16] = rand::random();
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    format!("share_{hex}")
+}
+
+fn invalid_share_token() -> Json<ApiResult<serde_json::Value>> {
+    Json(ApiResult::error("Invalid or expired token"))
+}
+
+/// 兑换令牌：从 `gb_play_share` 取仍然有效的那一行。
+async fn redeem_share_token(
+    state: &AppState,
+    token: Option<&str>,
+) -> Result<crate::db::share_token::ShareTokenRow, Json<ApiResult<serde_json::Value>>> {
+    let Some(token) = token.map(str::trim).filter(|t| !t.is_empty()) else {
+        return Err(Json(ApiResult::error("token required")));
+    };
+    crate::db::share_token::find_valid(&state.pool, token, unix_now())
+        .await
+        .map_err(|error| {
+            tracing::error!("读取分享令牌失败: {}", error);
+            Json(ApiResult::error("Token store unavailable"))
+        })?
+        .ok_or_else(invalid_share_token)
 }
 
 /// GET /api/play/share?deviceId=...&channelId=...&ttl=3600
 ///
-/// 生成短期分享 token（默认 1 小时），客户端可用此 token 绕过 JWT 鉴权
-/// 调用 /api/play/start/{device}/{channel}（前端 share.vue 落地页用）。
+/// 生成短期分享令牌（默认 1 小时，60 秒 … 24 小时）并落库（`gb_play_share`）：
+/// 重启不丢，多实例共认。落地页（`/#/share?token=`）凭它调用
+/// [`play_share_info`] / [`play_share_start`] / [`play_share_stop`]。
 ///
-/// **公开端点**（`api_public`）：仅凭 token 校验身份，无需 JWT。
+/// **公开端点**（`api_public`）：创建不要求登录（B53 的决定）。
 #[utoipa::path(
     get,
     path = "/api/play/share",
@@ -1056,13 +1084,14 @@ fn share_tokens_store() -> &'static Mutex<Vec<ShareToken>> {
     operation_id = "play_share_create",
     params(ShareCreateQuery),
     responses(
-        (status = 200, description = "分享 token 已生成",
+        (status = 200, description = "分享令牌已生成",
          body = ApiResult<serde_json::Value>,
-         example = json!({"code":0,"msg":"成功","data":{"token":"share_xxx_yyyy","deviceId":"dev","channelId":"ch","expiresAt":1700000000,"ttl":3600}})),
+         example = json!({"code":0,"msg":"成功","data":{"token":"share_0123456789abcdef0123456789abcdef","deviceId":"34020000001320000001","channelId":"34020000001310000001","expiresAt":1700000000,"ttl":3600}})),
     ),
 )]
 pub async fn play_share_create(
-    axum::extract::Query(q): axum::extract::Query<ShareCreateQuery>,
+    State(state): State<AppState>,
+    Query(q): Query<ShareCreateQuery>,
 ) -> Json<ApiResult<serde_json::Value>> {
     let device_id = q.device_id.unwrap_or_default();
     let channel_id = q.channel_id.unwrap_or_default();
@@ -1070,26 +1099,27 @@ pub async fn play_share_create(
         return Json(ApiResult::error("deviceId and channelId required"));
     }
     let ttl = q.ttl.unwrap_or(3600).clamp(60, 86400); // 1 min - 24 h
-
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+    let now = unix_now();
     let expires_at = now + ttl;
+    let token = new_share_token();
 
-    let token = format!("share_{:x}_{:08x}", expires_at, rand::random::<u32>());
-
-    let entry = ShareToken {
-        token: token.clone(),
-        device_id: device_id.clone(),
-        channel_id: channel_id.clone(),
+    // 落库失败就不发令牌：一张只在某个进程里有效的令牌，不如明确告诉调用方没生成
+    if let Err(error) = crate::db::share_token::insert(
+        &state.pool,
+        &token,
+        &device_id,
+        &channel_id,
         expires_at,
-    };
-
-    if let Ok(mut tokens) = share_tokens_store().lock() {
-        // GC expired tokens
-        tokens.retain(|t| t.expires_at > now);
-        tokens.push(entry);
+        now,
+    )
+    .await
+    {
+        tracing::error!("分享令牌写入失败 {device_id}/{channel_id}: {}", error);
+        return Json(ApiResult::error("分享令牌写入失败"));
+    }
+    // 过期的行每次生成时顺手清掉（表很小，不值得单开一个后台任务）
+    if let Err(error) = crate::db::share_token::delete_expired(&state.pool, now).await {
+        tracing::warn!("清理过期分享令牌失败: {}", error);
     }
 
     Json(ApiResult::success(serde_json::json!({
@@ -1103,112 +1133,305 @@ pub async fn play_share_create(
 
 /// GET /api/play/share/info?token=...
 ///
-/// 校验 token，返回 deviceId/channelId/expiresAt。**公开端点**（`api_public`）。
+/// 校验令牌，返回它指向的设备 / 通道与过期时刻（库里查得到名称时一并带上）。
+/// **公开端点**（`api_public`）；令牌无效或已过期回业务错误。
 #[utoipa::path(
     get,
     path = "/api/play/share/info",
     tag = "live",
     operation_id = "play_share_info",
     params(
-        ("token" = Option<String>, Query, description = "分享 token（`/api/play/share` 生成）"),
+        ("token" = Option<String>, Query, description = "分享令牌（`/api/play/share` 生成）"),
     ),
     responses(
-        (status = 200, description = "token 有效，返回目标通道信息",
+        (status = 200, description = "令牌有效，返回目标通道",
          body = ApiResult<serde_json::Value>,
-         example = json!({"code":0,"msg":"成功","data":{"deviceId":"dev","channelId":"ch","expiresAt":1700000000}})),
-        (status = 400, description = "token 缺失"),
+         example = json!({"code":0,"msg":"成功","data":{"deviceId":"34020000001320000001","channelId":"34020000001310000001","expiresAt":1700000000,"channelName":"东门","deviceName":"NVR-1"}})),
+        (status = 400, description = "缺少 token"),
         (status = 401, description = "token 无效或已过期"),
     ),
 )]
 pub async fn play_share_info(
-    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+    State(state): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
 ) -> Json<ApiResult<serde_json::Value>> {
-    let token = match q.get("token") {
-        Some(t) => t.clone(),
-        None => return Json(ApiResult::error("token required")),
+    let row = match redeem_share_token(&state, q.get("token").map(String::as_str)).await {
+        Ok(row) => row,
+        Err(response) => return response,
     };
-
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-
-    if let Ok(mut tokens) = share_tokens_store().lock() {
-        tokens.retain(|t| t.expires_at > now);
-        if let Some(t) = tokens.iter().find(|t| t.token == token) {
-            return Json(ApiResult::success(serde_json::json!({
-                "deviceId": t.device_id,
-                "channelId": t.channel_id,
-                "expiresAt": t.expires_at,
-            })));
-        }
-    }
-
-    Json(ApiResult::error("Invalid or expired token"))
+    let channel = db_device::get_channel_by_device_and_channel_id(
+        &state.pool,
+        &row.device_id,
+        &row.channel_id,
+    )
+    .await
+    .ok()
+    .flatten();
+    let device = db_device::get_device_by_device_id(&state.pool, &row.device_id)
+        .await
+        .ok()
+        .flatten();
+    Json(ApiResult::success(serde_json::json!({
+        "deviceId": row.device_id,
+        "channelId": row.channel_id,
+        "expiresAt": row.expires_at,
+        "channelName": channel.and_then(|c| c.name),
+        "deviceName": device.and_then(|d| d.name),
+    })))
 }
 
 /// GET /api/play/share/start?token=...
 ///
-/// 凭 share token 启动播放（无 JWT 鉴权）。**公开端点**（`api_public`）。
+/// 凭分享令牌拉起实时点播（不需要登录）。返回与 [`play_start`] 完全相同的播放地址。
+///
+/// 此前这个接口只回一段写死的 JSON（`ssrc` 固定是 `0100000001`），既不发 INVITE
+/// 也没有播放地址 —— 接口在，功能是零。
 #[utoipa::path(
     get,
     path = "/api/play/share/start",
     tag = "live",
     operation_id = "play_share_start",
     params(
-        ("token" = Option<String>, Query, description = "分享 token"),
+        ("token" = Option<String>, Query, description = "分享令牌"),
     ),
     responses(
-        (status = 200, description = "播放会话已建立",
+        (status = 200, description = "播放已建立，返回与 `/api/play/start` 相同的地址",
          body = ApiResult<serde_json::Value>,
-         example = json!({"code":0,"msg":"成功","data":{"deviceId":"dev","channelId":"ch","app":"rtp","stream":"dev_ch","ssrc":"0100000001"}})),
+         example = json!({"code":0,"msg":"成功","data":{"app":"rtp","stream":"34020000001320000001_34020000001310000001","playUrl":"rtsp://1.2.3.4:554/rtp/34020000001320000001_34020000001310000001","flvUrl":"http://1.2.3.4:8080/rtp/34020000001320000001_34020000001310000001/34020000001320000001_34020000001310000001.live.flv"}})),
+        (status = 400, description = "缺少 token"),
         (status = 401, description = "token 无效或已过期"),
     ),
 )]
 pub async fn play_share_start(
     State(state): State<AppState>,
-    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+    Query(q): Query<HashMap<String, String>>,
 ) -> Json<ApiResult<serde_json::Value>> {
-    let token = match q.get("token") {
-        Some(t) => t.clone(),
-        None => return Json(ApiResult::error("token required")),
+    let row = match redeem_share_token(&state, q.get("token").map(String::as_str)).await {
+        Ok(row) => row,
+        Err(response) => return response,
     };
+    tracing::info!(
+        "Share play: device={}, channel={}",
+        row.device_id,
+        row.channel_id
+    );
+    play_start(State(state), Path((row.device_id, row.channel_id))).await
+}
 
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+/// GET /api/play/share/stop?token=...
+///
+/// 凭分享令牌停止由 [`play_share_start`] 拉起的点播（关收流端口 + SIP BYE），
+/// 返回与 [`play_stop`] 相同。**公开端点**（`api_public`）。
+#[utoipa::path(
+    get,
+    path = "/api/play/share/stop",
+    tag = "live",
+    operation_id = "play_share_stop",
+    params(
+        ("token" = Option<String>, Query, description = "分享令牌"),
+    ),
+    responses(
+        (status = 200, description = "已停止",
+         body = ApiResult<serde_json::Value>,
+         example = json!({"code":0,"msg":"成功","data":{"callId":"abc-123","mediaCleanup":{"rtp":"accepted","streams":"accepted"}}})),
+        (status = 400, description = "缺少 token"),
+        (status = 401, description = "token 无效或已过期"),
+    ),
+)]
+pub async fn play_share_stop(
+    State(state): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Json<ApiResult<serde_json::Value>> {
+    let row = match redeem_share_token(&state, q.get("token").map(String::as_str)).await {
+        Ok(row) => row,
+        Err(response) => return response,
+    };
+    play_stop(State(state), Path((row.device_id, row.channel_id))).await
+}
 
-    let (device_id, channel_id) = {
-        match share_tokens_store().lock() {
-            Ok(mut tokens) => {
-                tokens.retain(|t| t.expires_at > now);
-                match tokens.iter().find(|t| t.token == token) {
-                    Some(t) => (t.device_id.clone(), t.channel_id.clone()),
-                    None => return Json(ApiResult::error("Invalid or expired token")),
-                }
-            }
-            Err(_) => return Json(ApiResult::error("Token store unavailable")),
+#[cfg(test)]
+mod share_token_tests {
+    use super::*;
+
+    const DEV: &str = "34020000001320000001";
+    const CH: &str = "34020000001310000001";
+
+    async fn state() -> AppState {
+        let state = crate::test_support::app_state().await;
+        crate::db::share_token::ensure_table(&state.pool)
+            .await
+            .unwrap();
+        if let crate::db::Pool::Sqlite(pool) = &state.pool {
+            sqlx::query("DELETE FROM gb_play_share")
+                .execute(pool)
+                .await
+                .unwrap();
+            // 通道有名字时 info 把名字带出来，落地页才有可读的标题
+            sqlx::query(
+                "INSERT INTO gb_device_channel (device_id, gb_device_id, name, create_time, update_time, data_type, data_device_id) \
+                 VALUES (?, ?, '东门', '2026', '2026', 0, 0)",
+            )
+            .bind(DEV)
+            .bind(CH)
+            .execute(pool)
+            .await
+            .unwrap();
         }
-    };
+        state
+    }
 
-    // 复用 play_start 逻辑（提取 URL）
-    let device = match db_device::get_device_by_device_id(&state.pool, &device_id).await {
-        Ok(Some(d)) => d,
-        _ => return Json(ApiResult::error("Device not found")),
-    };
+    async fn create(state: &AppState, ttl: Option<i64>) -> (String, serde_json::Value) {
+        let response = play_share_create(
+            State(state.clone()),
+            Query(ShareCreateQuery {
+                device_id: Some(DEV.into()),
+                channel_id: Some(CH.into()),
+                ttl,
+            }),
+        )
+        .await
+        .0;
+        assert_eq!(response.code, 0, "{}", response.msg);
+        let data = response.data.unwrap();
+        (data["token"].as_str().unwrap().to_string(), data)
+    }
 
-    let stream_id = format!("{}_{}", device_id, channel_id);
-    let _ = device;
-    let _ = stream_id;
+    async fn info(state: &AppState, token: Option<&str>) -> ApiResult<serde_json::Value> {
+        let query = HashMap::from([("token".to_string(), token.unwrap_or_default().to_string())]);
+        play_share_info(State(state.clone()), Query(query)).await.0
+    }
 
-    Json(ApiResult::success(serde_json::json!({
-        "deviceId": device_id,
-        "channelId": channel_id,
-        "app": "rtp",
-        "stream": format!("{}_{}", device_id, channel_id),
-        "ssrc": "0100000001",
-    })))
+    /// **回归**：令牌此前只存在进程内存里。现在落在表里，`info` 凭令牌取回
+    /// 设备、通道与名称。
+    #[tokio::test]
+    async fn a_created_token_is_stored_and_resolves_to_its_channel() {
+        let state = state().await;
+        let before = unix_now();
+        let (token, data) = create(&state, Some(600)).await;
+        assert!(token.starts_with("share_"), "{token}");
+        assert_eq!(token.len(), "share_".len() + 32, "128 位随机数的十六进制");
+        assert_eq!(data["deviceId"], DEV);
+        assert_eq!(data["channelId"], CH);
+        assert_eq!(data["ttl"], 600);
+        let expires_at = data["expiresAt"].as_i64().unwrap();
+        assert!((before + 600..=unix_now() + 600).contains(&expires_at));
+
+        let stored = crate::db::share_token::find_valid(&state.pool, &token, unix_now())
+            .await
+            .unwrap()
+            .expect("令牌已落库");
+        assert_eq!(
+            (stored.device_id.as_str(), stored.channel_id.as_str()),
+            (DEV, CH)
+        );
+
+        let info = info(&state, Some(&token)).await;
+        assert_eq!(info.code, 0);
+        let info = info.data.unwrap();
+        assert_eq!(info["deviceId"], DEV);
+        assert_eq!(info["channelId"], CH);
+        assert_eq!(info["channelName"], "东门");
+        assert_eq!(info["expiresAt"], expires_at);
+    }
+
+    /// 两次生成的令牌不同；有效期夹在 60 秒 … 24 小时。
+    #[tokio::test]
+    async fn tokens_are_unique_and_the_ttl_is_clamped() {
+        let state = state().await;
+        let (first, short) = create(&state, Some(1)).await;
+        let (second, long) = create(&state, Some(i64::MAX)).await;
+        let (_, default) = create(&state, None).await;
+        assert_ne!(first, second);
+        assert_eq!(
+            (
+                short["ttl"].as_i64(),
+                long["ttl"].as_i64(),
+                default["ttl"].as_i64()
+            ),
+            (Some(60), Some(86400), Some(3600))
+        );
+    }
+
+    /// 无效、过期、缺失的令牌一律回业务错误，不泄露它指向谁。
+    #[tokio::test]
+    async fn invalid_or_expired_tokens_are_refused() {
+        let state = state().await;
+        for bad in ["", "  ", "share_nope"] {
+            let info = info(&state, Some(bad)).await;
+            assert_ne!(info.code, 0, "{bad:?}");
+            assert!(info.data.is_none());
+        }
+        let missing = info(&state, None).await;
+        assert_ne!(missing.code, 0);
+
+        let stale = "share_stale";
+        crate::db::share_token::insert(&state.pool, stale, DEV, CH, unix_now() - 1, 0)
+            .await
+            .unwrap();
+        assert_ne!(info(&state, Some(stale)).await.code, 0);
+        // 下一次生成时把过期的行清掉
+        create(&state, Some(60)).await;
+        let remaining = crate::db::share_token::find_valid(&state.pool, stale, 0)
+            .await
+            .unwrap();
+        assert!(remaining.is_none(), "过期行已被清理");
+    }
+
+    /// `share/start` 与 `share/stop` 只是把令牌换成设备 / 通道后转给 `play_start` /
+    /// `play_stop`。这里没有 SIP 服务，于是拿到的是那两个接口自己的错误；
+    /// 真正起流与停止由端到端用例（真实后端 + SIP Mock + 真实 ZLM）验证。
+    #[tokio::test]
+    async fn start_and_stop_delegate_to_the_play_handlers() {
+        let mut state = state().await;
+        state.sip_server = None;
+        let (token, _) = create(&state, Some(60)).await;
+        let query = HashMap::from([("token".to_string(), token.clone())]);
+
+        let started = play_share_start(State(state.clone()), Query(query.clone()))
+            .await
+            .0;
+        assert_ne!(started.code, 0, "没有 SIP 服务时起不了流");
+        assert!(started.data.is_none(), "不再是那段写死的 JSON");
+        let stopped = play_share_stop(State(state.clone()), Query(query.clone()))
+            .await
+            .0;
+        assert_ne!(stopped.code, 0);
+
+        let mut bogus = HashMap::new();
+        bogus.insert("token".to_string(), "share_nope".to_string());
+        let refused = play_share_start(State(state.clone()), Query(bogus.clone()))
+            .await
+            .0;
+        assert_eq!(refused.msg, "Invalid or expired token");
+        assert_eq!(
+            play_share_stop(State(state), Query(bogus)).await.0.msg,
+            "Invalid or expired token"
+        );
+    }
+
+    /// 创建缺参数时不落库。
+    #[tokio::test]
+    async fn creating_without_a_channel_is_refused() {
+        let state = state().await;
+        let response = play_share_create(
+            State(state.clone()),
+            Query(ShareCreateQuery {
+                device_id: Some(DEV.into()),
+                channel_id: None,
+                ttl: None,
+            }),
+        )
+        .await
+        .0;
+        assert_ne!(response.code, 0);
+        assert_eq!(
+            crate::db::share_token::delete_expired(&state.pool, i64::MAX)
+                .await
+                .unwrap(),
+            0,
+            "表里没有行"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1647,109 +1870,6 @@ mod live_audio_tests {
         ]))
         .unwrap();
         assert_eq!(super::media_audio_from_tracks(&video_only), Some(false));
-    }
-}
-
-#[cfg(test)]
-mod share_token_tests {
-    use super::*;
-
-    /// C6: 生成的 token 应当满足最小长度并且具备 device/channel 信息
-    #[test]
-    fn test_share_token_format() {
-        let token = format!("share_{:x}_{:08x}", 1234567890_i64, 0xDEADBEEF_u32);
-        assert!(token.starts_with("share_"));
-        let parts: Vec<&str> = token.split('_').collect();
-        assert_eq!(parts.len(), 3);
-        assert_eq!(parts[0], "share");
-        // 后两段是 hex
-        assert!(u64::from_str_radix(parts[1], 16).is_ok());
-        assert!(u32::from_str_radix(parts[2], 16).is_ok());
-    }
-
-    /// C6: TTL 必须 clamp 在 [60, 86400]
-    #[test]
-    fn test_share_ttl_clamp() {
-        let clamp = |v: i64| v.clamp(60, 86400);
-        assert_eq!(clamp(0), 60);
-        assert_eq!(clamp(3600), 3600);
-        assert_eq!(clamp(100_000_000), 86400);
-    }
-
-    /// C6: ShareToken 结构体可以序列化/反序列化
-    #[test]
-    fn test_share_token_serde_roundtrip() {
-        let t = ShareToken {
-            token: "share_abc_def".to_string(),
-            device_id: "34020000001320000001".to_string(),
-            channel_id: "34020000001320000010".to_string(),
-            expires_at: 1234567890,
-        };
-        let s = serde_json::to_string(&t).unwrap();
-        let back: ShareToken = serde_json::from_str(&s).unwrap();
-        assert_eq!(back.token, t.token);
-        assert_eq!(back.device_id, t.device_id);
-        assert_eq!(back.channel_id, t.channel_id);
-        assert_eq!(back.expires_at, t.expires_at);
-    }
-
-    /// C6: token store 初始化是空的
-    #[test]
-    fn test_share_store_lookup_and_expiry() {
-        // 原断言是 `lock.len() >= 0` —— usize 恒 ≥ 0，**断言恒真**，实为空测试。
-        // 现改为校验真实语义：未过期可查到、过期被 GC、伪造 token 不命中。
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        let live = format!("test-live-{}", std::process::id());
-        let expired = format!("test-expired-{}", std::process::id());
-
-        {
-            let mut tokens = share_tokens_store().lock().unwrap();
-            tokens.push(ShareToken {
-                token: live.clone(),
-                device_id: "d".into(),
-                channel_id: "c".into(),
-                expires_at: now + 3600,
-            });
-            tokens.push(ShareToken {
-                token: expired.clone(),
-                device_id: "d".into(),
-                channel_id: "c".into(),
-                expires_at: now - 1,
-            });
-        }
-        {
-            let mut tokens = share_tokens_store().lock().unwrap();
-            tokens.retain(|t| t.expires_at > now);
-            assert!(
-                tokens.iter().any(|t| t.token == live),
-                "未过期 token 应可查到"
-            );
-            assert!(
-                !tokens.iter().any(|t| t.token == expired),
-                "过期 token 应被 GC"
-            );
-            assert!(
-                !tokens.iter().any(|t| t.token == "definitely-not-a-token"),
-                "伪造 token 不应命中"
-            );
-            // 清理本测试写入的数据，避免影响并行测试
-            tokens.retain(|t| t.token != live && t.token != expired);
-        }
-    }
-
-    /// C6: formatExpireTime 风格测试 — 验证 expires_at 与 now 的差值计算
-    #[test]
-    fn test_share_token_expires_at_future() {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
-        let expires = now + 3600;
-        assert!(expires > now);
-        assert_eq!(expires - now, 3600);
     }
 }
 
