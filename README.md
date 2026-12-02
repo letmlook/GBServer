@@ -13,13 +13,21 @@ Rust 全异步后端（Axum + SQLx + Tokio），前端 Vue 3 + Element Plus + Vi
 
 ---
 
-## 📌 当前状态（2026-09-19）
+## 📌 当前状态（2026-12-02）
 
-- **可正常开发与提交**：代码冻结已于 2026-09-19 解除；未完成事项集中在 [`docs/OPEN_ISSUES.md`](docs/OPEN_ISSUES.md)。
-- **第一台真实国标设备已接入并核验主链路**（EasyGBD，TCP）：401 摘要注册与续期、Keepalive、
-  目录同步、注册后自动 DeviceInfo 落库、实时点播 + FLV 实拉成功（H264 1080×1920 + G.711A）。
-- **规模基线**：87,662 行 Rust（141 个文件）· 31 个 handler 模块 · **429 条唯一 `/api/...` 路由**
-  · `cargo test --no-fail-fast` **746 通过 / 0 失败 / 3 忽略** · 前端 18 个业务视图。
+- **可正常开发与提交**。2.0 的收尾工作按阶段推进：阶段一至五已完成并推送，阶段六已提交在
+  `v2.0` 分支上（未推送）；剩下的工作按阶段列在 [`docs/OPEN_ISSUES.md`](docs/OPEN_ISSUES.md)
+  顶部：JT1078 按标准补齐、
+  平台能力（录像保留策略、内置 TLS、手工端口落库）、有接口没界面的功能、国标与 JT808 的新增
+  标准命令、多节点归属。真机验收与 x99 部署仍待进行。
+- **真实国标设备**：2026-09-19 接入过第一台（EasyGBD，TCP），核验了主链路：401 摘要注册与
+  续期、Keepalive、目录同步、注册后自动 DeviceInfo 落库、实时点播 + FLV 实拉成功
+  （H264 1080×1920 + G.711A）。此后每一轮改动都只经 SIP 模拟器与真实 ZLMediaKit 验证，
+  哪些对设备可见、哪些待真机验收见台账里的 D1 与各条目的标注。
+- **规模基线**：`src` 136,424 行 Rust（182 个文件，另 `tests` 5,481 行 / 34 个文件）·
+  35 个 handler 模块 · **435 条带 OpenAPI 注解的 `/api/...` 路径** ·
+  `cargo test --no-fail-fast --locked` **1367 通过 / 0 失败 / 37 忽略**（忽略的是单独跑的
+  真实库用例）· 前端 20 个业务视图 · 29 个 Playwright spec。
 - **已实现什么 / 为什么这么设计** → [`docs/STATUS.md`](docs/STATUS.md)；**还没做什么** → [`docs/OPEN_ISSUES.md`](docs/OPEN_ISSUES.md)。
 
 ---
@@ -29,18 +37,18 @@ Rust 全异步后端（Axum + SQLx + Tokio），前端 Vue 3 + Element Plus + Vi
 | 领域 | 能力 |
 |------|------|
 | **国标信令** | SIP 注册（401 摘要鉴权）、心跳、目录订阅、INVITE/BYE/INFO、SDP 协商、SSRC 分配、NAT 地址改写、PTZ |
-| **实时流** | ZLMediaKit 集成（Hook、节点健康检查、多节点最少负载选择）、点播/停止/抓图/分享、WebRTC |
-| **录像回放** | 历史回放与暂停/续播/拖动/倍速、云端录像（计划 → 录制 → 落库 → 播放 → 删除）、录像下载 |
+| **实时流** | ZLMediaKit 集成（Hook、节点健康检查、多节点最少负载选择）、点播/停止/抓图、免登录分享链接（落地页 `/#/share`）、WebRTC |
+| **录像回放** | 历史回放与暂停/续播/拖动/倍速、云端录像（计划 → 录制 → 落库 → 播放 → 删除）、录像计划的定时截图、录像下载 |
 | **推流 / 拉流** | GB28181 推流、拉流代理（FFmpeg）启停、`ffmpeg_cmd` 生成 |
 | **级联平台** | 上级平台 SIP REGISTER 保活、目录/通道同步、级联推流、上级点播本级 |
-| **语音** | 对讲（音频上行已端到端验证）、语音广播 |
+| **语音** | 对讲（「通道播放」对话框里，音频上行已端到端验证）、语音广播 |
 | **JT1078** | 车辆终端 UDP 服务、帧解析、会话状态、序列号重传检测 + 可选 Webhook（**本项目独有扩展**） |
 | **设备管理** | 设备/通道 CRUD 与统计、DeviceInfo/DeviceStatus、配置查询与更新（等设备应答）、区域与业务分组、报警、移动位置 |
 | **鉴权** | JWT（`access-token` / `Authorization: Bearer`）+ API Key（`X-API-Key` / `apiKey`）；管理类端点统一走 `authz::require_admin`；审计日志异步落库 |
 | **可观测** | Prometheus `/metrics`、`/api/health` + `/api/ready`、tracing 结构化日志、系统信息面板 |
 
-> 尚未实现的端点（中亿视图 SY 定制 10 条、`/api/test/*` 诊断端点、`/api/v1/*` 外部集成协议）
-> 已在 [`docs/OPEN_ISSUES.md`](docs/OPEN_ISSUES.md) §A 登记。
+> 范围外、尚未实现的只剩 `/api/v1/*` 外部集成协议（另一套签名鉴权，代码里并不存在，
+> 缺对接方契约），见 [`docs/OPEN_ISSUES.md`](docs/OPEN_ISSUES.md) §A 的 A3。
 
 ---
 

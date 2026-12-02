@@ -6,6 +6,91 @@
 
 此节仅记录本轮实际证据；下方 2026-09-19 的规模和真机数据是历史快照。
 
+2026-12-02：阶段六——把半成品功能做完整（提交 `57940c1`、`02e6329`、`5b33247`、`0eb860a`、`348a4cf`，另加门禁里修掉的两处
+`dbd73da`（B68）与 `0c247af`（B69）；**未推送**）。
+盘点时对照代码、接口与界面列出了全部缺口，分成六个阶段；这是第一个，只收「功能写了一半、
+界面上用不了」的五项。其余阶段（JT1078 按标准补齐、平台能力、界面缺口、新增标准命令、
+多节点归属）见台账顶部。
+
+* **录像计划的定时截图（B63）**：`gb_record_plan.snap` 此前只存库，没有任何代码读它。调度器
+  在每轮 tick 末尾给开了截图的录像取一帧（`getSnap`，流就是正在录的那一路），按
+  `{snapshot_dir}/timed/{设备}_{通道}/{YYYYMMDD}/{HHMMSS}.jpg` 归档；第一帧在录像
+  起来后的下一轮，之后每 `server.timed_snapshot_interval_secs`（默认 300，夹在 10 秒 … 1 天），
+  抓取失败一分钟后再试、不影响录像。两个新接口：按天列出、按时刻读回（`?token=` 鉴权，
+  时刻戳必须是 14 位数字）；回放页加「定时截图」卡片（检索时一并刷新，日期可改，点开预览）。
+  `server.timed_snapshot_retention_days`（默认 30）随日志保留清理任务整目录删过期日期。
+* **标准预置位查询（B64）**：`/api/front-end/preset/query` 此前发厂商私有的
+  `<PTZCmd Query="PresetList"/>`、不解析应答、`data` 恒为空。现在发 `PresetQuery`
+  （`DeviceID` 填被查询的通道），登记等待项后等设备应答（默认 5 秒，`timeoutSecs` 夹在
+  1 … 15），解析 `PresetsInfo`；响应路由对 `PresetQuery` 额外核对**应答里的 `DeviceID` 是
+  被查询的通道**（同设备两个通道先后查询时不串）。`code` 与 `data` 的形状不变，新增
+  `sipSent` 与 `deviceResult.status`。**对设备可见的协议修正**，只经模拟器验证。
+* **报警订阅与续订循环（B65）**：`/api/device/query/subscribe/alarm` 下发成功后把周期写进
+  `gb_device.subscribe_cycle_for_alarm`（三个 init SQL 里早就有这一列，没人读）；`expires=0`
+  退订；负数此前经 `as u32` 回绕成几十亿秒，现在拒绝。续订循环补上报警这一类，并修掉三处
+  本来就有的毛病：续订成功后把到期时间推后一个周期（此前不推，会话停在「快到期」、每 30 秒
+  重发）；`Expires` 用配置的周期（此前用剩余秒数）；周期只剩三分之一就续、至少提前 30 秒（此前只剩
+  30 秒才续）；
+  进程重启后 30 秒内按库里的周期**立刻**重新订阅（此前只登记、要等「该续订」才发第一条，
+  3600 秒的周期就是重启后近一小时没有订阅）。目录与移动位置订阅走同一个循环，一并受益。
+* **对讲面板（B66）**：`TalkPanel` 挂进「通道播放」对话框的云台面板；对话框 `destroy-on-close`，
+  关闭即结束对讲。
+* **分享（B67）**：令牌落库 `gb_play_share`（启动时建表，Unix 秒存时间，128 位随机数）；
+  `share/start` 凭令牌转给 `play_start`（返回同一套播放地址），新增 `share/stop` 转给
+  `play_stop`；`share/info` 带上设备与通道名称。前端新增 `/#/share` 落地页（免登录、不进
+  后台布局，离开时凭令牌停流；同一标签页换 token 会重新校验）与对话框里的「生成链接」。
+* **门禁里修掉的两处（B68 / B69）**：目录同步收齐后写库时，`CatalogSyncManager::handle_packet`
+  拿着会话表（DashMap）的写锁去 `await` 数据库——DashMap 的锁是阻塞的，写库那几毫秒里同一
+  分片上的读写（同一设备的第二个目录应答、9 秒后的超时收尾、同步状态查询）会把工作线程整个
+  卡住。改成克隆快照、先放锁再写库，写库失败只给同一轮（同 SN）的会话标失败；回归用例占住
+  唯一的数据库连接让写库等在取连接上、同时从另一个任务读会话，修前 2 秒超时失败、修后立刻
+  读到，变异 3 处全红。`verify_inbound_cancel_runtime.py` 看到端口释放后立刻断言 BYE 的 200 OK，
+  而平台先关端口再回 200，负载高时会抢跑；改成等 200。
+
+证据（均为 **SIP 模拟器 + 真实 ZLMediaKit / 真实 PostgreSQL 16 / MySQL 8 / Redis，不是真机验收**）：
+
+* 变异验证 **52 处全部变红**：定时截图 24、预置位 8、报警订阅 9、分享 8、目录会话锁修复 3。其中 2 处第一次
+  因锚点不唯一被跳过、1 处变异后编不过，都换了锚点或写法补跑才红；定时截图的那 1 处是收尾核对
+  日志时才发现没补跑，此前口头报的「49 / 49」少算了它。
+* 真实 ZLM 运行时：新增 `verify_alarm_subscription_runtime.py`（隔离后端 + 模拟器，四步：
+  订阅 60 秒 → 75 秒内收到续订且 `Expires: 60` → `kill -9` 重启、设备重新上线后一分钟内
+  重新订阅 → `expires=0` 退订后 70 秒内再无 SUBSCRIBE）；既有回归脚本
+  7 个全过（`verify_playback_restart_runtime.py`、`verify_media_loss_runtime.py`、
+  `verify_inbound_cancel_runtime.py`、`smoke_local_tcp.py` 的 UDP / TCP-ACTIVE / TCP-PASSIVE 媒体断流
+  与 HTTP 取消）与 `verify_cleanup_retry_runtime.py`；`inbound_cancel` 修了竞态（B69）后在最终二进制上
+  连跑 3 次都过；报警订阅脚本在最终二进制上再跑一遍，四步仍全过。
+* Rust 全量 `cargo test --no-fail-fast --locked`：31 个 target，**1367 通过 / 0 失败 / 37 忽略**（忽略的是 `#[ignore]` 的真实库用例，单独跑；在本轮
+  门禁的提交上重跑，含目录会话锁修复新增的 2 条）。
+  真实库专项 **11 个 target 25 条全过**（`postgres_jt1078` / `postgres_device_lookup` / `postgres_platform_channel` /
+  `postgres_dialect_judgment`、`mysql_jt1078` / `mysql_catalog_channel` / `mysql_platform_channel` /
+  `mysql_dialect_judgment`、`playback_recovery_store`，以及本轮新增的 `share_token_store` 与
+  `alarm_subscription_store`——各在 PostgreSQL 与 MySQL 上各跑一遍）；lib 里的 6 条也过（首次启动自动
+  建表 4 条：空库与中断后继续 × PostgreSQL / MySQL；序列同步 2 条）；真实 Redis 上的登录限流共享 1 条。
+* 隔离三方言 API 冒烟：SQLite / PostgreSQL / MySQL 各 **104 项通过 / 1 项预期失败 / 1 项跳过**（`alarm/handle`，库里没有
+  告警行），三方言的失败项一致——`proxy/start` 对必然失败的 RTSP 地址回 500（`DESCRIBE:401
+  Unauthorized`，与阶段五相同）。环境：临时 SQLite 库、一次性 PostgreSQL 库、一次性 MySQL 容器
+  （空库由后端首启建表）、临时 ZLM、Redis 15 号库；用户自己的实例没有被碰。
+* 全量 Playwright：**100 / 100**（96 + 本轮新增 4 条：`timedSnapshot.spec.ts`、`presetQuery.spec.ts`、`talk.spec.ts`、
+  `share.spec.ts`），最终一轮 4.6 分钟；`web/dist` 与提交一致（重新 `npm run build` 后产物分片名相同）
+* 挂死记录：第三轮门禁的全量 Playwright 在末尾红了 2 条（98 / 100）：后端在 12:12:36 整体停止响应 42 秒
+  ——日志停在目录同步的「Catalog sync complete」，之后模拟器的报警与心跳一个 200 OK 都没回，
+  HTTP 也不响应，直到被 rig 杀掉。同一个未改动的二进制此后 6 轮全量都是 100 / 100，没有复现，
+  线程栈没抓到；最终一轮的 Playwright 带了看门狗（后端活着却 4 秒不应答就 `sample`），没有触发。
+  修掉的写锁隐患见上，根因未确认，台账 B68
+* 门禁：clippy 相对已推送的 `512dc03`（322 条）**新增 0 条**，总数持平。本轮引入过 3 条（测试辅助函数多余的
+  `mut`、只给测试用的访问器在非测试构建里是死代码、`== false`），已并入各自的提交；`cargo fmt --all -- --check` exit 0；`web/npm run build`
+  （vue-tsc + vite）通过。
+
+**仍未验证 / 未覆盖**：B64、B65 改变了设备收到的报文（PresetQuery；重启后与周期只剩三分之一时
+的 SUBSCRIBE），只有模拟器证据，列入 D1；对讲的真实浏览器麦克风没有在自动化里验（这台机器的
+无头 Chromium `getUserMedia` 一直挂起，端到端用例用合成音频流顶替采集，之后的重采样、
+WebSocket 上行、后端转发到设备全部照常——模拟器收到了对讲音频 RTP）；分享令牌的创建仍是
+公开端点（B53 的决定），知道设备与通道编号的人都能生成链接；定时截图的间隔最短 10 秒但
+调度器一分钟一轮，实际粒度是一分钟；默认预算 5 秒的预置位查询没有单独用例（要等 5 秒），
+用 0 与 1 秒两档钉住了夹取；续订循环的三处修正只有运行时脚本作证（循环在 `SipServer::run`
+里，没有单元用例）；没有重跑 release 模式测试。B68 那次整体挂死的根因**没有确认**：修掉的
+写锁隐患是真的，但单靠它解释不了 8 个工作线程在一秒内全停，线程栈也没抓到（见台账 B68）。
+
 2026-12-01（晚）：阶段五——不需要硬件的剩余项（提交 `1d6c910`、`9bbad75`、`c84fab5`、`ba1a06b`、
 `5baf633`、`a7990f4`、`a44b9c5`、`b5a3a0d`，连同文档提交 `0aa5874`；已于 2026-12-02 按用户要求
 推送到 `origin`）。
@@ -555,6 +640,11 @@ Linux Compose 或 GB28181 真机验收。真实 ZLM + Mock 的媒体/录像浏�
 
 ## 2. 已实现能力矩阵
 
+> 这是 2026-09-19 的快照，只按时补记明显过时的格子；此后每一轮的变化见文首的带日期条目。
+> 2026-12-02 补记：API Key 已有管理界面（2026-10-20 起，`/#/apiKey`）；SY 定制端点
+> 2026-09-19 之后补齐为 23 条；对讲面板 2026-12-02 起挂在「通道播放」对话框里；分享
+> 2026-12-02 起有落地页 `/#/share`；录像计划的定时截图 2026-12-02 起生效。
+
 「真机」列 = 该模块**是否已被真实设备（EasyGBD `34020000001320128497`）实测覆盖**；
 `—` 表示尚未用真机验证（不等于不可用）。注意 `stub.rs` / `device_stub.rs` 承载的条目
 是**真实实现**（见 §3）。
@@ -562,7 +652,7 @@ Linux Compose 或 GB28181 真机验收。真实 ZLM + Mock 的媒体/录像浏�
 | 模块 | 状态 | 真机 | 说明 |
 |------|------|------|------|
 | 用户 / 认证 | ✅ 完整 | — | JWT（`access-token` / `Authorization: Bearer`）+ API Key（`X-API-Key` / `apiKey`），审计日志异步落库 |
-| API Key | ✅ 完整 | — | add / delete / enable / disable / remark / reset / list（前端***无管理界面***，见 [`STUB_COMPAT_PLAN.md`](STUB_COMPAT_PLAN.md) §4） |
+| API Key | ✅ 完整 | — | add / delete / enable / disable / remark / reset / list；管理界面 `/#/apiKey`（2026-10-20 起） |
 | 角色 | ✅ 完整 | — | all / add / delete |
 | 设备 CRUD / 接入 | ✅ 完整 | ✅ | 含统计、tree、status、channels；真机：401 摘要鉴权注册、DeviceInfo、Keepalive、目录同步、注销+重注册、传输模式切换 |
 | 设备控制 | ✅ 完整 | ⚠️ 部分 | PTZ / 预置位 / 布防 / 录像 / 重启 / 批量；含扫描、巡航、雨刷、光圈、聚焦、拉框缩放。真机仅测了传输模式切换（设备回 `Result=OK`，但***平台未解析 DeviceControl 应答***，见 B14） |
@@ -584,7 +674,7 @@ Linux Compose 或 GB28181 真机验收。真实 ZLM + Mock 的媒体/录像浏�
 | 移动位置 | ✅ 完整 | — | 订阅 + history 查询，打通两张位置表 |
 | WebRTC | ✅ 可用 | ⚠️ | 直播页与通道播放对话框均已接入；GB28181 流已由用户在当前部署环境验证可正常播放。不同设备及网络拓扑仍建议在交付验收时覆盖。 |
 | JT1078 车载终端 | ✅ 路由齐全 | — | 终端 / 通道 / 围栏（圆/多边形/矩形）/ 路线 / 位置 / 多媒体检索 / 录像下载；***GBServer 独有扩展***；真终端未测（D2） |
-| 中亿视图（SY） | ✅ 完整 | — | 已实现 13 条 `/api/sy/*`（list / list/ids / list-with-child / list-for-mobile / cont-with-child / box / circle / polygon / address / meeting/list / control/{play,stop,ptz}）；第三方对接所需的另 10 条未实现（A1） |
+| 中亿视图（SY） | ✅ 完整 | — | `/api/sy/*` 共 23 条（原 13 条 + 2026-09-19 之后按「复用已有实现、只加前缀别名」补齐的 10 条）；对接方的字段级契约仍未取得（A1） |
 | 系统 / 监控 | ✅ 完整 | — | `/api/system/info`、`/api/server/system/info`、`/metrics`（12 个指标族）、`/api/health`、`/api/ready` |
 
 ## 3. 关键设计决策

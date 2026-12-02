@@ -83,6 +83,7 @@ cargo test --locked \
   --test postgres_jt1078 --test postgres_device_lookup --test postgres_platform_channel \
   --test postgres_dialect_judgment --test mysql_catalog_channel --test mysql_platform_channel \
   --test mysql_jt1078 --test mysql_dialect_judgment --test playback_recovery_store \
+  --test share_token_store --test alarm_subscription_store \
   -- --ignored
 
 # 其余真实库用例在 lib 里（会自己建空库，角色要能建库）。名称过滤要放在 --ignored 之后：

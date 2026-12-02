@@ -319,6 +319,19 @@ require_registered_invite = false
 IP」在任一实例上失败到上限，其它实例也拒绝）；没配 Redis、或 Redis 不可达时回落为各实例
 独立计数，与单机部署一致。
 
+### 1.9.4 2026-12-02 之后对设备可见的两处变化
+
+升级到 `v2.0` 2026-12-02 之后的提交时，下面两处会改变平台发给设备的报文。都只经过 SIP
+模拟器验证，**真机上还没验**，现场升级后请先拿一台设备确认。
+
+| 变化 | 之前 | 现在 | 现场要看什么 |
+|---|---|---|---|
+| 预置位查询 | 发厂商私有的 `<PTZCmd Query="PresetList"/>`，应答从不解析，列表恒为空 | 发国标 `PresetQuery`，等设备应答（默认 5 秒，`timeoutSecs` 可调 1 … 15），返回 `[{presetId, presetName}]` | 点一次预置位列表：设备应答里有 `PresetsInfo` 的能看到列表；不应答的设备 5 秒后回空列表，`deviceResult.status` 是 `unconfirmed` |
+| 订阅（目录 / 移动位置 / 报警）的时机 | 到期前 30 秒才续订，续订的 `Expires` 只有剩余的二三十秒；重启后要等近一个周期才重新订阅；报警订阅只发一次、不落库 | 周期过了三分之二就续订（只剩三分之一；不足 90 秒的周期按剩 30 秒算），续订的 `Expires` 用配置的周期（最短 30 秒）；重启后设备一旦在线，30 秒内按库里记的周期重新订阅；报警订阅记在设备上，同样续订与重订 | 平台重启后设备应在半分钟内收到 SUBSCRIBE（`Event: Catalog` / `MobilePosition` / `Alarm`）；报警订阅用 `GET /api/device/query/subscribe/alarm?id=<设备>&expires=<秒>` 开启，`expires=0` 退订 |
+
+**新增的表与配置**：分享令牌落在 `gb_play_share`（启动时自动建表），录像计划的定时截图
+落在 `{snapshot_dir}/timed/`（间隔与保留期见 §3.1 的 `server.timed_snapshot_*`）。
+
 ### 1.10 内网代码镜像（Gitea）
 
 本仓库在内网 allstack 部署机（`192.168.3.87`）的 Gitea 上有一份**私有镜像**：
@@ -453,6 +466,9 @@ git ls-remote allstack 'refs/heads/*' 'refs/tags/*'
 | `zlm[].hook_url` | ✅ | 仓库默认 `http://host.docker.internal:18080/api/zlm/hook` | 必须是 **ZLM 能访问到的平台地址**（本机裸跑改成 `127.0.0.1`） |
 | `redis.url` | — | 仓库默认**已启用** `redis://127.0.0.1:6379` | 设置后启用 Redis StateStore；单实例可注释掉走 InMemory |
 | `server.static_dir` | — | `web/dist` | 前端产物目录 |
+| `server.snapshot_dir` | — | `./data/snapshots` | 通道缩略图目录；录像计划的定时截图落在它的 `timed/` 子目录（按「通道 / 日期 / 时刻」归档） |
+| `server.timed_snapshot_interval_secs` | — | 300 | 录像计划开了「定时截图」后的取帧间隔；调度器一分钟一轮，实际落在不早于该秒数的下一轮，配得比 10 秒还密按 10 秒算 |
+| `server.timed_snapshot_retention_days` | — | 30 | 定时截图保留天数（含今天），随日志保留清理任务按日期整目录删除；0 = 不清理 |
 
 ### 3.2 SIP / GB28181
 
