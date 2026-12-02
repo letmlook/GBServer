@@ -578,6 +578,7 @@ pub struct SubscribePositionQuery {
 #[derive(Debug, Deserialize, utoipa::IntoParams)]
 pub struct SubscribeAlarmQuery {
     /// 设备国标 ID
+    #[serde(alias = "deviceId")]
     pub id: Option<String>,
     /// 订阅有效期（秒；默认 3600）
     pub expires: Option<i32>,
@@ -1689,9 +1690,13 @@ pub async fn device_tree(
     }))))
 }
 
-/// GET /api/device/query/subscribe/alarm
+/// GET /api/device/query/subscribe/alarm?id=&expires=
 ///
-/// 通过 SIP SUBSCRIBE 订阅设备报警事件（仅当下发命令，不等待/不解析设备应答）。
+/// 通过 SIP SUBSCRIBE 订阅设备报警事件，并把订阅周期记在设备上
+/// （`gb_device.subscribe_cycle_for_alarm`）：续订循环到期会自动续订，进程重启后
+/// 也会重新订阅。`expires=0` 是退订（SUBSCRIBE `Expires: 0`），同时清掉周期。
+///
+/// 此前只发一次命令、不落库：到期或重启之后报警就再也收不到了。
 #[utoipa::path(
     get,
     path = "/api/device/query/subscribe/alarm",
@@ -1699,11 +1704,11 @@ pub async fn device_tree(
     operation_id = "device_query_subscribe_alarm",
     params(SubscribeAlarmQuery),
     responses(
-        (status = 200, description = "订阅已下发",
+        (status = 200, description = "订阅已下发并记下周期（`expires=0` 为退订）",
          body = ApiResult<serde_json::Value>,
          example = json!({"code":0,"msg":"成功","data":{
-             "deviceId":"34020000001320000001","expires":3600,
-             "message":"Alarm subscription sent"
+             "deviceId":"34020000001320000001","expires":3600,"subscribeCycleForAlarm":3600,
+             "persisted":true,"message":"Alarm subscription sent"
          }})),
         (status = 401, description = "未鉴权"),
     ),
@@ -1714,7 +1719,13 @@ pub async fn subscribe_alarm(
     Query(q): Query<crate::handlers::device_stub::SubscribeAlarmQuery>,
 ) -> Json<ApiResult<serde_json::Value>> {
     let device_id = q.id.clone().unwrap_or_default();
-    let expires = q.expires.unwrap_or(3600) as u32;
+    // 负数此前经 `as u32` 回绕成一个几十亿秒的 Expires
+    let expires = match q.expires.unwrap_or(3600) {
+        value if value < 0 => {
+            return Json(ApiResult::error("expires 不能为负数（0 表示退订）"));
+        }
+        value => value as u32,
+    };
     if device_id.is_empty() {
         return Json(ApiResult::error("device_id is required"));
     }
@@ -1726,11 +1737,185 @@ pub async fn subscribe_alarm(
     if let Err(e) = server.send_alarm_subscribe(&device_id, expires).await {
         return Json(ApiResult::error(format!("SIP error: {}", e)));
     }
+
+    // 周期落库（0 = 退订）。写失败时订阅本身已经生效，只是不会被续订、重启后也
+    // 不会重建 —— 如实告诉调用方，别把「只发了一次」说成「已订阅」。
+    let cycle = i32::try_from(expires).unwrap_or(i32::MAX);
+    let persisted =
+        match crate::db::device::update_device_alarm_subscription(&state.pool, &device_id, cycle)
+            .await
+        {
+            Ok(_) => true,
+            Err(e) => {
+                tracing::warn!("报警订阅已下发，但周期落库失败 {device_id}: {e}");
+                false
+            }
+        };
     Json(ApiResult::success(serde_json::json!({
         "deviceId": device_id,
         "expires": expires,
-        "message": "Alarm subscription sent"
+        "subscribeCycleForAlarm": cycle,
+        "persisted": persisted,
+        "message": if expires == 0 {
+            "Alarm subscription removed"
+        } else {
+            "Alarm subscription sent"
+        }
     })))
+}
+
+#[cfg(test)]
+mod alarm_subscription_tests {
+    use super::*;
+    use axum::extract::{Query, State};
+    use axum::Json;
+    use std::sync::Arc;
+    use tokio::net::UdpSocket;
+
+    const DEV: &str = "34020000001320000001";
+
+    /// 一台已注册的假设备 + 平台 SIP 服务端（socket 真的在监听，订阅真的发出去）。
+    async fn state_with_device() -> (AppState, Arc<UdpSocket>) {
+        let mut state = crate::test_support::app_state().await;
+        // 真实注册的设备在库里有在线的行；续订名单按 `gb_device.on_line` 过滤
+        let crate::db::Pool::Sqlite(pool) = &state.pool else {
+            panic!("expected SQLite")
+        };
+        sqlx::query("INSERT INTO gb_device (device_id, on_line) VALUES (?, 1)")
+            .bind(DEV)
+            .execute(pool)
+            .await
+            .unwrap();
+        let device = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let sip = Arc::new(crate::sip::SipServer::new(
+            crate::config::SipConfig::default(),
+            state.pool.clone(),
+            None,
+        ));
+        *sip.socket().write().await = Some(Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()));
+        sip.device_manager()
+            .register(DEV, device.local_addr().unwrap())
+            .await;
+        state.sip_server = Some(sip);
+        (state, device)
+    }
+
+    async fn call(
+        state: AppState,
+        id: &str,
+        expires: Option<i32>,
+    ) -> Json<ApiResult<serde_json::Value>> {
+        subscribe_alarm(
+            State(state),
+            Query(SubscribeAlarmQuery {
+                id: Some(id.to_string()),
+                expires,
+            }),
+        )
+        .await
+    }
+
+    /// 读到平台发出的 SUBSCRIBE，返回 `Event` 与 `Expires` 头。
+    async fn read_subscribe(device: &UdpSocket) -> (String, String) {
+        let mut buf = vec![0u8; 4096];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(5), device.recv_from(&mut buf))
+            .await
+            .expect("平台应在 5 秒内发出 SUBSCRIBE")
+            .unwrap();
+        let text = String::from_utf8_lossy(&buf[..n]).to_string();
+        let header = |name: &str| {
+            text.lines()
+                .find(|l| l.starts_with(&format!("{name}:")))
+                .map(|l| l[name.len() + 1..].trim().to_string())
+                .unwrap_or_default()
+        };
+        (header("Event"), header("Expires"))
+    }
+
+    fn data(json: &Json<ApiResult<serde_json::Value>>) -> &serde_json::Value {
+        json.0.data.as_ref().expect("成功响应应带 data")
+    }
+
+    async fn stored_cycle(state: &AppState) -> Vec<(String, i32)> {
+        crate::db::device::get_devices_for_alarm_renewal(&state.pool)
+            .await
+            .unwrap()
+    }
+
+    /// **回归**：订阅此前只发一次、不落库，到期或重启后就不会再续订。
+    /// 现在周期记在设备上，续订循环靠这份名单工作。
+    #[tokio::test]
+    async fn subscribing_stores_the_cycle_for_renewal() {
+        let (state, device) = state_with_device().await;
+        assert!(stored_cycle(&state).await.is_empty(), "订之前名单里没有它");
+
+        let json = call(state.clone(), DEV, Some(120)).await;
+        assert_eq!(json.0.code, 0);
+        assert_eq!(data(&json)["subscribeCycleForAlarm"], 120);
+        assert_eq!(data(&json)["persisted"], true);
+        assert_eq!(data(&json)["message"], "Alarm subscription sent");
+
+        let (event, expires) = read_subscribe(&device).await;
+        assert_eq!(event, "Alarm");
+        assert_eq!(expires, "120");
+        assert_eq!(stored_cycle(&state).await, vec![(DEV.to_string(), 120)]);
+    }
+
+    /// 缺省 3600 秒。
+    #[tokio::test]
+    async fn the_default_cycle_is_an_hour() {
+        let (state, device) = state_with_device().await;
+        let json = call(state.clone(), DEV, None).await;
+        assert_eq!(data(&json)["expires"], 3600);
+        assert_eq!(
+            read_subscribe(&device).await,
+            ("Alarm".to_string(), "3600".to_string())
+        );
+        assert_eq!(stored_cycle(&state).await, vec![(DEV.to_string(), 3600)]);
+    }
+
+    /// `expires=0` 是退订：发 `Expires: 0`，并把设备从续订名单里去掉。
+    #[tokio::test]
+    async fn zero_expires_unsubscribes() {
+        let (state, device) = state_with_device().await;
+        let _ = call(state.clone(), DEV, Some(120)).await;
+        let _ = read_subscribe(&device).await;
+        assert_eq!(stored_cycle(&state).await.len(), 1);
+
+        let json = call(state.clone(), DEV, Some(0)).await;
+        assert_eq!(json.0.code, 0);
+        assert_eq!(data(&json)["message"], "Alarm subscription removed");
+        assert_eq!(
+            read_subscribe(&device).await,
+            ("Alarm".to_string(), "0".to_string())
+        );
+        assert!(stored_cycle(&state).await.is_empty(), "退订后不再续订");
+    }
+
+    /// 负数此前经 `as u32` 回绕成一个几十亿秒的 Expires；现在直接拒绝。
+    #[tokio::test]
+    async fn a_negative_expires_is_rejected_without_sending() {
+        let (state, _device) = state_with_device().await;
+        let json = call(state.clone(), DEV, Some(-1)).await;
+        assert_ne!(json.0.code, 0);
+        assert!(stored_cycle(&state).await.is_empty());
+        // 没有发出任何 SUBSCRIBE
+        let mut buf = [0u8; 64];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), _device.recv_from(&mut buf))
+                .await
+                .is_err()
+        );
+    }
+
+    /// 设备没注册：SIP 发不出去，也不落库。
+    #[tokio::test]
+    async fn an_unknown_device_is_not_recorded() {
+        let (state, _device) = state_with_device().await;
+        let json = call(state.clone(), "34020000009999999999", Some(120)).await;
+        assert_ne!(json.0.code, 0);
+        assert!(stored_cycle(&state).await.is_empty());
+    }
 }
 
 #[cfg(test)]

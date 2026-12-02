@@ -24,17 +24,23 @@ pub struct SubscribeSession {
     pub call_id: String,
     /// 到期时间戳（秒）
     pub expires_at: i64,
-    /// 续期间隔（秒），默认 1/3 expires
+    /// 续期间隔（秒）：周期过去这么久就该续订
     pub renew_interval: u32,
+    /// 本轮订阅的周期（秒）。续订时用它做 Expires —— 而不是「还剩多少秒」。
+    pub cycle_secs: u32,
     /// 活跃标记
     pub active: bool,
 }
 
 impl SubscribeSession {
+    /// 周期只剩 1/3（至少提前 30 秒）就该续订：续订失败还有时间重试。
+    ///
+    /// 此前是「只剩 30 秒才续」：一次失败订阅就过期，而且 `renew_interval`
+    /// 这个字段算出来却没人用。
     pub fn needs_renew(&self) -> bool {
         let now = Utc::now().timestamp();
         let remaining = self.expires_at - now;
-        remaining <= 30 && remaining > 0 && self.active
+        remaining <= i64::from(self.renew_interval) && remaining > 0 && self.active
     }
 
     pub fn is_expired(&self) -> bool {
@@ -66,7 +72,7 @@ impl SubscriptionLifecycle {
     ) {
         let key = format!("{}_{}", device_id, sub_type.as_str());
         let renew_interval = (expires_secs / 3).max(30);
-        let expires_at = Utc::now().timestamp() + expires_secs as i64;
+        let expires_at = Utc::now().timestamp() + i64::from(expires_secs);
         self.sessions.insert(
             key,
             SubscribeSession {
@@ -75,6 +81,7 @@ impl SubscriptionLifecycle {
                 call_id: call_id.to_string(),
                 expires_at,
                 renew_interval,
+                cycle_secs: expires_secs,
                 active: true,
             },
         );
@@ -87,12 +94,13 @@ impl SubscriptionLifecycle {
         );
     }
 
-    /// 接收 NOTIFY 后更新订阅会话（续期）
+    /// 续订成功（或收到带新 Expires 的 NOTIFY）后把到期时间往后推一个周期。
     pub fn renew(&self, device_id: &str, sub_type: SubscriptionType, new_expires_secs: u32) {
         let key = format!("{}_{}", device_id, sub_type.as_str());
         if let Some(mut session) = self.sessions.get_mut(&key) {
-            session.expires_at = Utc::now().timestamp() + new_expires_secs as i64;
+            session.expires_at = Utc::now().timestamp() + i64::from(new_expires_secs);
             session.renew_interval = (new_expires_secs / 3).max(30);
+            session.cycle_secs = new_expires_secs;
             session.active = true;
             tracing::debug!(
                 "SUBSCRIBE renewed: {} {} expires_at={}",
@@ -519,9 +527,69 @@ mod tests {
             call_id: "call1".to_string(),
             expires_at: chrono::Utc::now().timestamp() + 10, // 10s 后过期
             renew_interval: 30,
+            cycle_secs: 300,
             active: true,
         };
         assert!(session.needs_renew());
         assert!(!session.is_expired());
+    }
+
+    /// 周期只剩 1/3 就该续订（3600 秒的订阅在剩 1200 秒时续），而不是等到只剩 30 秒。
+    #[test]
+    fn a_session_is_renewed_once_a_third_of_its_cycle_remains() {
+        let now = chrono::Utc::now().timestamp();
+        let session = |remaining: i64, cycle: u32| SubscribeSession {
+            device_id: "dev1".to_string(),
+            sub_type: SubscriptionType::Alarm,
+            call_id: "c".to_string(),
+            expires_at: now + remaining,
+            renew_interval: (cycle / 3).max(30),
+            cycle_secs: cycle,
+            active: true,
+        };
+        assert!(!session(1201, 3600).needs_renew(), "还早");
+        assert!(session(1200, 3600).needs_renew(), "只剩三分之一就该续");
+        // 周期很短（60 秒）时至少留 30 秒
+        assert!(!session(31, 60).needs_renew());
+        assert!(session(30, 60).needs_renew());
+        assert!(
+            !session(0, 60).needs_renew(),
+            "已过期的不算「该续」，由清理负责"
+        );
+        let mut inactive = session(5, 60);
+        inactive.active = false;
+        assert!(!inactive.needs_renew());
+    }
+
+    /// 续订把到期时间往后推一个**完整周期**，并记住新的周期：续订循环据此决定
+    /// 下一条 SUBSCRIBE 的 Expires。此前续订后到期时间不动，会话一直停在
+    /// 「快到期」，每 30 秒被重发一次。
+    #[test]
+    fn renewing_pushes_the_expiry_a_whole_cycle_ahead() {
+        let mgr = SubscriptionLifecycle::new();
+        let registered_at = chrono::Utc::now().timestamp();
+        mgr.register("dev1", SubscriptionType::Alarm, "c1", 120);
+        std::thread::sleep(Duration::from_millis(1100));
+        mgr.renew("dev1", SubscriptionType::Alarm, 3600);
+        let after = mgr.get_for_device("dev1")[0].clone();
+        // 原本只到 registered_at + 120；续订后至少到「续订那一刻」再往后 3600 秒
+        assert!(
+            after.expires_at >= registered_at + 3600,
+            "到期时间推后了一个完整的新周期：{} vs {}",
+            after.expires_at,
+            registered_at + 3600
+        );
+        assert_eq!(after.cycle_secs, 3600);
+        assert_eq!(after.renew_interval, 1200);
+        assert!(mgr.get_needing_renew().is_empty(), "刚续过的不该再续");
+    }
+
+    /// `register` 记下周期，供续订循环取 Expires。
+    #[test]
+    fn registering_remembers_the_cycle() {
+        let mgr = SubscriptionLifecycle::new();
+        mgr.register("dev1", SubscriptionType::Alarm, "c1", 900);
+        let session = &mgr.get_for_device("dev1")[0];
+        assert_eq!((session.cycle_secs, session.renew_interval), (900, 300));
     }
 }

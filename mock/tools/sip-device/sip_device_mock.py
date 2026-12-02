@@ -1785,6 +1785,10 @@ class SipDeviceMock:
             f"\r\n"
         )
         self.transport.sendto(payload.encode(), addr)
+        # 平台发来的订阅（目录 / 移动位置 / 报警）：把 Event 与 Expires 记下来，
+        # 运行脚本据此核对「到期有没有续订、重启后有没有重新订阅、退订是不是 Expires: 0」。
+        log.info("SUBSCRIBE 收到: Event=%s Expires=%s Call-ID=%s",
+                 self._extract_header(msg, "Event", ""), self._extract_header(msg, "Expires", ""), call_id)
 
     # ----- REGISTER / Keepalive -----
 

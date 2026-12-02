@@ -1872,7 +1872,8 @@ impl SipServer {
             loop {
                 tokio::time::sleep(Duration::from_secs(30)).await;
 
-                // 1. 先从 DB 加载需要续订的设备（保持与原 Catalog/MobilePosition 路径一致）
+                // 1. 先从 DB 加载需要续订的设备（Catalog / MobilePosition / Alarm 三类
+                //    同一条路：重启后靠这一步把订阅重新建起来）
                 let mut candidates: Vec<(String, String, u32)> = Vec::new();
                 if let Ok(devices) = db_device::get_devices_for_catalog_renewal(&renewal_pool).await
                 {
@@ -1887,6 +1888,11 @@ impl SipServer {
                         candidates.push((device_id, "MobilePosition".to_string(), cycle as u32));
                     }
                 }
+                if let Ok(devices) = db_device::get_devices_for_alarm_renewal(&renewal_pool).await {
+                    for (device_id, cycle) in devices {
+                        candidates.push((device_id, "Alarm".to_string(), cycle as u32));
+                    }
+                }
 
                 // 2. 把 candidate 注册到 SubscriptionLifecycle（如尚未注册）
                 for (device_id, event, cycle) in &candidates {
@@ -1895,17 +1901,67 @@ impl SipServer {
                         "MobilePosition" => {
                             Some(crate::sip::gb28181::SubscriptionType::MobilePosition)
                         }
+                        "Alarm" => Some(crate::sip::gb28181::SubscriptionType::Alarm),
                         _ => None,
                     };
-                    if let Some(st) = sub_type {
-                        let key = format!("{}_{}", device_id, st.as_str());
-                        // 第一次进入续订：注册
-                        if !renewal_lifecycle
-                            .get_for_device(device_id)
-                            .iter()
-                            .any(|s| s.sub_type == st)
-                        {
-                            renewal_lifecycle.register(device_id, st, &key, *cycle);
+                    let Some(st) = sub_type else {
+                        continue;
+                    };
+                    let known = renewal_lifecycle
+                        .get_for_device(device_id)
+                        .iter()
+                        .any(|s| s.sub_type == st);
+                    if known {
+                        continue;
+                    }
+                    // 这个进程里还没有这条订阅 —— 刚启动，或者刚被配置出来。
+                    // 此前只把它登记进生命周期：到期时间从现在起算一个完整周期，
+                    // 于是要等「该续订」时才发出第一条 SUBSCRIBE（3600 秒的周期
+                    // 就是重启后近一小时没有订阅）。现在记下周期并**立刻订阅一次**。
+                    let key = format!("{}_{}", device_id, st.as_str());
+                    let online = renewal_device_manager
+                        .get(device_id)
+                        .await
+                        .map(|device| device.online)
+                        .unwrap_or(false);
+                    // 设备此刻不在线就不登记，下一轮（30 秒后）再试。库里的设备行
+                    // 在重启后多半还标着在线，设备却还没重新注册 —— 登记了却没发出去的
+                    // 那条会话，要等到「该续订」才会有第一条 SUBSCRIBE。
+                    if !online {
+                        continue;
+                    }
+                    renewal_lifecycle.register(device_id, st, &key, *cycle);
+                    match send_subscribe_internal(
+                        device_id,
+                        event,
+                        *cycle,
+                        &renewal_config,
+                        &renewal_device_manager,
+                        &renewal_catalog_manager,
+                        &renewal_socket,
+                    )
+                    .await
+                    {
+                        Ok(_) => {
+                            renewal_failures.remove(&key);
+                            tracing::info!(
+                                "Subscription {} {} restored from the stored cycle ({}s)",
+                                device_id,
+                                event,
+                                cycle
+                            );
+                        }
+                        Err(e) => {
+                            // 没发出去就把登记撤掉：否则同样要等「该续订」才会再试
+                            renewal_lifecycle.unregister(device_id, st);
+                            let mut new_count = renewal_failures.entry(key.clone()).or_insert(0);
+                            *new_count += 1;
+                            tracing::warn!(
+                                "Restoring subscription {} failed: {} (failures={})",
+                                key,
+                                e,
+                                *new_count
+                            );
                         }
                     }
                 }
@@ -1931,7 +1987,9 @@ impl SipServer {
                         crate::sip::gb28181::SubscriptionType::Alarm => "Alarm",
                         crate::sip::gb28181::SubscriptionType::Keepalive => "Keepalive",
                     };
-                    let expires = (session.expires_at - Utc::now().timestamp()).max(30) as u32;
+                    // 续订用**配置的周期**做 Expires。此前用的是「剩余秒数」（快到期时
+                    // 只剩二三十秒），每次续订只延长一点点，订阅实际每 30 秒重发一次。
+                    let expires = session.cycle_secs.max(30);
 
                     // 检查设备在线
                     if let Some(device) = renewal_device_manager.get(&session.device_id).await {
@@ -1957,8 +2015,11 @@ impl SipServer {
 
                     match result {
                         Ok(_) => {
-                            // 成功：重置失败计数
+                            // 成功：重置失败计数，并把会话的到期时间往后推一个周期。
+                            // 此前只清计数、不推到期时间：会话一直停在「快到期」，
+                            // 于是每一轮都再续订一次，直到过期后被清掉再重新注册。
                             renewal_failures.remove(&key);
+                            renewal_lifecycle.renew(&session.device_id, session.sub_type, expires);
                         }
                         Err(e) => {
                             // 失败：递增计数

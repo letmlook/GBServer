@@ -1266,6 +1266,39 @@ pub async fn get_devices_for_mobile_position_renewal(
     Ok(rows)
 }
 
+/// 设置报警订阅周期（秒）。`/api/device/query/subscribe/alarm` 下发成功后写这里，
+/// 续订循环与重启后的重新订阅都从这一列读；0 表示不再订阅。
+pub async fn update_device_alarm_subscription(
+    pool: &Pool,
+    device_id: &str,
+    cycle: i32,
+) -> sqlx::Result<u64> {
+    let sql = match pool.dialect() {
+        crate::db::Dialect::MySql => pool.sql("UPDATE gb_device SET subscribe_cycle_for_alarm = ?, update_time = NOW() WHERE device_id = ?").into_owned(),
+        crate::db::Dialect::Sqlite => pool.sql("UPDATE gb_device SET subscribe_cycle_for_alarm = ?, update_time = datetime('now') WHERE device_id = ?").into_owned(),
+        _ => pool.sql("UPDATE gb_device SET subscribe_cycle_for_alarm = $1, update_time = NOW() WHERE device_id = $2").into_owned(),
+    };
+    let result = crate::dispatch_exec!(pool, |p| {
+        sqlx::query(&sql).bind(cycle).bind(device_id).execute(p)
+    })?;
+    Ok(result.rows_affected())
+}
+
+/// 获取所有需要报警订阅续期的在线设备
+/// 返回 (device_id, subscribe_cycle_for_alarm) 列表
+pub async fn get_devices_for_alarm_renewal(pool: &Pool) -> sqlx::Result<Vec<(String, i32)>> {
+    let sql = pool.sql(
+        "SELECT device_id, subscribe_cycle_for_alarm FROM gb_device \
+         WHERE on_line = ? AND subscribe_cycle_for_alarm > 0",
+    );
+    let rows: Vec<(String, i32)> = crate::dispatch!(pool, |p| {
+        sqlx::query_as::<_, (String, i32)>(&sql)
+            .bind(true)
+            .fetch_all(p)
+    })?;
+    Ok(rows)
+}
+
 /// 删除单个通道
 pub async fn delete_channel_by_id(pool: &Pool, id: i64) -> sqlx::Result<u64> {
     let sql = pool
