@@ -32,7 +32,8 @@ export function startTalk(deviceId: string, channelId: string) {
     }>
   >({
     method: 'get',
-    url: `/talk/start/${encodeURIComponent(deviceId)}/${encodeURIComponent(channelId)}`
+    url: `/talk/start/${encodeURIComponent(deviceId)}/${encodeURIComponent(channelId)}`,
+    silent: true
   })
 }
 
@@ -40,7 +41,8 @@ export function startTalk(deviceId: string, channelId: string) {
 export function stopTalk(deviceId: string, channelId: string) {
   return request<ApiResult>({
     method: 'get',
-    url: `/talk/stop/${encodeURIComponent(deviceId)}/${encodeURIComponent(channelId)}`
+    url: `/talk/stop/${encodeURIComponent(deviceId)}/${encodeURIComponent(channelId)}`,
+    silent: true
   })
 }
 
@@ -53,10 +55,10 @@ export function listTalk() {
 }
 
 /**
- * 上行音频 WebSocket 地址。
+ * 双向音频 WebSocket 地址。
  *
  * 二进制帧 = **8kHz 单声道 i16 小端 PCM**；服务端编码为 G.711A 后按 RTP
- * 发给设备（见后端 `sip::gb28181::talk_audio`）。
+ * 发给设备，设备回传的 G.711A 也解码为同样格式的 PCM。
  *
  * 走 `VITE_APP_BASE_API` 前缀：开发模式下是 `/dev-api`（由 vite 代理，
  * 已在 `vite.config.ts` 里开启 `ws: true`），生产是 `/api`（同源）。

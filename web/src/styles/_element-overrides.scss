@@ -6,23 +6,40 @@
   border-radius: var(--radius-sm);
   transition: background 0.15s, border-color 0.15s, color 0.15s;
 }
-.el-button--primary {
+// 实心按钮的填充色不应覆盖链接、文本和朴素按钮的交互状态。
+.el-button--primary:where(:not(.is-link, .is-text, .is-plain)) {
   background: var(--brand-primary-500);
   border-color: var(--brand-primary-500);
 }
-.el-button--primary:hover, .el-button--primary:focus {
+.el-button--primary:where(:not(.is-link, .is-text, .is-plain, .is-disabled)):is(:hover, :focus) {
   background: var(--brand-primary-600);
   border-color: var(--brand-primary-600);
 }
-.el-button--default {
+.el-button--default:where(:not(.is-link, .is-text, .is-plain)) {
   background: var(--bg-surface);
   border-color: var(--border-default);
   color: var(--text-secondary);
 }
-.el-button--default:hover, .el-button--default:focus {
+.el-button--default:where(:not(.is-link, .is-text, .is-plain, .is-disabled)):is(:hover, :focus) {
   color: var(--brand-primary-500);
   border-color: var(--brand-primary-300);
   background: var(--bg-surface);
+}
+
+.el-button.el-button--primary:is(.is-link, .is-text):not(.is-disabled) {
+  color: var(--action-primary-text);
+
+  &:active {
+    color: var(--brand-primary-700);
+  }
+
+  &:focus-visible {
+    outline-color: currentColor;
+  }
+}
+
+.el-button.is-link:not(.is-disabled):is(:hover, :focus-visible) {
+  text-decoration: underline;
 }
 
 .el-input__inner, .el-textarea__inner {
@@ -263,7 +280,7 @@
   border-radius: var(--layout-radius);
   box-shadow: var(--shadow-overlay);
 }
-.el-message-box__btns .el-button--primary {
+.el-message-box__btns .el-button--primary:where(:not(.is-link, .is-text, .is-plain)) {
   background: var(--brand-primary-500);
   border-color: var(--brand-primary-500);
 }

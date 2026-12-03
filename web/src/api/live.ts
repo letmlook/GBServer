@@ -30,14 +30,16 @@ export interface PlayStartResult {
 export function startPlay(deviceId: string, channelId: string) {
   return request<ApiResult<PlayStartResult>>({
     method: 'get',
-    url: `/play/start/${deviceId}/${channelId}`
+    url: `/play/start/${deviceId}/${channelId}`,
+    silent: true
   })
 }
 
 export function stopPlay(deviceId: string, channelId: string) {
   return request<ApiResult<{ callId: string; mediaCleanup?: { rtp: string; streams: string } }>>({
     method: 'get',
-    url: `/play/stop/${deviceId}/${channelId}`
+    url: `/play/stop/${deviceId}/${channelId}`,
+    silent: true
   })
 }
 
@@ -152,7 +154,8 @@ export function postWebrtcPlay(params: {
   return request<ApiResult<{ sdp: string; type: string; app: string; stream: string }>>({
     method: 'post',
     url: '/play/webrtc',
-    data: { ...params, type: params.type ?? 'offer' }
+    data: { ...params, type: params.type ?? 'offer' },
+    silent: true
   })
 }
 

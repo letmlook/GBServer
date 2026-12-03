@@ -11,22 +11,14 @@
       {{ active ? '结束对讲' : '对讲' }}
     </el-button>
     <span v-if="active" class="talk-panel__hint">
-      上行 {{ stats.packets }} 包 / {{ stats.bytes }} 字节
+      发出 {{ stats.packets }} 包 · 收到 {{ stats.received }} 包
       <template v-if="stats.error"> · {{ stats.error }}</template>
     </span>
   </span>
 </template>
 
 <script setup lang="ts">
-/**
- * 语音对讲面板：麦克风 → 8kHz PCM → WebSocket → 服务端 G.711A/RTP → 设备。
- *
- * 说明：
- * - 上行（浏览器 → 设备）走本组件建立的 WebSocket；
- * - 下行（设备 → 浏览器）由设备按对讲 SDP 把 RTP 推到 ZLM 的 RTP server
- *   （`TalkSession.localPort`），浏览器播放 ZLM 输出的 ws-flv 即可，
- *   不经过本组件的 WebSocket。
- */
+/** 浏览器与平台通过同一个 WebSocket 交换 8 kHz 单声道 PCM。 */
 import { computed, onBeforeUnmount, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { startTalk, stopTalk, talkAudioWsUrl } from '@/api/talk'
@@ -40,7 +32,7 @@ const CHUNK_SAMPLES = 320
 
 const active = ref(false)
 const busy = ref(false)
-const stats = reactive({ packets: 0, bytes: 0, error: '' })
+const stats = reactive({ packets: 0, received: 0, error: '' })
 
 let ws: WebSocket | null = null
 let stream: MediaStream | null = null
@@ -50,6 +42,7 @@ let processor: ScriptProcessorNode | null = null
 /** 多相重采样：输入流上的小数游标 + 余量缓冲 */
 let resamplePos = 0
 let pending = new Int16Array(0)
+let nextPlayback = 0
 
 const deviceId = computed(() => props.deviceId ?? '')
 const channelId = computed(() => props.channelId ?? '')
@@ -101,7 +94,6 @@ function flushPending() {
     const payload = new Int16Array(slice)
     ws.send(payload.buffer)
     stats.packets += 1
-    stats.bytes += payload.byteLength
     pending = pending.subarray(CHUNK_SAMPLES)
   }
   // 把视图转成独立数组，避免持有整块内存
@@ -110,11 +102,33 @@ function flushPending() {
   }
 }
 
+function playReceivedPCM(data: ArrayBuffer) {
+  const ctx = audioCtx
+  if (!ctx || ctx.state === 'closed' || data.byteLength === 0 || data.byteLength % 2 !== 0) return
+  const now = ctx.currentTime
+  // Keep a small playout buffer and discard excess backlog to bound latency.
+  if (nextPlayback > now + 0.2) return
+  const samples = new DataView(data)
+  const buffer = ctx.createBuffer(1, data.byteLength / 2, TARGET_RATE)
+  const channel = buffer.getChannelData(0)
+  for (let i = 0; i < channel.length; i++) channel[i] = samples.getInt16(i * 2, true) / 32768
+  const audio = ctx.createBufferSource()
+  audio.buffer = buffer
+  audio.connect(ctx.destination)
+  if (nextPlayback < now) nextPlayback = now + 0.04
+  audio.start(nextPlayback)
+  nextPlayback += buffer.duration
+  stats.received += 1
+}
+
 async function start() {
   if (!deviceId.value || !channelId.value) return
   busy.value = true
-  stats.error = ''
+  Object.assign(stats, { packets: 0, received: 0, error: '' })
+  let serverStarted = false
   try {
+    audioCtx = new AudioContext()
+    await audioCtx.resume()
     // 1) 后端发 SIP INVITE 并等设备 200 OK（返回 status=active + 设备音频地址）；
     //    设备不应答时这里会抛出明确的错误信息
     const talk = await startTalk(deviceId.value, channelId.value)
@@ -123,7 +137,9 @@ async function start() {
       throw new Error(`对讲未建立（status=${talkData?.status ?? 'unknown'}）`)
     }
 
-    // 2) 建立上行音频 WebSocket
+    serverStarted = true
+
+    // 2) 建立双向音频 WebSocket
     const url = talkAudioWsUrl(deviceId.value, channelId.value)
     ws = new WebSocket(url)
     ws.binaryType = 'arraybuffer'
@@ -139,12 +155,13 @@ async function start() {
       }
     })
     ws.onmessage = (ev) => {
-      if (typeof ev.data === 'string') {
+      if (ev.data instanceof ArrayBuffer) {
+        playReceivedPCM(ev.data)
+      } else if (typeof ev.data === 'string') {
         try {
-          const msg = JSON.parse(ev.data) as { error?: string; packets?: number; bytes?: number }
+          const msg = JSON.parse(ev.data) as { error?: string; packets?: number }
           if (msg.error) stats.error = msg.error
           if (typeof msg.packets === 'number') stats.packets = msg.packets
-          if (typeof msg.bytes === 'number') stats.bytes = msg.bytes
         } catch {
           /* 非 JSON 文本忽略 */
         }
@@ -155,7 +172,6 @@ async function start() {
     stream = await navigator.mediaDevices.getUserMedia({
       audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true }
     })
-    audioCtx = new AudioContext()
     source = audioCtx.createMediaStreamSource(stream)
     // ScriptProcessorNode 虽已标记废弃，但兼容性最好且无需额外静态资源
     // （AudioWorklet 需要单独的文件 + addModule，收益仅是省一点主线程开销）。
@@ -179,6 +195,12 @@ async function start() {
     processor.connect(mute)
     mute.connect(audioCtx.destination)
 
+    if (!ws || ws.readyState !== WebSocket.OPEN) throw new Error('对讲音频连接已关闭')
+    ws.onclose = () => {
+      if (!active.value) return
+      stats.error = '对讲音频连接已关闭'
+      void teardown(false)
+    }
     active.value = true
     ElMessage.success('对讲已开始，请对着麦克风说话')
   } catch (e) {
@@ -187,7 +209,7 @@ async function start() {
     ElMessage.error(`开启对讲失败：${msg}`)
     await teardown(false)
     // 会话已经建立但本地采集失败时，顺手结束掉后端会话，避免悬挂
-    stopTalk(deviceId.value, channelId.value).catch(() => {})
+    if (serverStarted) stopTalk(deviceId.value, channelId.value).catch(() => {})
   } finally {
     busy.value = false
   }
@@ -208,14 +230,14 @@ async function teardown(sendBye: boolean) {
     await audioCtx.close().catch(() => {})
   }
   audioCtx = null
-  if (ws && ws.readyState === WebSocket.OPEN) {
-    ws.close(1000, 'talk stopped')
-  }
+  const socket = ws
   ws = null
-  pending = new Int16Array(0)
-  resamplePos = 0
   const wasActive = active.value
   active.value = false
+  if (socket && socket.readyState < WebSocket.CLOSING) socket.close(1000, 'talk stopped')
+  pending = new Int16Array(0)
+  resamplePos = 0
+  nextPlayback = 0
   if (sendBye && wasActive && deviceId.value && channelId.value) {
     await stopTalk(deviceId.value, channelId.value).catch((e) => {
       ElMessage.warning(`结束对讲信令失败：${e instanceof Error ? e.message : String(e)}`)

@@ -19,6 +19,7 @@
   --brand-primary-700: #05546f;
   --brand-primary-800: #043c52;
   --brand-primary-900: #022536;
+  --action-primary-text: var(--brand-primary-600);
 
   /* 背景层 */
   --bg-base:       #f5f8fc;
@@ -158,6 +159,7 @@ html.dark {
   --brand-primary-500: #3eb0d4;
   --brand-primary-600: #2a93bd;
   --brand-primary-700: #5eb4d4;
+  --action-primary-text: var(--brand-primary-500);
 
   /* 背景层（由浅入深） */
   --bg-base:       #0f172a;   /* 主背景 深石板蓝 */

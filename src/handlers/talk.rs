@@ -69,8 +69,8 @@ pub async fn talk_start(
             // 用户看到的是「开启对讲失败」，随后连 BYE 都发不出去（会话还是 Inviting）。
             let manager = sip_server.talk_manager();
             let wait_ms = 8_000;
-            match manager.wait_active(&device_id, &channel_id, wait_ms).await {
-                Some(session) => {
+            match manager.wait_outbound(&call_id, wait_ms).await {
+                Ok(Some(session)) => {
                     tracing::info!(
                         "[Talk] 会话已激活: call_id={} device_audio={}:{}",
                         session.call_id,
@@ -88,19 +88,15 @@ pub async fn talk_start(
                         "msg": "对讲已建立，可以发送音频"
                     }))))
                 }
-                None => {
-                    // 超时：清理掉这个半成品会话（先按不限状态找到它再移除），
-                    // 否则它会以 Inviting 状态残留在 TalkManager 里。
-                    if let Some(stale) = manager
-                        .get_any_by_device_channel(&device_id, &channel_id)
-                        .await
-                    {
-                        let _ = manager.remove(&stale.call_id).await;
-                    }
-                    let _ = {
-                        let sip = &*sip_server;
-                        sip.send_talk_bye(&device_id, &channel_id).await
-                    };
+                Err(code) => {
+                    manager.remove(&call_id).await;
+                    Err(AppError::business(
+                        ErrorCode::Error500,
+                        format!("设备拒绝对讲（SIP {code}）"),
+                    ))
+                }
+                Ok(None) => {
+                    manager.remove(&call_id).await;
                     tracing::warn!(
                         "[Talk] 等待设备 200 OK 超时（{}ms）: device={} channel={}",
                         wait_ms,
@@ -610,20 +606,33 @@ pub async fn talk_audio_ws(
     let device_port = session.device_port;
     let call_id = session.call_id.clone();
 
-    let sender = match crate::sip::gb28181::talk_audio::TalkAudioSender::connect(
-        &device_ip,
-        device_port,
-        ssrc,
-    )
-    .await
-    {
-        Ok(s) => std::sync::Arc::new(s),
+    let media = session.media.clone();
+    let lease = if let Some(media) = &media {
+        match media.consumer.clone().try_lock_owned() {
+            Ok(guard) => Some(guard),
+            Err(_) => return (StatusCode::CONFLICT, "对讲音频已由其他客户端使用").into_response(),
+        }
+    } else {
+        None
+    };
+    let sender = match if let Some(media) = &media {
+        crate::sip::gb28181::talk_audio::TalkAudioSender::with_socket(
+            media.socket.clone(),
+            &device_ip,
+            device_port,
+            ssrc,
+        )
+    } else {
+        crate::sip::gb28181::talk_audio::TalkAudioSender::connect(&device_ip, device_port, ssrc)
+            .await
+    } {
+        Ok(sender) => sender,
         Err(e) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("创建音频发送器失败: {}", e),
             )
-                .into_response();
+                .into_response()
         }
     };
     tracing::info!(
@@ -634,19 +643,46 @@ pub async fn talk_audio_ws(
         ssrc
     );
 
+    let sip = sip.clone();
     ws.on_upgrade(move |socket| async move {
+        let _lease = lease;
         let (mut tx, mut rx) = socket.split();
         let mut frames: u64 = 0;
-        while let Some(Ok(msg)) = rx.next().await {
+        let mut packet = [0; 2048];
+        let mut last_received = None;
+        let closed = async {
+            if let Some(media) = &media {
+                media.closed().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::pin!(closed);
+        loop {
+            let msg = tokio::select! {
+                _ = &mut closed => break,
+                pcm = sender.receive_pcm(&mut packet, &mut last_received), if media.is_some() => {
+                    let Ok(pcm) = pcm else { break };
+                    if !matches!(tokio::time::timeout(std::time::Duration::from_secs(2),
+                        tx.send(Message::Binary(pcm.into()))).await, Ok(Ok(()))) {
+                        break;
+                    }
+                    continue;
+                }
+                msg = rx.next() => {
+                    let Some(Ok(msg)) = msg else { break };
+                    msg
+                }
+            };
             match msg {
                 Message::Binary(data) => {
                     if data.is_empty() {
                         continue;
                     }
-                    if data.len() % 2 != 0 {
+                    if data.len() > 3200 || data.len() % 2 != 0 {
                         let _ = tx
                             .send(Message::Text(
-                                "{\"error\":\"PCM 字节数必须为偶数（i16 小端）\"}".into(),
+                                "{\"error\":\"PCM 必须为 i16 小端，每帧最多 3200 字节\"}".into(),
                             ))
                             .await;
                         continue;
@@ -688,6 +724,7 @@ pub async fn talk_audio_ws(
                 _ => {}
             }
         }
+        let _ = sip.send_talk_bye_for_call(&call_id).await;
         let (packets, bytes) = sender.stats();
         tracing::info!(
             "对讲音频上行通道关闭: call_id={} 共 {} 包 / {} 字节",

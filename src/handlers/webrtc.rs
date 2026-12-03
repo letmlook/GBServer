@@ -12,6 +12,11 @@ pub struct WebRtcOfferRequest {
     pub app: Option<String>,
     /// ZLM 流名（缺省由 `deviceId_channelId` 拼出）
     pub stream: Option<String>,
+    /// 流列表返回的媒体节点 ID
+    #[serde(alias = "mediaServerId")]
+    pub media_server_id: Option<String>,
+    /// 流所属虚拟主机
+    pub vhost: Option<String>,
     /// 拉流/推流类型：`play`（默认）/ `push`
     #[serde(rename = "type")]
     #[serde(alias = "offerType")]
@@ -66,7 +71,14 @@ pub async fn webrtc_play(
         .filter(|s| matches!(*s, "play" | "push"))
         .unwrap_or("play");
 
-    if let Some(ref zlm_client) = state.zlm_client {
+    let zlm_client = match req.media_server_id.as_deref() {
+        Some(id) if !id.is_empty() && id != "auto" => match state.zlm_clients.get(id) {
+            Some(client) => Some(client),
+            None => return Json(ApiResult::error("指定的媒体节点不存在")),
+        },
+        _ => state.zlm_client.as_ref(),
+    };
+    if let Some(zlm_client) = zlm_client {
         // **ZLM 只从 URL 查询参数（或表单）里取 app/stream/type，SDP 必须是请求体**。
         //
         // 此前这里把 `{secret, app, stream, type, sdp}` 整体当 **JSON body** POST 过去，
@@ -85,6 +97,9 @@ pub async fn webrtc_play(
             .append_pair("app", app)
             .append_pair("stream", &stream)
             .append_pair("type", offer_type);
+        if let Some(vhost) = req.vhost.as_deref().filter(|vhost| !vhost.is_empty()) {
+            url.query_pairs_mut().append_pair("vhost", vhost);
+        }
 
         match reqwest::Client::builder()
             .no_proxy()

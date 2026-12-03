@@ -84,3 +84,28 @@ test('数字通道展开一级子通道，孤立通道仍可见', async ({ page 
   await expect(childRow).toHaveCount(0)
   expect(childQueries).toBe(1)
 })
+
+for (const failure of [
+  { status: 200, message: 'Device is offline' },
+  { status: 503, message: '媒体服务暂不可用' }
+]) {
+  test(`播放失败只提示一次（HTTP ${failure.status}）`, async ({ page }) => {
+    const channelId = '34020000001310001290'
+    await page.route('**/device/query/devices*', (route) => route.fulfill({
+      json: { code: 0, data: { total: 1, list: [{ deviceId: ONLINE, onLine: true }] } }
+    }))
+    await page.route(`**/device/query/tree/${ONLINE}*`, (route) => route.fulfill({
+      json: { code: 0, data: { total: 1, list: [{ channelId, name: '测试通道' }] } }
+    }))
+    await page.route(`**/play/start/${ONLINE}/${channelId}`, (route) => route.fulfill({
+      status: failure.status,
+      json: { code: 1, msg: failure.message }
+    }))
+
+    await page.goto('/#/device')
+    await page.getByRole('button', { name: '通道', exact: true }).click()
+    await page.getByRole('row').filter({ hasText: channelId }).getByRole('button', { name: '播放', exact: true }).click()
+    const errors = page.locator('.el-message--error').filter({ hasText: failure.message })
+    await expect(errors).toHaveText([`播放失败：${failure.message}`])
+  })
+}

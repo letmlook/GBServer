@@ -1662,14 +1662,11 @@ impl SipServer {
             }
         });
 
-        let zlm_talk = self.zlm_client.clone();
         tokio::spawn(async move {
             loop {
-                if let Some(ref _zlm) = zlm_talk {
-                    let removed = talk_manager.cleanup_expired(60).await;
-                    for call_id in removed {
-                        tracing::info!("Talk session cleaned up: {}", call_id);
-                    }
+                let removed = talk_manager.cleanup_expired(60).await;
+                for call_id in removed {
+                    tracing::info!("Talk session cleaned up: {}", call_id);
                 }
                 tokio::time::sleep(Duration::from_secs(30)).await;
             }
@@ -4600,7 +4597,9 @@ impl SipServer {
             }
         }
 
-        if let Some(mut session) = talk_manager.get(&call_id).await {
+        let talk = talk_manager.remove(&call_id).await;
+        let known_talk = talk.is_some();
+        if let Some(session) = talk {
             if let Some(ref zlm) = zlm_client {
                 if let Some(ref stream_id) = session.zlm_stream_id {
                     if let Err(e) = zlm
@@ -4617,8 +4616,6 @@ impl SipServer {
                     }
                 }
             }
-            session.status = TalkStatus::Terminated;
-            talk_manager.update(&session).await;
         }
 
         // B3: 上级 BYE → 关闭 SendRtp 会话 + ZLM stopSendRtp
@@ -4666,7 +4663,7 @@ impl SipServer {
             // 不一致 —— 只按 call_id 查会漏掉，导致"上级已经挂断，平台还在
             // 往它推流"。这里按 BYE 的 Request-URI 取通道兜底关闭。
             let c = Self::extract_channel_id(&req.uri);
-            if known_invite || c.is_empty() {
+            if known_invite || known_talk || c.is_empty() {
                 None
             } else {
                 Some(c)
@@ -5465,75 +5462,36 @@ impl SipServer {
             return Ok(());
         }
 
-        // ---- 语音对讲：去话 INVITE 的响应 ----
-        //
-        // 设备的 200 OK SDP 里 `c=` + `m=audio <port>` 是它**收发音频**的
-        // 地址与端口，必须回填到 TalkSession，否则平台不知道把麦克风音频
-        // 发到哪里（`TalkSession.device_ip/device_port` 一直是 INVITE 时
-        // 填的信令地址，不是媒体地址）。
-        if call_id.starts_with("talk_") {
+        // A talk dialog is active only after receiving a usable audio answer.
+        if call_id.starts_with("talk_") && (cseq.is_empty() || cseq.contains("INVITE")) {
             if resp.status_code() == 200 {
-                // 对端 To tag 只在这个 200 OK 里出现一次：先落库再解析 SDP，
-                // 即使 SDP 解析失败（部分设备不回 SDP）BYE 也仍是合法对话内请求。
                 let remote_tag = resp.headers.get("to").and_then(|t| extract_sip_tag(t));
-                talk_manager
-                    .mark_answered(&call_id, remote_tag.as_deref())
-                    .await;
-                match resp
+                let audio = resp
                     .body
                     .as_deref()
-                    .and_then(|b| crate::sip::gb28181::talk::parse_talk_sdp(b))
-                {
-                    Some((ip, port)) => {
-                        // 设备 SDP 的 c= 常常写成 0.0.0.0（模拟器与部分国标设备都如此），
-                        // 那不是可路由地址。此时回退到该设备的 SIP 信令源地址，
-                        // 否则平台会把麦克风音频发到 0.0.0.0:port。
-                        let media_ip = if ip.trim().is_empty() || ip == "0.0.0.0" || ip == "::" {
-                            match session_manager
-                                .get(&call_id)
-                                .await
-                                .and_then(|s| s.device_addr)
-                                .map(|a| a.ip().to_string())
-                            {
-                                Some(f) => {
-                                    tracing::warn!(
-                                        "Talk 200 OK 的 c= 为 {}，回退使用设备信令地址 {}",
-                                        ip,
-                                        f
-                                    );
-                                    f
-                                }
-                                None => ip.clone(),
-                            }
-                        } else {
-                            ip.clone()
-                        };
-                        if let Some(mut sess) = talk_manager.get(&call_id).await {
-                            sess.set_device_info(&media_ip, port);
-                            sess.status = TalkStatus::Active;
-                            sess.update_activity();
-                            talk_manager.update(&sess).await;
-                        }
-                        tracing::info!(
-                            "Talk session {} 就绪：设备音频地址 {}:{} (local_port 见 /api/talk/list)",
-                            call_id,
-                            media_ip,
-                            port
-                        );
-                    }
-                    None => {
-                        tracing::warn!(
-                            "Talk 200 OK 的 SDP 未解析出音频地址 call_id={} body={:?}",
-                            call_id,
-                            resp.body
-                        );
-                    }
+                    .and_then(crate::sip::gb28181::talk::parse_talk_sdp);
+                if let Some((ip, port)) = audio.filter(|(_, port)| *port != 0) {
+                    let media_ip = if ip.trim().is_empty() || ip == "0.0.0.0" || ip == "::" {
+                        session_manager
+                            .get(&call_id)
+                            .await
+                            .and_then(|s| s.device_addr)
+                            .map(|a| a.ip().to_string())
+                            .unwrap_or(ip)
+                    } else {
+                        ip
+                    };
+                    talk_manager
+                        .finish_outbound(&call_id, remote_tag.as_deref(), &media_ip, port)
+                        .await;
+                    tracing::info!("Talk audio ready: call_id={call_id} target={media_ip}:{port}");
+                } else {
+                    talk_manager.reject_outbound(&call_id, 488).await;
                 }
-            } else if resp.status_code() >= 400 {
-                if let Some(mut sess) = talk_manager.get(&call_id).await {
-                    sess.status = TalkStatus::Terminated;
-                    talk_manager.update(&sess).await;
-                }
+            } else if resp.status_code() >= 300 {
+                talk_manager
+                    .reject_outbound(&call_id, resp.status_code())
+                    .await;
                 tracing::warn!(
                     "Talk INVITE 被拒绝 call_id={} status={} {}",
                     call_id,
@@ -5554,7 +5512,7 @@ impl SipServer {
                 // 语音对讲 / 广播同样是 INVITE 对话：它们也需要 ACK
                 // （缺 ACK 真实设备不推流/不收音）与 200 OK 的对端 tag
                 // （BYE 必须带上，否则设备回 481 继续推流）。
-                || call_id.starts_with("talk_")
+                || (cseq.is_empty() && call_id.starts_with("talk_"))
                 || call_id.starts_with("bc_");
             if is_invite {
                 session_manager
@@ -7365,75 +7323,28 @@ f=v/1/96/1/2/1/1/0
         Ok(())
     }
 
-    /// 发送语音对讲 INVITE（平台 → 设备）。
-    ///
-    /// 与 `send_broadcast_invite` 一样，先让 ZLM 开一个收流端口，再把该端口
-    /// 写进 `m=audio`。此前 `m=audio` 的端口固定为 0，而 SDP 中端口 0 表示
-    /// 该媒体流被禁用，设备没有可推流的目标。
-    /// 返回本次对讲的**真实 call_id**，供 handler 回给前端做后续关联
-    /// （此前 handler 自己又拼了一个带毫秒时间戳的 callId，
-    /// 与 TalkManager 里登记的 call_id 不是同一个，前端无法据此查询/停止对讲）。
+    /// 发送语音对讲 INVITE（平台 → 设备），由平台双向传输 G.711A RTP。
     pub async fn send_talk_invite(&self, device_id: &str, channel_id: &str) -> Result<String> {
-        // 1. 先开 ZLM RTP server（端口交给 ZLM 自动分配）
-        //
-        // 修正：此前 `open_rtp_server` 失败只记一条 warn 然后带着 media_port=0
-        // 继续发 INVITE —— `m=audio 0` 在 SDP 里表示"该媒体流被禁用"，
-        // 设备没有可推流的目标，对讲不可能建立，而接口仍然报"对讲请求已发送"。
-        let stream_id = format!("talk_{}_{}", device_id, channel_id);
-        let media_port: u16 = match self.zlm_client.as_ref() {
-            Some(zlm) => {
-                let info = zlm
-                    .open_rtp_server(&crate::zlm::OpenRtpServerRequest {
-                        secret: zlm.secret.clone(),
-                        stream_id: stream_id.clone(),
-                        port: Some(0),
-                        use_tcp: Some(false),
-                        rtp_type: Some(0),
-                        recv_port: None,
-                    })
-                    .await
-                    .map_err(|e| {
-                        anyhow::anyhow!("为对讲申请 ZLM 收流端口失败（{}）: {}", stream_id, e)
-                    })?;
-                tracing::info!(
-                    "ZLM RTP server opened for talk {} on port {}",
-                    stream_id,
-                    info.port
-                );
-                info.port
-            }
-            None => {
-                return Err(anyhow::anyhow!("ZLM 未配置，无法为语音对讲分配收流端口"));
-            }
-        };
-        if media_port == 0 {
-            return Err(anyhow::anyhow!("ZLM 返回的对讲收流端口为 0"));
-        }
-
         let device_addr = self
             .device_manager
             .get_address(device_id)
             .await
             .ok_or_else(|| anyhow::anyhow!("Device {} not registered", device_id))?;
-
-        let call_id = format!(
-            "talk_{}_{}",
-            device_id,
-            chrono::Utc::now().timestamp_millis()
+        let media = Arc::new(
+            crate::sip::gb28181::talk_audio::TalkMedia::bind(
+                std::net::Ipv4Addr::UNSPECIFIED.into(),
+            )
+            .await?,
         );
+        let media_port = media.socket.local_addr()?.port();
+        let call_id = format!("talk_{}_{}", device_id, generate_tag());
         let branch = generate_branch();
         let cseq = cseq_header(1, "INVITE");
         let from_tag = generate_tag();
 
-        // 2. 登记去话会话：此前只有「设备主动 INVITE 平台」这条入站路径
-        //    会写 TalkManager，去话路径完全不登记，导致 /api/talk/list
-        //    与 /api/talk/session 查不到刚发起的对讲，local_port 永远是 0。
-        let mut session = self
-            .talk_manager
-            .create(&call_id, device_id, channel_id)
-            .await;
-        session.set_device_info(&device_addr.ip().to_string(), device_addr.port());
-        session.set_zlm_stream(&stream_id);
+        let mut session =
+            crate::sip::gb28181::talk::TalkSession::new(&call_id, device_id, channel_id);
+        session.media = Some(media);
         session.set_local_port(media_port);
         // SSRC 前缀 4 = 音频/广播；SDP 的 y= 与后续 RTP 包都用它
         let talk_ssrc = build_audio_ssrc(device_id);
@@ -7442,7 +7353,9 @@ f=v/1/96/1/2/1/1/0
         // 否则真实设备按 481 拒绝，音频不会停。
         session.set_local_dialog(&from_tag, 1);
         session.status = TalkStatus::Inviting;
-        self.talk_manager.update(&session).await;
+        if !self.talk_manager.insert_outbound(session).await {
+            return Err(anyhow::anyhow!("该通道已有对讲会话"));
+        }
 
         let via = format!(
             "SIP/2.0/UDP {}:{};branch={};rport",
@@ -7507,7 +7420,11 @@ f=v/1/96/1/2/1/1/0
         );
         let message = Parser::generate_request("INVITE", &uri, &headers, Some(&sdp));
 
-        self.send_request_to(device_addr, &message).await?;
+        if let Err(error) = self.send_request_to(device_addr, &message).await {
+            self.talk_manager.remove(&call_id).await;
+            self.session_manager.remove(&call_id).await;
+            return Err(error);
+        }
         tracing::info!(
             "Sent TALK INVITE to device {} channel {} at {} (call_id={}, local_port={})",
             device_id,
@@ -7529,6 +7446,27 @@ f=v/1/96/1/2/1/1/0
                 anyhow::anyhow!("No active talk session for {}/{}", device_id, channel_id)
             })?;
 
+        self.end_talk_session(session).await
+    }
+
+    pub async fn send_talk_bye_for_call(&self, call_id: &str) -> Result<()> {
+        if let Some(session) = self
+            .talk_manager
+            .get(call_id)
+            .await
+            .filter(|session| session.is_active())
+        {
+            self.end_talk_session(session).await?;
+        }
+        Ok(())
+    }
+
+    async fn end_talk_session(
+        &self,
+        session: crate::sip::gb28181::talk::TalkSession,
+    ) -> Result<()> {
+        let device_id = &session.device_id;
+        let channel_id = &session.channel_id;
         let device_addr = self
             .device_manager
             .get_address(device_id)

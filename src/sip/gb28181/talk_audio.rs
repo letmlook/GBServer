@@ -30,6 +30,7 @@
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use tokio::net::UdpSocket;
 
 /// 会话没有显式 SSRC 时的兜底：由 call_id 稳定派生一个 10 位十进制 SSRC
@@ -197,13 +198,62 @@ impl RtpPacketizer {
 // 上行发送器
 // ====================================================================
 
+/// Dedicated RTP transport for a platform-initiated talk dialog.
+#[derive(Debug)]
+pub struct TalkMedia {
+    pub socket: Arc<UdpSocket>,
+    pub consumer: Arc<tokio::sync::Mutex<()>>,
+    closed: tokio::sync::watch::Sender<bool>,
+}
+
+impl TalkMedia {
+    pub async fn bind(ip: std::net::IpAddr) -> std::io::Result<Self> {
+        let socket = UdpSocket::bind(SocketAddr::new(ip, 0)).await?;
+        let (closed, _) = tokio::sync::watch::channel(false);
+        Ok(Self {
+            socket: Arc::new(socket),
+            consumer: Arc::new(tokio::sync::Mutex::new(())),
+            closed,
+        })
+    }
+
+    pub fn close(&self) {
+        self.closed.send_replace(true);
+    }
+
+    pub async fn closed(&self) {
+        let mut state = self.closed.subscribe();
+        let _ = state.wait_for(|closed| *closed).await;
+    }
+}
+
+fn pcma_payload(packet: &[u8]) -> Option<&[u8]> {
+    if packet.len() < 12 || packet[0] >> 6 != 2 || packet[1] & 0x7f != PCMA_PAYLOAD_TYPE {
+        return None;
+    }
+    let mut start = 12 + usize::from(packet[0] & 15) * 4;
+    if packet[0] & 0x10 != 0 {
+        let extension = packet.get(start + 2..start + 4)?;
+        start += 4 + usize::from(u16::from_be_bytes([extension[0], extension[1]])) * 4;
+    }
+    let mut end = packet.len();
+    if packet[0] & 0x20 != 0 {
+        let padding = usize::from(*packet.last()?);
+        if padding == 0 {
+            return None;
+        }
+        end = end.checked_sub(padding)?;
+    }
+    packet.get(start..end).filter(|payload| !payload.is_empty())
+}
+
 /// 对讲上行音频发送器。
 ///
 /// 生命周期与一次对讲会话一致：会话 `Active` 后创建，BYE/停止时 drop 即可
 /// （socket 随之关闭）。
 #[derive(Debug)]
 pub struct TalkAudioSender {
-    socket: UdpSocket,
+    socket: Arc<UdpSocket>,
     target: SocketAddr,
     /// 序列号 / 时间戳状态。锁只在**同步地打包**期间持有，
     /// 不在 `send().await` 期间持有。
@@ -218,24 +268,55 @@ impl TalkAudioSender {
     /// `device_ip` 来自设备 200 OK 的 SDP（若设备写 `0.0.0.0`，
     /// 调用方应已回退成设备的信令源地址，见 `sip::server::handle_response`）。
     pub async fn connect(device_ip: &str, device_port: u16, ssrc: u32) -> std::io::Result<Self> {
-        let target: SocketAddr = format!("{}:{}", device_ip, device_port)
-            .parse()
-            .map_err(|e| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("非法设备音频地址 {}:{}: {}", device_ip, device_port, e),
-                )
-            })?;
-        // 绑定 0.0.0.0:0 由内核选源端口
-        let socket = UdpSocket::bind("0.0.0.0:0").await?;
-        socket.connect(target).await?;
+        let socket = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
+        Self::with_socket(socket, device_ip, device_port, ssrc)
+    }
+
+    pub fn with_socket(
+        socket: Arc<UdpSocket>,
+        device_ip: &str,
+        device_port: u16,
+        ssrc: u32,
+    ) -> std::io::Result<Self> {
+        let ip = device_ip.parse().map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "设备音频地址无效")
+        })?;
         Ok(Self {
             socket,
-            target,
+            target: SocketAddr::new(ip, device_port),
             packetizer: std::sync::Mutex::new(RtpPacketizer::new(ssrc, PCMA_PAYLOAD_TYPE)),
             packets_sent: AtomicU64::new(0),
             payload_bytes_sent: AtomicU64::new(0),
         })
+    }
+
+    pub async fn receive_pcm(
+        &self,
+        packet: &mut [u8],
+        last: &mut Option<(u32, u16)>,
+    ) -> std::io::Result<Vec<u8>> {
+        loop {
+            let (size, from) = self.socket.recv_from(packet).await?;
+            if from != self.target {
+                continue;
+            }
+            let bytes = &packet[..size];
+            let Some(payload) = pcma_payload(bytes) else {
+                continue;
+            };
+            let seq = u16::from_be_bytes([bytes[2], bytes[3]]);
+            let ssrc = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+            if last.is_some_and(|(previous_ssrc, previous_seq)| {
+                ssrc == previous_ssrc && seq.wrapping_sub(previous_seq) as i16 <= 0
+            }) {
+                continue;
+            }
+            *last = Some((ssrc, seq));
+            return Ok(payload
+                .iter()
+                .flat_map(|&sample| alaw_decode_sample(sample).to_le_bytes())
+                .collect());
+        }
     }
 
     pub fn target(&self) -> SocketAddr {
@@ -282,7 +363,7 @@ impl TalkAudioSender {
         };
 
         for pkt in &packets {
-            self.socket.send(pkt).await?;
+            self.socket.send_to(pkt, self.target).await?;
         }
         self.packets_sent
             .fetch_add(packets.len() as u64, Ordering::Relaxed);

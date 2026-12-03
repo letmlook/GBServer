@@ -32,19 +32,22 @@ service.interceptors.response.use(
     }
     const res = response.data as ApiResult
     if (res && typeof res === 'object' && 'code' in res && res.code !== 0) {
-      ElMessage.error({ message: res.msg, showClose: true })
+      if (!(response.config as RequestOptions).silent) {
+        ElMessage.error({ message: res.msg, showClose: true })
+      }
       return Promise.reject(new Error(res.msg || 'Error'))
     }
     return res
   },
   (error) => {
+    const silent = (error.config as RequestOptions | undefined)?.silent
     if (!error.response) {
       // 网络层失败（后端在重启、连接被拒、断网）。
       //
       // 后端重启期间仪表盘每 2s 一次的轮询会连续失败，逐条弹红条会把
       // 屏幕刷满，而且看起来像"登录挂了"。这里做去重节流：同一类错误
       // 6 秒内只提示一次，并明确告知"后端可能正在重启"。
-      notifyNetworkOnce(error?.message ?? '网络异常')
+      if (!silent) notifyNetworkOnce(error?.message ?? '网络异常')
       return Promise.reject(error)
     }
     const status = error.response.status
@@ -66,9 +69,10 @@ service.interceptors.response.use(
           })
       }
     } else {
-      const userStore = useUserStore()
-      if (userStore.showConfirmBoxForLoginLose) {
-        const data = error.response.data as { msg?: string } | undefined
+      const data = error.response.data as { msg?: string } | undefined
+      if (silent) {
+        if (data?.msg) error.message = data.msg
+      } else if (useUserStore().showConfirmBoxForLoginLose) {
         ElMessage.error({
           message: data?.msg || error.message,
           showClose: true
@@ -101,7 +105,8 @@ function notifyNetworkOnce(message: string) {
 }
 
 export interface RequestOptions extends AxiosRequestConfig {
-  // 扩展点：loading / silent / retry 等
+  /** 调用方负责展示请求失败。登录过期仍由全局处理。 */
+  silent?: boolean
 }
 
 export function request<T = unknown>(config: RequestOptions): Promise<T> {

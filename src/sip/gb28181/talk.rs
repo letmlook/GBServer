@@ -21,6 +21,8 @@ pub struct TalkSession {
     pub device_ip: String,
     pub device_port: u16,
     pub zlm_stream_id: Option<String>,
+    pub media: Option<Arc<super::talk_audio::TalkMedia>>,
+    pub rejection: Option<u16>,
     /// 本次对讲的 SSRC（SDP `y=` 与发出的 RTP 包必须一致）
     pub ssrc: Option<String>,
     pub local_port: u16,
@@ -45,6 +47,8 @@ impl TalkSession {
             device_ip: String::new(),
             device_port: 0,
             zlm_stream_id: None,
+            media: None,
+            rejection: None,
             ssrc: None,
             local_port: 0,
             status: TalkStatus::Pending,
@@ -144,8 +148,75 @@ impl TalkManager {
         guard.insert(session.call_id.clone(), session.clone());
     }
 
+    pub async fn insert_outbound(&self, session: TalkSession) -> bool {
+        let mut sessions = self.sessions.write().await;
+        if sessions.values().any(|s| {
+            s.device_id == session.device_id
+                && s.channel_id == session.channel_id
+                && s.status != TalkStatus::Terminated
+        }) {
+            return false;
+        }
+        sessions.insert(session.call_id.clone(), session);
+        true
+    }
+
     pub async fn remove(&self, call_id: &str) -> Option<TalkSession> {
-        self.sessions.write().await.remove(call_id)
+        let removed = self.sessions.write().await.remove(call_id);
+        if let Some(media) = removed.as_ref().and_then(|s| s.media.as_ref()) {
+            media.close();
+        }
+        removed
+    }
+
+    pub async fn finish_outbound(&self, call_id: &str, tag: Option<&str>, ip: &str, port: u16) {
+        let mut sessions = self.sessions.write().await;
+        if let Some(session) = sessions.get_mut(call_id) {
+            if session.status != TalkStatus::Inviting {
+                return;
+            }
+            if let Some(tag) = tag {
+                session.set_remote_tag(tag);
+            }
+            session.set_device_info(ip, port);
+            session.status = TalkStatus::Active;
+            session.update_activity();
+        }
+    }
+
+    pub async fn reject_outbound(&self, call_id: &str, code: u16) {
+        let mut sessions = self.sessions.write().await;
+        if let Some(session) = sessions.get_mut(call_id) {
+            if session.status == TalkStatus::Inviting {
+                session.status = TalkStatus::Terminated;
+                session.rejection = Some(code);
+                if let Some(media) = session.media.take() {
+                    media.close();
+                }
+            }
+        }
+    }
+
+    pub async fn wait_outbound(
+        &self,
+        call_id: &str,
+        timeout_ms: u64,
+    ) -> Result<Option<TalkSession>, u16> {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+        loop {
+            match self.get(call_id).await {
+                Some(session) if session.is_active() => return Ok(Some(session)),
+                Some(session) if session.rejection.is_some() => {
+                    return Err(session.rejection.unwrap())
+                }
+                None => return Ok(None),
+                _ => {}
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(None);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
     }
 
     pub async fn get_by_device_channel(
@@ -236,7 +307,14 @@ impl TalkManager {
 
         guard.retain(|call_id, session| {
             let age = (now - session.last_activity).num_seconds();
-            if age > max_age_secs && session.status == TalkStatus::Terminated {
+            let unused = session
+                .media
+                .as_ref()
+                .is_some_and(|media| media.consumer.try_lock().is_ok());
+            if age > max_age_secs && (session.status == TalkStatus::Terminated || unused) {
+                if let Some(media) = &session.media {
+                    media.close();
+                }
                 removed.push(call_id.clone());
                 return false;
             }
