@@ -38,10 +38,11 @@ export function startTalk(deviceId: string, channelId: string) {
 }
 
 /** 停止语音对讲（发送 SIP BYE）。 */
-export function stopTalk(deviceId: string, channelId: string) {
+export function stopTalk(deviceId: string, channelId: string, callId: string) {
   return request<ApiResult>({
     method: 'get',
     url: `/talk/stop/${encodeURIComponent(deviceId)}/${encodeURIComponent(channelId)}`,
+    params: { callId },
     silent: true
   })
 }

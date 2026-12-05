@@ -39,6 +39,9 @@ let stream: MediaStream | null = null
 let audioCtx: AudioContext | null = null
 let source: MediaStreamAudioSourceNode | null = null
 let processor: ScriptProcessorNode | null = null
+let lifecycle: AbortController | undefined
+let session: { deviceId: string; channelId: string; callId: string } | undefined
+let unmounted = false
 /** 多相重采样：输入流上的小数游标 + 余量缓冲 */
 let resamplePos = 0
 let pending = new Int16Array(0)
@@ -121,40 +124,62 @@ function playReceivedPCM(data: ArrayBuffer) {
   stats.received += 1
 }
 
+function waitForSocket(socket: WebSocket, signal: AbortSignal) {
+  return new Promise<void>((resolve, reject) => {
+    const finish = (error?: unknown) => {
+      window.clearTimeout(timer)
+      signal.removeEventListener('abort', abort)
+      socket.onopen = socket.onerror = socket.onclose = null
+      if (error) reject(error)
+      else resolve()
+    }
+    const abort = () => finish(signal.reason)
+    const timer = window.setTimeout(() => finish(new Error('WebSocket 连接超时')), 8000)
+    signal.addEventListener('abort', abort, { once: true })
+    socket.onopen = () => finish()
+    socket.onerror = socket.onclose = () => finish(new Error('WebSocket 连接失败（音频通道未建立）'))
+  })
+}
+
 async function start() {
-  if (!deviceId.value || !channelId.value) return
+  const device = deviceId.value
+  const channel = channelId.value
+  if (!device || !channel) return
+  const controller = new AbortController()
+  lifecycle = controller
+  const { signal } = controller
   busy.value = true
   Object.assign(stats, { packets: 0, received: 0, error: '' })
-  let serverStarted = false
   try {
-    audioCtx = new AudioContext()
-    await audioCtx.resume()
-    // 1) 后端发 SIP INVITE 并等设备 200 OK（返回 status=active + 设备音频地址）；
-    //    设备不应答时这里会抛出明确的错误信息
-    const talk = await startTalk(deviceId.value, channelId.value)
-    const talkData = talk.data
-    if (!talkData || talkData.status !== 'active') {
-      throw new Error(`对讲未建立（status=${talkData?.status ?? 'unknown'}）`)
+    const context = new AudioContext()
+    audioCtx = context
+    await context.resume()
+    if (signal.aborted) return
+
+    // 即使弹窗关闭也要接收请求结果，才能结束后端可能已建立的对讲。
+    const { data } = await startTalk(device, channel)
+    if (data?.status !== 'active' || !data.callId) {
+      throw new Error(`对讲未建立（status=${data?.status ?? 'unknown'}）`)
     }
+    if (signal.aborted) {
+      await stopTalk(device, channel, data.callId).catch(() => {})
+      return
+    }
+    session = { deviceId: device, channelId: channel, callId: data.callId }
 
-    serverStarted = true
-
-    // 2) 建立双向音频 WebSocket
-    const url = talkAudioWsUrl(deviceId.value, channelId.value)
-    ws = new WebSocket(url)
-    ws.binaryType = 'arraybuffer'
-    await new Promise<void>((resolve, reject) => {
-      const timer = window.setTimeout(() => reject(new Error('WebSocket 连接超时')), 8000)
-      ws!.onopen = () => {
-        window.clearTimeout(timer)
-        resolve()
-      }
-      ws!.onerror = () => {
-        window.clearTimeout(timer)
-        reject(new Error('WebSocket 连接失败（音频通道未建立）'))
-      }
-    })
-    ws.onmessage = (ev) => {
+    const socket = new WebSocket(talkAudioWsUrl(device, channel))
+    ws = socket
+    socket.binaryType = 'arraybuffer'
+    await waitForSocket(socket, signal)
+    if (signal.aborted) return
+    if (socket.readyState !== WebSocket.OPEN) throw new Error('对讲音频连接已关闭')
+    socket.onclose = () => {
+      stats.error = '对讲音频连接已关闭'
+      void teardown().catch(() => {}).finally(() => {
+        if (lifecycle === controller) busy.value = false
+      })
+    }
+    socket.onmessage = (ev) => {
       if (ev.data instanceof ArrayBuffer) {
         playReceivedPCM(ev.data)
       } else if (typeof ev.data === 'string') {
@@ -168,14 +193,17 @@ async function start() {
       }
     }
 
-    // 3) 采集麦克风
-    stream = await navigator.mediaDevices.getUserMedia({
+    const captured = await navigator.mediaDevices.getUserMedia({
       audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true }
     })
-    source = audioCtx.createMediaStreamSource(stream)
-    // ScriptProcessorNode 虽已标记废弃，但兼容性最好且无需额外静态资源
-    // （AudioWorklet 需要单独的文件 + addModule，收益仅是省一点主线程开销）。
-    processor = audioCtx.createScriptProcessor(2048, 1, 1)
+    if (signal.aborted) {
+      captured.getTracks().forEach((track) => track.stop())
+      return
+    }
+    stream = captured
+    source = context.createMediaStreamSource(stream)
+    // ScriptProcessorNode 无需额外静态资源。
+    processor = context.createScriptProcessor(2048, 1, 1)
     resamplePos = 0
     pending = new Int16Array(0)
     processor.onaudioprocess = (ev) => {
@@ -190,32 +218,38 @@ async function start() {
     source.connect(processor)
     // 某些浏览器只有在节点连到 destination 时才会驱动 onaudioprocess；
     // 用一个 0 增益节点避免把自己的声音回放出来。
-    const mute = audioCtx.createGain()
+    const mute = context.createGain()
     mute.gain.value = 0
     processor.connect(mute)
-    mute.connect(audioCtx.destination)
+    mute.connect(context.destination)
 
-    if (!ws || ws.readyState !== WebSocket.OPEN) throw new Error('对讲音频连接已关闭')
-    ws.onclose = () => {
-      if (!active.value) return
-      stats.error = '对讲音频连接已关闭'
-      void teardown(false)
-    }
+    if (socket.readyState !== WebSocket.OPEN) throw new Error('对讲音频连接已关闭')
     active.value = true
     ElMessage.success('对讲已开始，请对着麦克风说话')
   } catch (e) {
+    if (signal.aborted) return
     const msg = e instanceof Error ? e.message : String(e)
     stats.error = msg
     ElMessage.error(`开启对讲失败：${msg}`)
-    await teardown(false)
-    // 会话已经建立但本地采集失败时，顺手结束掉后端会话，避免悬挂
-    if (serverStarted) stopTalk(deviceId.value, channelId.value).catch(() => {})
+    await teardown().catch(() => {})
   } finally {
-    busy.value = false
+    if (lifecycle === controller) busy.value = false
   }
 }
 
-async function teardown(sendBye: boolean) {
+async function teardown() {
+  lifecycle?.abort()
+  const socket = ws
+  const context = audioCtx
+  const stoppedSession = session
+  ws = null
+  audioCtx = null
+  session = undefined
+  active.value = false
+  if (socket) {
+    socket.onmessage = socket.onclose = null
+    if (socket.readyState < WebSocket.CLOSING) socket.close(1000, 'talk stopped')
+  }
   try {
     processor?.disconnect()
     source?.disconnect()
@@ -226,42 +260,37 @@ async function teardown(sendBye: boolean) {
   source = null
   stream?.getTracks().forEach((t) => t.stop())
   stream = null
-  if (audioCtx && audioCtx.state !== 'closed') {
-    await audioCtx.close().catch(() => {})
-  }
-  audioCtx = null
-  const socket = ws
-  ws = null
-  const wasActive = active.value
-  active.value = false
-  if (socket && socket.readyState < WebSocket.CLOSING) socket.close(1000, 'talk stopped')
   pending = new Int16Array(0)
   resamplePos = 0
   nextPlayback = 0
-  if (sendBye && wasActive && deviceId.value && channelId.value) {
-    await stopTalk(deviceId.value, channelId.value).catch((e) => {
-      ElMessage.warning(`结束对讲信令失败：${e instanceof Error ? e.message : String(e)}`)
-    })
-  }
+  await Promise.all([
+    context?.state !== 'closed' ? context?.close().catch(() => {}) : undefined,
+    stoppedSession && stopTalk(stoppedSession.deviceId, stoppedSession.channelId, stoppedSession.callId)
+  ])
 }
 
 async function toggle() {
-  if (active.value) {
-    busy.value = true
-    try {
-      await teardown(true)
-      ElMessage.info('对讲已结束')
-    } finally {
-      busy.value = false
-    }
-  } else {
+  if (busy.value) return
+  if (!active.value) {
     await start()
+    return
+  }
+  busy.value = true
+  try {
+    await teardown()
+    if (!unmounted) ElMessage.info('对讲已结束')
+  } catch (e) {
+    if (!unmounted) {
+      ElMessage.warning(`结束对讲信令失败：${e instanceof Error ? e.message : String(e)}`)
+    }
+  } finally {
+    busy.value = false
   }
 }
 
 onBeforeUnmount(() => {
-  // 组件卸载时静默收尾，避免麦克风一直开着
-  void teardown(true)
+  unmounted = true
+  void teardown().catch(() => {})
 })
 </script>
 

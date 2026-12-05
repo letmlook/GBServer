@@ -8,6 +8,7 @@
     destroy-on-close
     :close-on-click-modal="false"
     @open="onOpen"
+    @close="talkPanelOpen = false"
   >
     <div v-loading="loading" class="play-dialog">
       <!-- 第一行：左视频 + 右云台 -->
@@ -297,7 +298,12 @@
                没有落到这里），界面上根本用不了对讲。 -->
           <div class="ptz-talk">
             <span class="ptz-lens__label">对讲</span>
-            <TalkPanel :device-id="channel?.deviceId ?? ''" :channel-id="channel?.channelId ?? ''" />
+            <TalkPanel
+              v-if="modelValue && talkPanelOpen && channel"
+              :key="`${channel.deviceId}/${channel.channelId}`"
+              :device-id="channel.deviceId"
+              :channel-id="channel.channelId"
+            />
           </div>
         </section>
       </div>
@@ -533,6 +539,7 @@ const PTZ_SPEED_MAX = 7
 const PTZ_SPEED_DEFAULT = 4
 const ptzSpeed = ref(PTZ_SPEED_DEFAULT)
 const ptzPanelOpen = ref(false)
+const talkPanelOpen = ref(false)
 const ptzLookupPending = ref(false)
 const speedMarks = computed<Record<number, string>>(() => ({
   1: '1',
@@ -684,6 +691,7 @@ async function copyUrl(url: string, label: string) {
 }
 
 async function onOpen() {
+  talkPanelOpen.value = true
   const generation = ++openGeneration
   if (playbackTask) await playbackTask
   if (stopRequest) {

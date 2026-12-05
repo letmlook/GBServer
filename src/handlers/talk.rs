@@ -120,6 +120,12 @@ pub async fn talk_start(
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TalkStopQuery {
+    call_id: Option<String>,
+}
+
 /// GET /api/talk/stop/:device_id/:channel_id — 停止语音对讲
 /// 发送 SIP BYE 信令给设备，结束语音通话
 #[utoipa::path(
@@ -130,6 +136,7 @@ pub async fn talk_start(
     params(
         ("device_id" = String, Path, description = "路径参数 device_id"),
         ("channel_id" = String, Path, description = "路径参数 channel_id"),
+        ("callId" = Option<String>, Query, description = "只结束指定的对讲会话"),
     ),
     responses(
         (status = 200, description = "成功", body = ApiResult<serde_json::Value>),
@@ -140,6 +147,7 @@ pub async fn talk_start(
 pub async fn talk_stop(
     State(state): State<AppState>,
     Path((device_id, channel_id)): Path<(String, String)>,
+    Query(query): Query<TalkStopQuery>,
 ) -> Result<Json<ApiResult<()>>, AppError> {
     tracing::info!(
         "[Talk] 停止对讲: device={}, channel={}",
@@ -152,6 +160,20 @@ pub async fn talk_stop(
         .sip_server
         .as_ref()
         .ok_or_else(|| AppError::business(ErrorCode::Error100, "SIP服务未启动"))?;
+
+    if let Some(call_id) = query.call_id {
+        let session = sip_server.talk_manager().get(&call_id).await;
+        if session.is_some_and(|s| s.device_id == device_id && s.channel_id == channel_id) {
+            sip_server
+                .send_talk_bye_for_call(&call_id)
+                .await
+                .map_err(|e| {
+                    tracing::warn!(%call_id, error = %e, "对讲结束信令发送失败");
+                    AppError::business(ErrorCode::Error500, "对讲结束信令发送失败")
+                })?;
+        }
+        return Ok(Json(ApiResult::<()>::success_empty()));
+    }
 
     // 发送语音对讲 BYE
     let result = {

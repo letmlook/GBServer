@@ -91,13 +91,13 @@ test('通道播放对话框里能开始并结束对讲', async ({ page, request 
   await expect
     .poll(async () => (await activeTalks()).some((s) => s.channelId === channel.channelId))
     .toBe(true);
-  // 上行真的在发包：提示条里的「上行 N 包」随时间增长
+  // 上行真的在发包：提示条里的「发出 N 包」随时间增长
   const hint = dialog.locator('.ptz-talk .talk-panel__hint');
   await expect(hint).toBeVisible({ timeout: 15_000 });
   await expect
     .poll(async () => {
       const text = await hint.textContent();
-      return Number(/上行 (\d+) 包/.exec(text ?? '')?.[1] ?? 0);
+      return Number(/发出 (\d+) 包/.exec(text ?? '')?.[1] ?? 0);
     }, { timeout: 20_000 })
     .toBeGreaterThan(0);
 
@@ -112,3 +112,85 @@ test('通道播放对话框里能开始并结束对讲', async ({ page, request 
     .poll(async () => (await activeTalks()).some((s) => s.channelId === channel.channelId))
     .toBe(false);
 });
+
+for (const delay of ['启动响应', '麦克风权限'] as const) {
+  test(`关闭对讲弹窗时${delay}尚未返回，仍准确清理会话`, async ({ page }) => {
+    const device = '34020000001320000991';
+    const channel = '34020000001310000991';
+    const callId = 'talk-close-test';
+    const stops: Array<string | null> = [];
+    let socketConnections = 0;
+    let socketClosed = false;
+    let releaseStart!: () => void;
+    const delayedStart = new Promise<void>((resolve) => { releaseStart = resolve });
+
+    await page.addInitScript(() => {
+      const probe = { requested: false, stopped: false };
+      const permission = new Promise<MediaStream>((resolve) => {
+        window.addEventListener('test:grant-microphone', () => resolve({
+          getTracks: () => [{ stop: () => { probe.stopped = true } }]
+        } as unknown as MediaStream), { once: true });
+      });
+      Object.defineProperty(window, 'talkProbe', { value: probe });
+      navigator.mediaDevices.getUserMedia = () => {
+        probe.requested = true;
+        return permission;
+      };
+    });
+    const microphone = () => page.evaluate(() => Reflect.get(window, 'talkProbe') as {
+      requested: boolean; stopped: boolean;
+    });
+    await page.route('**/user/userInfo', (route) => route.fulfill({
+      json: { code: 0, msg: '成功', data: { id: 1, username: 'admin' } }
+    }));
+    await page.route('**/common/channel/list*', (route) => route.fulfill({
+      json: { code: 0, msg: '成功', data: { total: 1, list: [{
+        id: 991, deviceId: device, channelId: channel, name: '关闭对讲回归通道', status: 'ON'
+      }] } }
+    }));
+    await page.route(`**/play/start/${device}/${channel}`, (route) => route.fulfill({
+      json: { code: 0, msg: '成功', data: { app: 'rtp', stream: 'talk-close-test' } }
+    }));
+    await page.route(`**/play/stop/${device}/${channel}`, (route) => route.fulfill({
+      json: { code: 0, msg: '成功', data: null }
+    }));
+    await page.route(`**/talk/start/${device}/${channel}`, async (route) => {
+      if (delay === '启动响应') await delayedStart;
+      await route.fulfill({ json: { code: 0, msg: '成功', data: { callId, status: 'active' } } });
+    });
+    await page.route(`**/talk/stop/${device}/${channel}*`, (route) => {
+      stops.push(new URL(route.request().url()).searchParams.get('callId'));
+      return route.fulfill({ json: { code: 0, msg: '成功', data: null } });
+    });
+    await page.routeWebSocket(`**/talk/audio/${device}/${channel}*`, (socket) => {
+      socketConnections += 1;
+      socket.onClose(() => { socketClosed = true });
+    });
+
+    await page.goto('/#/channel', { waitUntil: 'domcontentloaded' });
+    const row = page.getByRole('row', { name: /关闭对讲回归通道/ });
+    await row.getByRole('button', { name: '播放' }).click();
+    const dialog = page.getByRole('dialog', { name: /关闭对讲回归通道/ });
+    const requested = page.waitForRequest((request) => request.url().includes(`/talk/start/${device}/${channel}`));
+    await dialog.getByRole('button', { name: '对讲', exact: true }).click();
+    await requested;
+    if (delay === '麦克风权限') {
+      await expect.poll(async () => (await microphone()).requested).toBe(true);
+    }
+    await dialog.getByRole('button', { name: '关闭此对话框' }).click();
+    await expect(dialog).toBeHidden();
+    releaseStart();
+    await expect.poll(() => stops).toEqual([callId]);
+
+    if (delay === '启动响应') {
+      expect(socketConnections).toBe(0);
+      expect((await microphone()).requested).toBe(false);
+    } else {
+      await expect.poll(() => socketClosed).toBe(true);
+      await page.evaluate(() => window.dispatchEvent(new Event('test:grant-microphone')));
+      await expect.poll(async () => (await microphone()).stopped).toBe(true);
+      expect(stops).toEqual([callId]);
+    }
+    await expect(page.getByText('对讲已开始，请对着麦克风说话')).toHaveCount(0);
+  });
+}
