@@ -1166,6 +1166,66 @@ mod tests {
         temp.drop().await;
     }
 
+    async fn startup_repairs_legacy_tables_and_duplicate_terminals(dialect: Dialect) {
+        let temp = TempDatabase::create(&real_server_url(dialect), dialect, "legacy").await;
+        let pool = temp.connect().await;
+        replay_script(&pool, init_script(dialect)).await.unwrap();
+        exec(&pool, "DROP TABLE gb_stream_proxy").await;
+        exec(&pool, "INSERT INTO gb_jt_terminal (id, phone_number, auth_code, create_time, update_time) VALUES (1, '13912345678', NULL, '2026-01-01', '2026-01-01'), (2, '13912345678', 'kept', '2026-01-01', '2026-01-01')").await;
+        exec(&pool, "INSERT INTO gb_jt_channel (terminal_db_id, channel_id, name, create_time, update_time) VALUES (1, 1, 'duplicate', '2026-01-01', '2026-01-01'), (2, 1, 'kept', '2026-01-01', '2026-01-01'), (1, 2, 'moved', '2026-01-01', '2026-01-01')").await;
+
+        for _ in 0..2 {
+            crate::init_db_tables(&pool).await.unwrap();
+            assert_eq!(
+                scalar(
+                    &pool,
+                    "SELECT COUNT(*) FROM gb_stream_proxy WHERE stream_status = 'ready'"
+                )
+                .await,
+                0
+            );
+            assert_eq!(
+                scalar(
+                    &pool,
+                    "SELECT COUNT(*) FROM gb_jt_terminal WHERE phone_number = '13912345678'"
+                )
+                .await,
+                1
+            );
+            assert_eq!(
+                scalar(
+                    &pool,
+                    "SELECT COUNT(*) FROM gb_jt_terminal WHERE id = 2 AND auth_code = 'kept'"
+                )
+                .await,
+                1
+            );
+            assert_eq!(scalar(&pool, "SELECT COUNT(*) FROM gb_jt_channel WHERE terminal_db_id = 2 AND ((channel_id = 1 AND name = 'kept') OR (channel_id = 2 AND name = 'moved'))").await, 2);
+            assert_eq!(
+                scalar(
+                    &pool,
+                    "SELECT COUNT(*) FROM gb_jt_channel WHERE terminal_db_id = 1"
+                )
+                .await,
+                0
+            );
+            assert!(index_exists(&pool, "uk_jt_terminal_phone_number").await);
+        }
+        temp.drop().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "需要 TEST_POSTGRES_URL，测试使用独立临时库"]
+    async fn startup_repairs_legacy_postgres_tables_and_duplicate_terminals() {
+        startup_repairs_legacy_tables_and_duplicate_terminals(Dialect::Postgres).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "需要 TEST_MYSQL_URL，测试使用独立临时库"]
+    async fn startup_repairs_legacy_mysql_tables_and_duplicate_terminals() {
+        startup_repairs_legacy_tables_and_duplicate_terminals(Dialect::MySql).await;
+    }
+
     #[tokio::test]
     #[ignore = "需要 TEST_POSTGRES_URL（真实 PostgreSQL），且角色能建库；测试自己建空库、跑完即删"]
     async fn startup_initializes_an_empty_postgres_database() {

@@ -2242,60 +2242,82 @@ mod offline_tests {
 /// 保留 id 最小的行；被删行的通道记录迁到保留行名下。返回 (合并组数, 删除行数)。
 pub async fn merge_duplicate_terminals(pool: &Pool) -> sqlx::Result<(usize, u64)> {
     // 每个重复组里保留哪一行：配了鉴权码的优先；都没配时 id 最小。
-    let keep_rows: Vec<(i32, String)> = crate::dispatch!(pool, |p| {
-        sqlx::query_as(
-            "SELECT id, phone_number FROM gb_jt_terminal t \
-             WHERE phone_number IN (SELECT phone_number FROM gb_jt_terminal GROUP BY phone_number HAVING COUNT(*) > 1) \
-             AND id = COALESCE( \
-                 (SELECT id FROM gb_jt_terminal t2 \
-                  WHERE t2.phone_number = t.phone_number AND t2.auth_code IS NOT NULL \
-                  ORDER BY id LIMIT 1), \
-                 (SELECT MIN(id) FROM gb_jt_terminal t3 WHERE t3.phone_number = t.phone_number))",
-        )
-        .fetch_all(p)
+    let select_survivors = "SELECT id, phone_number FROM gb_jt_terminal t \
+         WHERE phone_number IN (SELECT phone_number FROM gb_jt_terminal GROUP BY phone_number HAVING COUNT(*) > 1) \
+         AND id = COALESCE( \
+             (SELECT id FROM gb_jt_terminal t2 \
+              WHERE t2.phone_number = t.phone_number AND t2.auth_code IS NOT NULL \
+              ORDER BY id LIMIT 1), \
+             (SELECT MIN(id) FROM gb_jt_terminal t3 WHERE t3.phone_number = t.phone_number))";
+    let channel_id_column = pool.bigint_col("c.id");
+    let select_channels = pool
+        .sql(&format!(
+            "SELECT {channel_id_column}, c.terminal_db_id, c.channel_id FROM gb_jt_channel c \
+         JOIN gb_jt_terminal t ON t.id = c.terminal_db_id WHERE t.phone_number = ? \
+         ORDER BY CASE WHEN c.terminal_db_id = ? THEN 0 ELSE 1 END, c.id"
+        ))
+        .into_owned();
+    let move_channel = pool.sql("UPDATE gb_jt_channel SET terminal_db_id = ? WHERE id = ?");
+    let delete_channel = pool.sql("DELETE FROM gb_jt_channel WHERE id = ?");
+    let delete_terminals =
+        pool.sql("DELETE FROM gb_jt_terminal WHERE phone_number = ? AND id != ?");
+
+    let (merged, removed) = crate::dispatch!(pool, |p| {
+        async {
+            let mut tx = p.begin().await?;
+            let keep_rows: Vec<(i32, String)> =
+                sqlx::query_as(select_survivors).fetch_all(&mut *tx).await?;
+            let mut removed = 0;
+            for (keep_id, phone) in &keep_rows {
+                let channels: Vec<(i64, i32, Option<i32>)> = sqlx::query_as(&select_channels)
+                    .bind(phone)
+                    .bind(keep_id)
+                    .fetch_all(&mut *tx)
+                    .await?;
+                let mut channel_numbers = std::collections::HashSet::new();
+                for (row_id, terminal_id, channel_number) in channels {
+                    // 优先保留目标终端已有的通道，其次保留最早的重复通道。
+                    // NULL 通道号不受唯一约束，保留原记录。
+                    let duplicate =
+                        channel_number.is_some_and(|number| !channel_numbers.insert(number));
+                    if terminal_id == *keep_id {
+                        continue;
+                    }
+                    if duplicate {
+                        sqlx::query(&delete_channel)
+                            .bind(row_id)
+                            .execute(&mut *tx)
+                            .await?;
+                    } else {
+                        sqlx::query(&move_channel)
+                            .bind(keep_id)
+                            .bind(row_id)
+                            .execute(&mut *tx)
+                            .await?;
+                    }
+                }
+                removed += sqlx::query(&delete_terminals)
+                    .bind(phone)
+                    .bind(keep_id)
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected();
+            }
+            tx.commit().await?;
+            Ok::<_, sqlx::Error>((keep_rows.len(), removed))
+        }
     })?;
-    if keep_rows.is_empty() {
-        return Ok((0, 0));
+    if merged > 0 {
+        tracing::info!(merged, removed, "JT1078 终端去重完成");
     }
-
-    let mut removed = 0u64;
-    for (keep_id, phone) in &keep_rows {
-        // 被删行的通道记录迁到保留行名下（保留行已有的 (通道, 名字) 不覆盖）。
-        let moved = crate::dispatch_exec!(pool, |p| {
-            sqlx::query(
-                "UPDATE gb_jt_channel SET terminal_db_id = ? \
-                 WHERE terminal_db_id IN (SELECT id FROM gb_jt_terminal WHERE phone_number = ? AND id != ?) \
-                 AND terminal_db_id != ?",
-            )
-            .bind(keep_id)
-            .bind(phone)
-            .bind(keep_id)
-            .bind(keep_id)
-            .execute(p)
-        })?;
-        let _ = moved;
-
-        let deleted = crate::dispatch_exec!(pool, |p| {
-            sqlx::query("DELETE FROM gb_jt_terminal WHERE phone_number = ? AND id != ?")
-                .bind(phone)
-                .bind(keep_id)
-                .execute(p)
-        })?;
-        removed += deleted.rows_affected;
-    }
-    tracing::info!(
-        "JT1078 终端去重：合并 {} 组重复手机号，删除 {} 行",
-        keep_rows.len(),
-        removed
-    );
-    Ok((keep_rows.len(), removed))
+    Ok((merged, removed))
 }
 
 /// 合并完成后建 phone_number 唯一索引（幂等）。仍有重复时报错。
 pub async fn enforce_unique_phone_number(pool: &Pool) -> sqlx::Result<()> {
     let remaining: i64 = crate::dispatch!(pool, |p| {
         sqlx::query_scalar(
-            "SELECT COUNT(*) FROM (SELECT phone_number FROM gb_jt_terminal GROUP BY phone_number HAVING COUNT(*) > 1)",
+            "SELECT COUNT(*) FROM (SELECT phone_number FROM gb_jt_terminal GROUP BY phone_number HAVING COUNT(*) > 1) AS duplicate_phones",
         )
         .fetch_one(p)
     })?;
@@ -2315,8 +2337,12 @@ pub async fn enforce_unique_phone_number(pool: &Pool) -> sqlx::Result<()> {
             "CREATE UNIQUE INDEX IF NOT EXISTS uk_jt_terminal_phone_number ON gb_jt_terminal (phone_number)"
         }
     };
-    crate::dispatch_exec!(pool, |p| { sqlx::query(sql).execute(p) })?;
-    Ok(())
+    match crate::dispatch_exec!(pool, |p| { sqlx::query(sql).execute(p) }) {
+        Err(e) if pool.dialect().is_mysql() && crate::db::schema_init::is_already_exists(&e) => {
+            Ok(())
+        }
+        result => result.map(|_| ()),
+    }
 }
 
 #[cfg(test)]

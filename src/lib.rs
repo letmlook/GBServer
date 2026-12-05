@@ -71,15 +71,10 @@ use std::sync::Arc;
 ///
 /// **只重放 CREATE**：脚本里有 24 条 `drop table`（重放会清库）、
 /// `INSERT`（会重复种子数据）与 `ALTER`（列级迁移有专门的 `ensure_columns`）。
-async fn ensure_missing_tables(pool: &db::Pool) -> anyhow::Result<()> {
+async fn ensure_schema_objects(pool: &db::Pool, kind: db::schema_init::StatementKind) {
     let mut replayed = 0usize;
     for stmt in db::schema_init::split_statements(db::schema_init::init_script(pool.dialect())) {
-        let is_safe_ddl = matches!(
-            db::schema_init::classify(&stmt),
-            db::schema_init::StatementKind::CreateTable
-                | db::schema_init::StatementKind::CreateIndex
-        );
-        if !is_safe_ddl {
+        if db::schema_init::classify(&stmt) != kind {
             continue;
         }
         replayed += 1;
@@ -91,11 +86,7 @@ async fn ensure_missing_tables(pool: &db::Pool) -> anyhow::Result<()> {
             }
         }
     }
-    tracing::debug!(
-        "[schema] 幂等重放 {} 条 CREATE 语句（补齐缺失的表/索引）",
-        replayed
-    );
-    Ok(())
+    tracing::debug!(?kind, replayed, "[schema] 已重放 CREATE 语句");
 }
 
 /// 一条"列类型纠正"规则：把 `table.column` 从任意旧类型改成 `target`。
@@ -411,8 +402,13 @@ async fn init_db_tables(pool: &db::Pool) -> anyhow::Result<()> {
         }
     }
 
+    // 核心表存在也可能是半初始化的旧库。先补全表，再执行依赖这些表的迁移。
+    ensure_schema_objects(pool, db::schema_init::StatementKind::CreateTable).await;
+    if dialect.is_sqlite() {
+        ensure_sqlite_upgrade_tables(pool).await?;
+    }
+
     // ---- 阶段 3：依赖表已存在的列级迁移 ----
-    // 必须在全量建表之后执行，否则全新库上会 ALTER 不存在的表。
     db::alarm::ensure_columns(pool).await?;
     db::common_channel::ensure_columns(pool).await?;
     db::device::ensure_catalog_point_type(pool).await?;
@@ -440,16 +436,8 @@ async fn init_db_tables(pool: &db::Pool) -> anyhow::Result<()> {
         Err(e) => tracing::warn!("JT1078 终端去重迁移失败: {e}"),
     }
 
-    // ---- 阶段 4：旧版 SQLite 库升级补建（幂等） ----
-    // gb_platform_channel / gb_platform_group / gb_platform_region / gb_jt_channel
-    // 曾缺失于 init-sqlite-2.7.4.sql；旧库核心表检测通过而跳过全量 init，
-    // 需在此单独补齐（仅 SQLite 需要，PG/MySQL 脚本一直包含这些表）。
-    if pool.dialect().is_sqlite() {
-        ensure_sqlite_upgrade_tables(pool).await?;
-    }
-
-    // ---- 阶段 5：**补齐缺失的表**（三种方言都要；幂等，绝不删数据） ----
-    ensure_missing_tables(pool).await?;
+    // 索引可能依赖刚补齐的列，列级迁移结束后再补建。
+    ensure_schema_objects(pool, db::schema_init::StatementKind::CreateIndex).await;
     db::playback_recovery::ensure_table(pool).await?;
     db::share_token::ensure_table(pool).await?;
     db::catalog_region::migrate_legacy(pool).await?;
@@ -1701,6 +1689,29 @@ mod tests {
             .execute(&pg)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn startup_repairs_missing_stream_proxy_before_altering_it() {
+        let pool = crate::test_support::sqlite_pool_with_schema().await;
+        let db::Pool::Sqlite(sqlite) = &pool else {
+            unreachable!();
+        };
+        sqlx::query("DROP TABLE gb_stream_proxy")
+            .execute(sqlite)
+            .await
+            .unwrap();
+
+        init_db_tables(&pool).await.unwrap();
+        init_db_tables(&pool).await.unwrap();
+
+        let status: String = sqlx::query_scalar(
+            "INSERT INTO gb_stream_proxy (app, stream) VALUES ('live', 'after-upgrade') RETURNING stream_status",
+        )
+        .fetch_one(sqlite)
+        .await
+        .unwrap();
+        assert_eq!(status, "ready");
     }
 
     /// Build a minimal `gb_media_server` table on an in-memory SQLite pool.
